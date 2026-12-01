@@ -17,6 +17,7 @@ MODULE structure
   CHARACTER                :: title*80,lattic*4
   REAL*8                   :: rot_spin_quantization(3,3)
 CONTAINS
+  include '../includes/read_precise_positions.inc'
   
   SUBROUTINE ReadStructure(fh_str,nat,rel,lxdos)
     IMPLICIT NONE

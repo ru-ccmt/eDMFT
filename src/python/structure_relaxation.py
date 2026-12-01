@@ -149,33 +149,6 @@ def managed_headers(case, directory):
         restore_headers(directory)
 
 
-def agree_on_positions(path):
-    """Give all native codes the same geometry after an MSR1a move.
-
-    LAPW1 reads the optional 15-decimal tail; DMFT2 and parts of the response
-    read the 8-decimal site lines. The resulting tiny phase differences matter
-    in the cancellation of muffin-tin and interstitial matrix elements. Use
-    the common precision throughout, just as in the finite-displacement tests.
-    """
-    path = Path(path)
-    lines = path.read_bytes().splitlines(keepends=True)
-    i = next((i for i, line in enumerate(lines) if line.strip() == b"Precise positions"), None)
-    if i is None:
-        return
-    pos = structure(path).pos
-    tail = lines[i + 1 : i + 1 + len(pos)]
-    precise = np.asarray([list(map(float, line.split())) for line in tail])
-    if precise.shape != pos.shape or not np.allclose(pos, precise, atol=1.01e-8, rtol=0):
-        raise ValueError(
-            "inconsistent site and Precise positions records; reconcile the STRUCT geometry"
-        )
-    if np.array_equal(pos, precise):
-        return
-    for j, row in enumerate(pos):
-        lines[i + 1 + j] = ("".join(f"{x:20.15f}" for x in row) + "\n").encode()
-    atomic_write(path, b"".join(lines))
-
-
 def native_forces(text, s):
     """Sum the same site-local parts as MIXER, including any explicit SOC FVA."""
     from force_response_modes import internal_modes
@@ -497,7 +470,6 @@ class ElectronicBlock:
         self.directory = directory
         self.opts = opts
         self.path = Path(case + ".struct")
-        agree_on_positions(self.path)
         self.frozen = False
         self.inner_iteration = 0
         self.small_force_count = 0
@@ -568,8 +540,6 @@ class ElectronicBlock:
         set_mode(self.case + ".inm", mode)
         try:
             call_mixer()
-            if mode == "MSR1a":
-                agree_on_positions(self.path)
         finally:
             set_mode(self.case + ".inm", "MSR1")
 
@@ -748,34 +718,62 @@ def advance(case, directory, step, residual, opts):
     )
 
 
-def run(case, params, script):
-    """Outer fixed-pressure loop; reuse the normal DMFT driver for each block."""
+def run_dmft_block(directory, step, pred, script, lock):
+    """Start one eDMFT electronic worker and pass its most recent adjoint seed."""
+    env = dict(os.environ, EDMFT_RELAX_BLOCK=str(step))
+    env.pop("EDMFT_RELAX_INITIAL", None)
+    if pred:
+        previous_seed = Path(pred["structure"]).parent / "adjoint_seed.npz"
+        if previous_seed.is_file():
+            env["EDMFT_RELAX_INITIAL"] = str(previous_seed)
+    subprocess.run(
+        [sys.executable, str(Path(script).resolve())],
+        env=env,
+        check=True,
+        pass_fds=(lock.fileno(),),
+    )
+
+
+def run(case, params, script=None, *, dft_measure=None):
+    """Shared fixed-pressure optimizer. Each electronic backend measures one fixed cell."""
+    method = "DFT" if dft_measure is not None else "eDMFT"
+    force_kind = "native" if dft_measure is not None else "screened"
     opts = options(params)
-    if params["finish"] < 1:
+    if dft_measure is None and params["finish"] < 1:
         raise ValueError("relax=True requires charge self-consistency (finish >= 1)")
     directory = Path(case + ".relax").resolve()
     directory.mkdir(exist_ok=True)
     with (directory / "lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Never reuse elastic history, pending moves or force predictors from
+        # the other electronic method. Existing untagged histories are eDMFT.
+        marker = directory / "electronic_method"
+        previous_method = marker.read_text().strip() if marker.exists() else (
+            "eDMFT" if any(p.name.isdigit() for p in directory.iterdir()) else method
+        )
+        if previous_method != method:
+            raise ValueError(f"{directory} contains a {previous_method} relaxation; use a separate case directory")
+        atomic_write(marker, (method + "\n").encode())
         commit_cell(directory)
         log(
             directory,
             f"{case} relaxation at Pext={opts['relax_pressure']:.5g} GPa. "
-            f"Targets: max screened force {opts['relax_force_tol']} mRy/Bohr, max principal stress residual "
+            f"Targets: max {force_kind} force {opts['relax_force_tol']} mRy/Bohr, max principal stress residual "
             f"{opts['relax_stress_tol']} GPa, rho <= {compact_number(params['cc'])}.",
         )
         with managed_headers(case, directory):
             # Electron/ion mixing and screened publication must use all allowed
             # sites. Refuse a diagnostic-only or selected-atom response request.
-            config = read_json(Path(case + ".stress_response.json"), {})
-            atoms = config.get("solver", {}).get("force_atoms")
-            if config.get("enabled") is False or (
-                atoms is not None
-                and sorted(atoms) != list(range(1, structure(case + ".struct").nat + 1))
-            ):
-                raise ValueError("relax=True requires enabled STRFT response on all atoms")
-            if config.get("solver", {}).get("directions") is not None:
-                raise ValueError("relax=True requires the full symmetry-allowed stress")
+            if dft_measure is None:
+                config = read_json(Path(case + ".stress_response.json"), {})
+                atoms = config.get("solver", {}).get("force_atoms")
+                if config.get("enabled") is False or (
+                    atoms is not None
+                    and sorted(atoms) != list(range(1, structure(case + ".struct").nat + 1))
+                ):
+                    raise ValueError("relax=True requires enabled STRFT response on all atoms")
+                if config.get("solver", {}).get("directions") is not None:
+                    raise ValueError("relax=True requires the full symmetry-allowed stress")
             pending = directory / "pending_step.json"
             previous = read_json(pending)
             if previous:
@@ -802,18 +800,12 @@ def run(case, params, script):
                 step = directory / f"{index:04d}"
                 step.mkdir()
                 shutil.copyfile(case + ".struct", step / "initial.struct")
-                pred = read_json(directory / "predictor.json")
+                pred = read_json(directory / "predictor.json") if dft_measure is None else None
                 if pred and pred.get("case") != case:
                     raise ValueError("force predictor belongs to a different material")
                 for file in (Path(case + ".in2"), Path(case + ".in2c")):
                     if file.exists() and file.stat().st_size:
                         set_mode(file, "FOR")
-                env = dict(os.environ, EDMFT_RELAX_BLOCK=str(step))
-                env.pop("EDMFT_RELAX_INITIAL", None)
-                if pred:
-                    previous_seed = Path(pred["structure"]).parent / "adjoint_seed.npz"
-                    if previous_seed.is_file():
-                        env["EDMFT_RELAX_INITIAL"] = str(previous_seed)
                 st = structure(step / "initial.struct")
                 log(
                     directory,
@@ -828,17 +820,15 @@ def run(case, params, script):
                     directory / "status.json", dict(step=index, phase="running", converged=False)
                 )
                 try:
-                    subprocess.run(
-                        [sys.executable, str(Path(script).resolve())],
-                        env=env,
-                        check=True,
-                        pass_fds=(lock.fileno(),),
-                    )
-                except (subprocess.CalledProcessError, KeyboardInterrupt) as error:
+                    if dft_measure is None:
+                        run_dmft_block(directory, step, pred, script, lock)
+                    else:
+                        dft_measure(step, opts)
+                except (Exception, KeyboardInterrupt, SystemExit) as error:
                     log(
                         directory,
                         f"{step.name} electronic worker stopped: {error}. See {case}.dayfile, "
-                        f"dmft_info.out and {case}.outputdmf2_response. Cell step not applied.",
+                        f"{case}.scfm and the response logs. Cell step not applied.",
                     )
                     atomic_json(
                         directory / "status.json",
@@ -854,10 +844,11 @@ def run(case, params, script):
                 result = read_json(step / "measurement.json")
                 if not result or digest(result["structure"]) != digest(case + ".struct"):
                     raise RuntimeError("missing screened measurement on the current structure")
-                atomic_json(
-                    directory / "predictor.json",
-                    dict(case=case, structure=result["structure"], correction=result["correction"]),
-                )
+                if dft_measure is None:
+                    atomic_json(
+                        directory / "predictor.json",
+                        dict(case=case, structure=result["structure"], correction=result["correction"]),
+                    )
                 s = structure(case + ".struct")
                 residual = stress_residual(s, result["stress_GPa"], opts["relax_pressure"])
                 stress = float(max(abs(np.linalg.eigvalsh(residual))))
@@ -881,18 +872,18 @@ def run(case, params, script):
                 )
                 log(
                     directory,
-                    f"{step.name} screened max force {force:.6f} mRy/Bohr, "
+                    f"{step.name} {force_kind} max force {force:.6f} mRy/Bohr, "
                     f"max stress residual {stress:.6f} GPa, rho {compact_number(result['charge_distance'], '.2e')}",
                 )
                 for i, start in enumerate(np.r_[0, np.cumsum(s.mult)[:-1]]):
                     xyz = " ".join(f"{v:.8f}" for v in s.pos[start])
                     force_xyz = " ".join(f"{v:.5f}" for v in result["force_mRy_Bohr"][i])
-                    delta_xyz = " ".join(f"{v:.5f}" for v in result["correction"][i])
-                    log(
-                        directory,
-                        f"{step.name} atom {i+1} {s.aname[i]} fractional ({xyz}), screened force "
-                        f"({force_xyz}), screened minus FOR ({delta_xyz}) mRy/Bohr",
-                    )
+                    detail = ""
+                    if dft_measure is None:
+                        delta_xyz = " ".join(f"{v:.5f}" for v in result["correction"][i])
+                        detail = f", screened minus FOR ({delta_xyz})"
+                    log(directory, f"{step.name} atom {i+1} {s.aname[i]} fractional ({xyz}), "
+                        f"{force_kind} force ({force_xyz}){detail} mRy/Bohr")
                 for label, row in zip("xyz", result["stress_GPa"]):
                     log(
                         directory,

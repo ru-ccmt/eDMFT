@@ -144,6 +144,22 @@ public:
 private:
   Timer t_trial1, t_trial2, t_trial3, t_accept;
   Timer t_nj, t_fgf, t_vh, t_f, t_g;
+  vector<vector<EstimatorKnot> > estimator_knots;
+  vector<int> spline_lookup;
+  int pending_spline_samples = 0;
+  bool reference_svd_measurement = false;
+  void MeasureSplinePair(int sign);
+  void FlushSplineMeasurements();
+  // For a surviving atomic trace state, its normalized weight is common to
+  // all operator insertions in one Monte Carlo configuration.
+  vector<pair<int,double> > active_trace_weights;
+  // Indexed by orbital occupations at tau=0. Empty for a general atomic basis.
+  vector<int> fock_state;
+  enum class SegmentEdit { Insert, Remove, MoveCreation, MoveAnnihilation };
+  void PrepareSegmentBasis();
+  bool LocalSegmentRatio(int ifl, double first, double second, SegmentEdit edit, double& ratio) const;
+  double SegmentInsertion(int ip, long long istep) const;
+
   Timer t_mv, t_add, t_rm;
   //Timer t_vh1, t_vh2, t_vh3, t_vh4, t_vh5;
 public:
@@ -179,7 +195,18 @@ private:
   void Move_A_Kink(long long istep, int ifl);
   void Add_Two_Kinks(long long istep, int ifl);
   void Remove_Two_Kinks(long long istep, int ifl);
-  void ComputeAverage(long long istep);
+  // Segment traces cache the running product through each completed block.
+  // A generic matrix update (including a restart or global flip) builds the
+  // trace independently and invalidates those checkpoints.
+  vector<vector<Number>> segment_prefix;
+  bool averages_dirty = true;
+  bool segment_probabilities_dirty = false;
+  void InvalidateAverages(bool updated_segment_trace = false) {
+    if (!updated_segment_trace) segment_prefix.clear();
+    averages_dirty = true;
+    segment_probabilities_dirty = updated_segment_trace;
+  }
+  void ComputeAverage();
   void CleanUpdate(long long istep);
   void StoreCurrentState(long long istep);
   void StoreCurrentStateFast(function1D<double>& aver, long long istep);
@@ -220,6 +247,13 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
   
   // all atomic states are generated
   for (int j=0; j<npraStates.size(); j++) npraStates[j].SetPraState(j,cluster);
+  const char* reference_segment = std::getenv("CTQMC_REFERENCE_SEGMENT");
+  if (common::Segment && !(reference_segment && std::string(reference_segment) == "1"))
+    PrepareSegmentBasis();
+  if (common::Segment && IamMaster)
+    (*yout) << "Segment trial trace: "
+            << (fock_state.empty() ? "full atomic trace" : "local action with full-trace fallback") << endl;
+
 
   successfullC=0; successfullM=0;
   histogram=0;
@@ -339,6 +373,15 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
       }
     }
   }
+  // For numerical comparisons, CTQMC_REFERENCE_SVD=1 selects the original
+  // operator-resolved measurement. Apply the same choice on all MPI ranks.
+  const char* reference = std::getenv("CTQMC_REFERENCE_SVD");
+  reference_svd_measurement = reference && std::string(reference) == "1";
+  if (IamMaster && common::Qsvd && common::QHB2 && !common::cmp_vertex)
+    (*yout) << "SVD G/F measurement: "
+            << (reference_svd_measurement ? "operator-resolved reference" : "cubic spline endpoint weights")
+            << std::endl;
+
   if (!common::Qsvd){
     // Matsubara Frequency meshes
     iom.resize(nom);
@@ -735,7 +778,7 @@ void CTQMC<Rand>::Add_One_Kink(long long istep, int ifl)
     t_accept.start();
     int is, ie;
     intervals[ifl].Find_is_ie(t_start, is, t_end, ie); // SIGN: HERE WE HAVE is,ie
-    ratioD = TMD[ifl].AddUpdateMatrix(MD[ifl], kn, t_start, is, bfls, t_end, ie, bfle, intervals[ifl],istep);
+    ratioD = TMD[ifl].CommitAdd(MD[ifl],kn,is,ie);
     pair<int,int> ipl = intervals[ifl].InsertExponents(t_start, is, bfls, t_end, ie, bfle);
     if (!common::Qsvd) TMD[ifl].AddUpdate_Gf(intervals[ifl], Mv,istep);
     
@@ -758,7 +801,7 @@ void CTQMC<Rand>::Add_One_Kink(long long istep, int ifl)
     matrix_element = new_matrix_element;
     successful++;
     successfullC[ifl]++;
-    ComputeAverage(istep);
+    InvalidateAverages();
     t_accept.stop();
   }
   t_add.stop();
@@ -888,7 +931,7 @@ void CTQMC<Rand>::Remove_One_Kink(long long istep, int ifl)
     successful++;
     successfullC[ifl]++;
 
-    ComputeAverage(istep);
+    InvalidateAverages();
     t_accept.stop();
 
   }
@@ -990,7 +1033,7 @@ void CTQMC<Rand>::Move_A_Kink(long long istep, int ifl)
     matrix_element = new_matrix_element;
     successful++;
     successfullM[ifl]++;
-    ComputeAverage(istep);
+    InvalidateAverages();
     t_accept.stop();
   }
   t_mv.stop();
@@ -1169,11 +1212,141 @@ void CTQMC<Rand>::Exchange_Two_Intervals(long long istep)
     successful++;
     successfullM[ifa]++;
     successfullM[ifb]++;
-    ComputeAverage(istep);
+    InvalidateAverages();
     t_accept.stop();
   }
   t_mv.stop();
   return;
+}
+
+
+// Establish the occupation-to-CIX-state map from the actual creation and
+// annihilation operators. A scalar block alone does not imply a complete
+// Fock basis (a CIX file can omit occupations). In that case keep the trace.
+template <class Rand>
+void CTQMC<Rand>::PrepareSegmentBasis()
+{
+  const int flavors = cluster.N_flavors;
+  if (flavors <= 0 || flavors >= std::numeric_limits<int>::digits ||
+      cluster.N_ifl != flavors || cluster.nsize != (1 << flavors)) return;
+  for (int bath=0; bath<cluster.N_ifl; ++bath)
+    if (cluster.ifl_dim[bath] != 1) return;
+
+  int vacuum = 0;
+  for (int state=1; state<=cluster.nsize; ++state) {
+    if (cluster.msize(state) != 1 || npraStates[state-1].istate != state) return;
+    if (cluster.Ns[state] == 0) {
+      if (vacuum) return;
+      vacuum = state;
+    }
+  }
+  if (!vacuum) return;
+  vector<int> by_mask(cluster.nsize,0);
+  vector<unsigned char> visited(cluster.nsize+1,0);
+  by_mask[0] = vacuum;
+  for (int mask=0; mask<cluster.nsize; ++mask) {
+    const int state = by_mask[mask];
+    if (!state || visited[state]) return;
+    visited[state] = 1;
+    for (int fl=0; fl<flavors; ++fl) {
+      const int bit = 1 << fl;
+      const int create = 2*fl, destroy = create+1;
+      const int next = cluster.Fi(create,state);
+      if (mask & bit) {
+        if (next || cluster.Fi(destroy,state) != by_mask[mask^bit]) return;
+        continue;
+      }
+      if (cluster.Fi(destroy,state) || next < 1 || next > cluster.nsize ||
+          cluster.Fi(destroy,next) != state || fabs(cluster.FM(create,state)(0,0)) != 1.0 ||
+          fabs(cluster.FM(destroy,next)(0,0)) != 1.0) return;
+      int& destination = by_mask[mask|bit];
+      if (destination && destination != next) return;
+      destination = next;
+    }
+  }
+  fock_state.swap(by_mask);
+}
+
+// A legal one-flavor segment edit reverses its occupation on a single arc.
+// The log of the absolute atomic-weight ratio is -integral_arc(E_new-E_old)dt.
+// Signs still come from the original accepted-state update. If a flavor has
+// no events, both of its boundary occupations may contribute to the trace.
+template <class Rand>
+bool CTQMC<Rand>::LocalSegmentRatio(int ifl, double first, double second,
+                                    SegmentEdit edit, double& ratio) const
+{
+  if (fock_state.empty() || first == second) return false;
+  const double lo = min(first,second), hi = max(first,second);
+  if (lo <= 0 || hi >= common::beta) return false;
+
+  int mask = 0;
+  for (int bath=0; bath<cluster.N_ifl; ++bath) {
+    const nIntervals& times = intervals[bath];
+    if (times.size() == 0 || times.time_e(0) == times.time_s(0)) return false;
+    if (times.time_e(0) < times.time_s(0)) mask |= 1 << cluster.fl_from_ifl[bath][0];
+  }
+  const int root = fock_state[mask]-1;
+  const int order = Operators.size();
+  if (state_evolution_left[root].size() <= order || fabs(Trace[root].mantisa) != 1.0 ||
+      Trace[root].mantisa != matrix_element.mantisa || Trace[root].exponent != matrix_element.exponent)
+    return false;
+
+  // The changed open arc contains no other events of this flavor. Test
+  // both arcs on the circle, including coincident endpoints and removal
+  // of the last pair. Ambiguous proposals use the original trial history.
+  const nIntervals& bath = intervals[ifl];
+  const int pairs = bath.size()/2;
+  bool inside = false, outside = false;
+  int endpoints = 0;
+  for (int type=0; type<2; ++type) {
+    int left = 0, right = pairs;
+    while (left < right) {
+      const int mid = left+(right-left)/2;
+      if (bath.time(type,mid) <= lo) left = mid+1;
+      else right = mid;
+    }
+    if (left > 0 && bath.time(type,left-1) == lo) ++endpoints;
+    if (left < pairs && bath.time(type,left) < hi) inside = true;
+    right = pairs;
+    while (left < right) {
+      const int mid = left+(right-left)/2;
+      if (bath.time(type,mid) < hi) left = mid+1;
+      else right = mid;
+    }
+    if (left < pairs && bath.time(type,left) == hi) ++endpoints;
+    if (bath.time(type,0) < lo || bath.time(type,pairs-1) > hi) outside = true;
+  }
+  const int expected = edit == SegmentEdit::Insert ? 0 : (edit == SegmentEdit::Remove ? 2 : 1);
+  if (endpoints != expected || inside == outside) return false;
+
+  const int flavor = cluster.fl_from_ifl[ifl][0];
+  const bool wraps = inside;
+  const bool forward = first == (wraps ? hi : lo);
+  // On the forward arc, deleting a segment or delaying a creation removes
+  // an occupied region. Reversing the arc reverses the occupation change.
+  const bool filled_forward = edit == SegmentEdit::Remove || edit == SegmentEdit::MoveCreation;
+  const bool filled = forward ? filled_forward : !filled_forward;
+  const int toggle = 2*flavor + (filled ? nIntervals::c : nIntervals::cd);
+  double log_ratio = 0;
+  auto integrate = [&](double begin, double end) {
+    int pos = Operators.FirstAfter(begin);
+    while (begin < end) {
+      const int state = pos ? state_evolution_left(root,pos-1).istate : npraStates[root].istate;
+      const int changed = cluster.Fi(toggle,state);
+      if (!changed) return false;
+      const double next = pos < order ? min(end,Operators.t(pos)) : end;
+      log_ratio -= (cluster.Enes[changed-1]-cluster.Enes[state-1])*(next-begin);
+      begin = next;
+      ++pos;
+    }
+    return true;
+  };
+  if (wraps) {
+    if (!integrate(hi,common::beta) || !integrate(0,lo)) return false;
+  } else if (!integrate(lo,hi)) return false;
+
+  ratio = exp(log_ratio);
+  return true;
 }
 
 
@@ -1264,15 +1437,17 @@ void CTQMC<Rand>::Segment_Add_One_Kink(long long istep, int ifl)
   t_add.start();
   
   t_trial2.start();
-  pair<int,int> opt = Operators.Try_Add_Cd_C(flse, t_start, flse, t_end); 
-
-  int op_i = min(opt.first, opt.second), op_f = max(opt.first, opt.second);
   double ratioD = TMD[ifl].AddDetRatio(MD[ifl], kn, t_start, bfl, t_end, bfl, intervals[ifl]);
 
   t_trial2.stop();
   t_trial3.start();
-  double exp_sum = Segment_ComputeTryalExponentSum(state_evolution_left,op_i,Operators, npraStates, cluster, 2,istep);
-  double ms = fabs(divide( Number(1.0, exp_sum), matrix_element));
+  double ms;
+  if (!LocalSegmentRatio(ifl,t_start,t_end,SegmentEdit::Insert,ms)) {
+    const auto pos = Operators.Try_Add_Cd_C(flse,t_start,flse,t_end);
+    const int op_i = min(pos.first,pos.second);
+    const double sum = Segment_ComputeTryalExponentSum(state_evolution_left,op_i,Operators,npraStates,cluster,2,istep);
+    ms = fabs(divide(Number(1.0,sum),matrix_element));
+  }
   bool Accept = (1-rand()) < ms*fabs(ratioD)*P_to_add;
   //double det = fabs(detD[ifl]*ratioD);
   double det = fabs(ratioD);
@@ -1282,13 +1457,13 @@ void CTQMC<Rand>::Segment_Add_One_Kink(long long istep, int ifl)
     t_accept.start();
     int is, ie;
     intervals[ifl].Find_is_ie(t_start, is, t_end, ie); // SIGN: HERE WE HAVE is,ie
-    ratioD = TMD[ifl].AddUpdateMatrix(MD[ifl], kn, t_start, is, bfl, t_end, ie, bfl, intervals[ifl],istep);
+    ratioD = TMD[ifl].CommitAdd(MD[ifl],kn,is,ie);
     pair<int,int> ipl = intervals[ifl].InsertExponents(t_start, is, bfl, t_end, ie, bfl);
     if (!common::Qsvd) TMD[ifl].AddUpdate_Gf(intervals[ifl], Mv,istep);
     pair<int,int> opt = Operators.Add_Cd_C(flse, t_start, flse, t_end,   IntervalIndex(ifl, nIntervals::cd, ipl.first), IntervalIndex(ifl, nIntervals::c, ipl.second));
-    int op_i_ = min(opt.first, opt.second), op_f_ = max(opt.first, opt.second); // Changed March 2013
+    int op_i = min(opt.first,opt.second);
     // And updates state evolution for fast computation of Trace
-    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left,op_i,Operators,npraStates, cluster, Trace, Prob, istep);
+    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left,op_i,Operators,npraStates, cluster, Trace, segment_prefix);
     // Operators.sign() :  gives number of crossings + number of forward propagators (sign for the matrix element to bring it to original form)
     // sign_isie: gives permutation of columns and rows of the determinant to bring it to original form
     //
@@ -1301,7 +1476,7 @@ void CTQMC<Rand>::Segment_Add_One_Kink(long long istep, int ifl)
     matrix_element = new_matrix_element;
     successful++;
     successfullC[ifl]++;
-    ComputeAverage(istep);
+    InvalidateAverages(true);
     t_accept.stop();
   }
   t_add.stop();
@@ -1396,18 +1571,20 @@ void CTQMC<Rand>::Segment_Remove_One_Kink(long long istep, int ifl)
   t_trial1.stop();
   int ipe, ips;
   t_trial2.start();    
-  ipe = Operators.FindSuccessive(2*flse+1, iop_e);
-  ips = Operators.FindSuccessive(2*flse,   iop_s);
+  ipe = Operators.FindByTimeOrOrdinal(2*flse+1,intervals[ifl].time_e(ie),iop_e);
+  ips = Operators.FindByTimeOrOrdinal(2*flse,intervals[ifl].time_s(is),iop_s);
   if (ips>ipe) ips--;
   int op_i = min(ipe, ips);
-  int op_f = ipe>ips ? ipe-2 : ips-1;
-  Operators.Try_Remove_C_Cd(ipe, ips);
   double ratioD = TMD[ifl].RemoveDetRatio(MD[ifl], kn, is, ie);
   t_trial2.stop();
 
   t_trial3.start();
-  double exp_sum = Segment_ComputeTryalExponentSum(state_evolution_left,op_i,Operators, npraStates, cluster, -2,istep);
-  double ms = fabs(divide( Number(1.0, exp_sum), matrix_element));
+  double ms;
+  if (!LocalSegmentRatio(ifl,intervals[ifl].time_s(is),intervals[ifl].time_e(ie),SegmentEdit::Remove,ms)) {
+    Operators.Try_Remove_C_Cd(ipe,ips);
+    const double sum = Segment_ComputeTryalExponentSum(state_evolution_left,op_i,Operators,npraStates,cluster,-2,istep);
+    ms = fabs(divide(Number(1.0,sum),matrix_element));
+  }
   bool Accept = 1-rand() < ms*fabs(ratioD)*P_to_remove;
   //double det = fabs(detD[ifl]*ratioD);
   double det = fabs(ratioD);
@@ -1417,7 +1594,7 @@ void CTQMC<Rand>::Segment_Remove_One_Kink(long long istep, int ifl)
     t_accept.start();
     Operators.Remove_C_Cd(ipe, ips);
     // And updates state evolution for fast computation of Trace
-    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left, op_i, Operators,npraStates, cluster, Trace, Prob, istep);
+    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left, op_i, Operators,npraStates, cluster, Trace, segment_prefix);
     if (!common::Qsvd) TMD[ifl].RemoveUpdate_Gf(MD[ifl], kn, is, ie, intervals[ifl], Mv);
     int sign_isie = 1-2*((is+ie)%2);
     int from_orig = Operators.sign()*sign_isie;
@@ -1430,7 +1607,7 @@ void CTQMC<Rand>::Segment_Remove_One_Kink(long long istep, int ifl)
     matrix_element = new_matrix_element;
     successful++;
     successfullC[ifl]++;
-    ComputeAverage(istep);
+    InvalidateAverages(true);
     t_accept.stop();
   }
   t_rm.stop();
@@ -1466,14 +1643,18 @@ void CTQMC<Rand>::Segment_Move_A_Kink(long long istep, int ifl)
   if (type==0) ratioD = TMD[ifl].Move_start_DetRatio(MD[ifl], kn, t_old, t_new, bfl, to_move, intervals[ifl]);
   else ratioD = TMD[ifl].Move_end_DetRatio(MD[ifl], kn, t_old, t_new, bfl, to_move, intervals[ifl]);
   int ip_old, ipo, ip_new;
-  Operators.TryMove(opera, t_old, to_move_o, ip_old, ipo, t_new, ip_new);
-  int op_i = min(ipo, ip_new), op_f = max(ipo, ip_new);
   t_trial2.stop();    
 
   t_trial3.start();
   double P_part = fabs(ratioD);
-  double exp_sum = Segment_ComputeTryalExponentSum(state_evolution_left,op_i,Operators, npraStates, cluster, 0,istep);
-  double ms = fabs(divide( Number(1.0, exp_sum), matrix_element));
+  double ms;
+  const SegmentEdit edit = type == nIntervals::cd ? SegmentEdit::MoveCreation : SegmentEdit::MoveAnnihilation;
+  const bool local = LocalSegmentRatio(ifl,t_old,t_new,edit,ms);
+  if (!local) {
+    Operators.TryMove(opera,t_old,to_move_o,ip_old,ipo,t_new,ip_new);
+    const double sum = Segment_ComputeTryalExponentSum(state_evolution_left,min(ipo,ip_new),Operators,npraStates,cluster,0,istep);
+    ms = fabs(divide(Number(1.0,sum),matrix_element));
+  }
   bool Accept = 1-rand() < ms*P_part;
   //double det = fabs(detD[ifl]*ratioD);
   double det = fabs(ratioD);
@@ -1481,8 +1662,11 @@ void CTQMC<Rand>::Segment_Move_A_Kink(long long istep, int ifl)
   
   if (Accept && ms>ratio_minM && det>ratio_minD){
     t_accept.start();
+    // A rejected local proposal never needs a reordered trial operator list.
+    if (local) Operators.TryMove(opera,t_old,to_move_o,ip_old,ipo,t_new,ip_new);
+    const int op_i = min(ipo,ip_new);
     Operators.Move(ip_old, ip_new);
-    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left, op_i, Operators,npraStates, cluster, Trace, Prob, istep);
+    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left, op_i, Operators,npraStates, cluster, Trace, segment_prefix);
     int i_new = intervals[ifl].FindIndex(t_new, t_old, type);
     if (type==0) TMD[ifl].Move_start_UpdateMatrix(MD[ifl], kn, t_old, t_new, bfl, to_move, i_new, intervals[ifl]);
     else TMD[ifl].Move_end_UpdateMatrix(MD[ifl], kn, t_old, t_new, bfl, to_move, i_new, intervals[ifl]);
@@ -1500,7 +1684,7 @@ void CTQMC<Rand>::Segment_Move_A_Kink(long long istep, int ifl)
     matrix_element = new_matrix_element;
     successful++;
     successfullM[ifl]++;
-    ComputeAverage(istep);
+    InvalidateAverages(true);
     t_accept.stop();
   }
   t_mv.stop();
@@ -1612,7 +1796,7 @@ void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
   if (Accept && ms>ratio_minM && det_a>ratio_minD && det_b>ratio_minD){
     t_accept.start();
     Operators.ExchangeTwo(ip_a, ip_b);
-    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left, min(ip_a,ip_b), Operators,npraStates, cluster, Trace, Prob, istep);
+    Number new_matrix_element = Segment_UpdateStateEvolution(state_evolution_left, min(ip_a,ip_b), Operators,npraStates, cluster, Trace, segment_prefix);
     if (fabs(fabs(divide(new_matrix_element,Number(1,exp_sum)))-1)>1e-5){
       cerr<<"at istep "<<istep<<" ERROR Different matrix elements m_new="<<new_matrix_element.exp_dbl()<<" m_old="<<exp_sum<<endl;
     }
@@ -1647,7 +1831,7 @@ void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
     successful++;
     successfullM[ifa]++;
     successfullM[ifb]++;
-    ComputeAverage(istep);
+    InvalidateAverages(true);
     t_accept.stop();
   }
   t_mv.stop();
@@ -1727,7 +1911,7 @@ void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl)
       successful++;
       successfullC[ifl]++;
 	    
-      ComputeAverage(istep);
+      InvalidateAverages();
     }
   }
 }
@@ -1805,7 +1989,7 @@ void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl)
       successful++;
       successfullC[ifl]++;
 	    
-      ComputeAverage(istep);
+      InvalidateAverages();
     }
   }
 }
@@ -1930,7 +2114,7 @@ void ComputeFrequencyPart_Slow(const NOperators& Operators, const mesh1D& iom, f
   }
 }
 template <class Rand>
-void CTQMC<Rand>::ComputeAverage(long long istep)
+void CTQMC<Rand>::ComputeAverage()
 {
   // components of observables:
   // 0 : nf
@@ -2063,6 +2247,17 @@ template <class Rand>
 void CTQMC<Rand>::StoreCurrentStateFast(function1D<double>& aver_observables, long long istep)
 {
 
+  // Rejected moves reuse the same observables. Between two fast samples,
+  // several accepted configurations may have come and gone; only the one
+  // actually being sampled contributes to the estimator.
+  if (averages_dirty) {
+    if (segment_probabilities_dirty) {
+      Segment_FillProb(state_evolution_left, Operators, cluster, Trace, matrix_element, Prob);
+      segment_probabilities_dirty = false;
+    }
+    ComputeAverage();
+    averages_dirty = false;
+  }
   int trusign = gsign;
   AProb.AddPart(Prob, trusign);
   aver_observables.AddPart(observables, trusign);
@@ -2095,6 +2290,66 @@ void CTQMC<Rand>::StoreCurrentStateFast(function1D<double>& aver_observables, lo
   */
 }
  
+// In a segment calculation the insertion is commonly a scalar multiple of
+// the creation operator. Njm_r carries its interaction coefficient. Empty
+// flavors can allow several starting states, so keep every surviving weight.
+template <class Rand>
+double CTQMC<Rand>::SegmentInsertion(int ip, long long istep) const
+{
+  const int bath = Operators.typ(ip)/2;
+  double result = 0;
+  for (const auto& entry : active_trace_weights) {
+    const int start = entry.first;
+    const int state = ip ? state_evolution_left[start][ip-1].istate : npraStates[start].istate;
+    const int kind = cluster.Njm_c(state,bath);
+    if (kind == 2)
+      return Get_N_at_Operator3(ip,Trace,matrix_element,state_evolution_left,state_evolution_right,
+                                Operators,npraStates,cluster,istep,&active_trace_weights);
+    if (kind == 1) result += entry.second * cluster.Njm_r(state,bath);
+  }
+  return result;
+}
+
+template <class Rand>
+void CTQMC<Rand>::MeasureSplinePair(int sign)
+{
+  if (spline_lookup.empty()) {
+    spline_lookup.resize(8192);
+    for (size_t i=0; i<spline_lookup.size(); ++i)
+      spline_lookup[i] = svd.tau.find(common::beta*i/spline_lookup.size());
+    estimator_knots.assign(cluster.Nvfl, vector<EstimatorKnot>(svd.tau.size()));
+  }
+  for (int ifl=0; ifl<cluster.N_ifl; ++ifl)
+    TMD[ifl].AccumulateFGKnots(estimator_knots,spline_lookup,svd,MD[ifl],
+                               intervals[ifl],Njcs1[ifl],sign);
+  // Bound the summation length. Flush the last partial block before sign
+  // normalization and MPI reduction. No Monte Carlo state or RNG is involved.
+  if (++pending_spline_samples == 128) FlushSplineMeasurements();
+}
+
+template <class Rand>
+void CTQMC<Rand>::FlushSplineMeasurements()
+{
+  if (!pending_spline_samples) return;
+  for (int ifl=0; ifl<cluster.N_ifl; ++ifl) {
+    for (int ind=0; ind<cluster.N_baths(ifl); ++ind) {
+      const int flavor = cluster.v2fl_index[ifl][ind];
+      vector<EstimatorKnot>& knots = estimator_knots[flavor];
+      for (size_t i=0; i<knots.size(); ++i) {
+        // ff2 stores (u_l, u_l'') interleaved, identically to FastInterp.
+        const double* basis = svd.ff2[i];
+        const EstimatorKnot& k = knots[i];
+        for (int l=0; l<svd.lmax; ++l) {
+          Gsvd[ifl](ind,l) += k.green*basis[2*l] + k.green_second*basis[2*l+1];
+          Fsvd1(flavor,l) += k.insertion*basis[2*l] + k.insertion_second*basis[2*l+1];
+        }
+        knots[i] = EstimatorKnot();
+      }
+    }
+  }
+  pending_spline_samples = 0;
+}
+
 template <class Rand>
 void CTQMC<Rand>::StoreCurrentState(long long istep)
 {
@@ -2155,6 +2410,16 @@ void CTQMC<Rand>::StoreCurrentState(long long istep)
 	  int Nk = intervals[ifl].size()/2;// number of psi^\dagger kinks
 	  Njcs1[ifl].resize(Nk);
 	}
+        const bool share_weights = !common::cmp_vertex && !reference_svd_measurement;
+        if (share_weights) {
+          active_trace_weights.clear();
+          for (int state=0; state<npraStates.size(); ++state) {
+            if (state_evolution_left[state].size() <= Operators.size()) continue;
+            const double weight = (Trace[state]/matrix_element).dbl();
+            if (fabs(weight) < 1e-10) continue;  // same cutoff as Get_N_at_Operator3
+            active_trace_weights.emplace_back(state,weight);
+          }
+        }
 	for (int ip=0; ip<Operators.size(); ip++){// We go over all operators of all baths to calculate N at psi^dagger(tau)
 	  int op = Operators.typ(ip);
 	  if (op%2 == nIntervals::cd){
@@ -2162,7 +2427,11 @@ void CTQMC<Rand>::StoreCurrentState(long long istep)
 	    int ifl = p_ifl.ifl; // type of bath
 	    int iis = intervals[ifl].index_s_1[p_ifl.in]; // which contructor
 	    if (fabs(intervals[ifl].time_s(iis)-Operators.t(ip))>1e-10) (*yout)<<"Times are different in StoreCurrentState t_interval="<<intervals[ifl].time_s(iis)<<" t_operators="<<Operators.t(ip)<<endl;
-	    Njcs1[ifl][iis] = Get_N_at_Operator3(ip,Trace,matrix_element,state_evolution_left,state_evolution_right,Operators,npraStates,cluster, istep);
+            if (share_weights && common::Segment)
+              Njcs1[ifl][iis] = SegmentInsertion(ip,istep);
+            else
+              Njcs1[ifl][iis] = Get_N_at_Operator3(ip,Trace,matrix_element,state_evolution_left,state_evolution_right,
+                                                   Operators,npraStates,cluster,istep,share_weights ? &active_trace_weights : nullptr);
 	  }
 	}
 	t_nj.stop();
@@ -2291,7 +2560,11 @@ void CTQMC<Rand>::StoreCurrentState(long long istep)
 	  }
 	}
 	t_vh.stop();
-      }else{ // only QHB2 but not cmp_vertex
+      }else if (!reference_svd_measurement){
+        t_fgf.start();
+        MeasureSplinePair(trusign);
+        t_fgf.stop();
+      }else{ // operator-resolved reference, QHB2 without a vertex
 	Gsvd_s.resize(ifl_dim2_max);
 	for (size_t ifl=0; ifl<N_ifl; ifl++){
 	  int Nk = intervals[ifl].size()/2;
@@ -2567,9 +2840,12 @@ double CTQMC<Rand>::sample(long long max_steps)
   for (int i=0; i<Trace.size(); i++) Zloc += Trace[i];
   
   matrix_element = Zloc;
-  ComputeAverage(0);
+  InvalidateAverages();
   aver_observables=0;
   Timer t_measure;
+#ifdef _TIME
+  (*yout) << "CTQMC timers: " << Timer::units() << " (nested scopes overlap)" << endl;
+#endif
   (*yout)<<"common::Segment="<<common::Segment<<endl;
   
   for (long long i=0; i<max_steps; i++){
@@ -2646,6 +2922,7 @@ double CTQMC<Rand>::sample(long long max_steps)
   }
 
   if (common::Qsvd){
+    FlushSplineMeasurements();
     for (size_t ifl=0; ifl<Gsvd.size(); ifl++) Gsvd[ifl] *= 1./asign;
     if (common::QHB2){
       /*
@@ -2841,7 +3118,7 @@ bool CTQMC<Rand>::RetrieveStatus(int my_rank, long long istep)
     // for MC evolution, it is irrelevant.
   }
   (*yout)<<endl;
-  ComputeAverage(0);
+  InvalidateAverages();
   CleanUpdate(0);
   return true;
 }
@@ -2898,7 +3175,7 @@ void CTQMC<Rand>::GlobalFlip(long long istep)
       
       matrix_element = new_matrix_element;
       successful++;
-      ComputeAverage(0);
+      InvalidateAverages();
     }
   }
 }
@@ -2971,7 +3248,7 @@ void CTQMC<Rand>::GlobalFlipFull(long long istep)
     double mms = divide(new_matrix_element,matrix_element);
     matrix_element = new_matrix_element;
     successful++;
-    ComputeAverage(0);
+    InvalidateAverages();
   }
 }
 

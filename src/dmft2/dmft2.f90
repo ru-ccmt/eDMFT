@@ -6,7 +6,7 @@ PROGRAM DMFT2
   USE defs, only: Ry2eV
   USE reallocate, only: 
   USE ams, only: init_ams
-  USE structure, only : natm, mult, rotij, tauij, pos, rotloc, BR1, ReadStructure,  WriteInfoStructure, DeallocateStructure, rot_spin_quantization, lattic
+  USE structure, only : natm, mult, rotij, tauij, pos, rotloc, BR1, read_precise_positions, ReadStructure,  WriteInfoStructure, DeallocateStructure, rot_spin_quantization, lattic
   USE xa2, only: init_xa2
   USE com, only: ef, elecn, emax, emin, nat, rel
   USE char, only: efmod, modus, modus1
@@ -140,6 +140,7 @@ PROGRAM DMFT2
   DO  ig=1,iord
      READ(20,111) ( (iz(J1,J2,ig),J1=1,3),TAU(J2,ig), J2=1,3 )
   enddo
+  call read_precise_positions(20, pos)
 111 FORMAT(3(3I2,F11.8/))                                              
   !
   ! The symmetry operations iz have just been read. Now correct it if necessary:

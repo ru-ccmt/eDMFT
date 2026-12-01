@@ -19,6 +19,7 @@ MODULE structure
   REAL*8                   :: BR1(3,3), BR2(3,3)
   REAL*8                   :: rot_spin_quantization(3,3)
 CONTAINS
+  include '../includes/read_precise_positions.inc'
   
   SUBROUTINE ReadStructure(fh_str) ! fh_str should be 20
     use error, ONLY: outerr
@@ -78,8 +79,9 @@ CONTAINS
     ALLOCATE(iz(3,3,iord),tau(3,iord),inum(iord))
     DO j=1,iord  ! iz(:,:,iord) - all symmetry transformations
                  ! tau(:,iord)  - translations
-       READ(20,1101) ( (iz(j1,j2,j),j1=1,3),tau(j2,j),j2=1,3 ),inum(j)
+       READ(fh_str,1101) ( (iz(j1,j2,j),j1=1,3),tau(j2,j),j2=1,3 ),inum(j)
     ENDDO
+    call read_precise_positions(fh_str, pos)
     
 1000 FORMAT(A80)
 1010 FORMAT(A4,23X,I3,1x,a4,/,13X,A4,18X,A4)                                 

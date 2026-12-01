@@ -24,6 +24,7 @@ import bctqmc
 from imp2lattc import ImpurityLatticeConnection, SimplifySiginds, iSigindDropNegative, ConvertFromLatticeToImp, Connect_ImpurityProjector
 import builtins
 import dmft2_step
+from impurity_gdiff import record_green_difference
 
 utime = '/usr/bin/time'  # This time function is compatible with w2k timing
 
@@ -682,12 +683,15 @@ def SGather(ROOT, fh_info, p, m_extn=''):
     fh_info.flush()
     subprocess.check_call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
 
-def SJoin(ROOT, fh_info, p, m_extn=''):    
-    cmd = ROOT+'/sjoin.py -m '+str(p['mix_delta'])
-    if m_extn: cmd += ' -l '+m_extn + ' -a '+str(p['EimpAverage'])
-    if p['rCF'] is not None: cmd += ' -c "'+ p['rCF']+'"'
-    print('#<sjoin>: ', cmd, file=fh_info)
-    info=subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
+def SJoin(ROOT, fh_info, p, m_extn=''):
+    cmd = [os.path.join(ROOT, 'sjoin.py'), '-m', str(p['mix_delta'])]
+    if m_extn:
+        cmd += ['-l', m_extn, '-a', str(p['EimpAverage'])]
+    if p['rCF'] is not None:
+        cmd += ['-c', p['rCF']]
+    print('#<sjoin>:', ' '.join(cmd), file=fh_info, flush=True)
+    # A failed join leaves no current impurity bath; do not launch the solver.
+    subprocess.check_call(cmd, stdout=fh_info, stderr=fh_info)
 
 def Prepare_dmft1(dmfe, p, para, wopt, fh_info):
     __updn = '--up'  if wopt['updn'] else ''
@@ -1064,10 +1068,13 @@ if __name__ == '__main__':
     imp2latt = ImpurityLatticeConnection( cols, icols, fh_info)
     print('Impurity-lattice connection: imp2latt=', imp2latt, file=fh_info)
     
-    fh_pinfo.write( '%3s %3s.%4s %12s %12s ' % ('#', '#','#','mu','Vdc') )
+    fh_pinfo.write('%6s %6s %6s %12s %12s ' % ('# row0', 'cycle', 'charge', 'mu', 'Vdc'))
     fh_pinfo.write( '%15s %15s %15s ' % ('Etot', 'Ftot+T*Simp', 'Ftot+T*Simp') )
-    for iat in list(iSigind.keys()):   # Over all inequivalent impurity problems
-        fh_pinfo.write( '%12s %12s %12s %12s ' % ('n_latt', 'n_imp','Eimp[0]','Eimp[-1]') )
+    for index, iat in enumerate(iSigind):
+        fh_pinfo.write('%12s %12s ' % ('n_latt', 'n_imp'))
+        if index == 0:
+            fh_pinfo.write('%12s ' % 'Gdiff0_avg')
+        fh_pinfo.write('%12s %12s ' % ('Eimp[0]', 'Eimp[-1]'))
     fh_pinfo.write('\n')
     fh_pinfo.flush()
 
@@ -1220,7 +1227,6 @@ if __name__ == '__main__':
         print('\n   start'+(' '*8)+ time.asctime()+' with lapw0 ('+str(1)+'/'+str(p['riter'])+' to go)', file=fday)
         
         # Starting with LAPW
-        print('\n   cycle %s \t%s %s/%s to go\n' % (0,time.asctime(),charge_cycles,charge_cycles%p['riter']), file=fday)
         update_lapw(fday, w2k, dmfe, p, para, wopt, fh_info)
 
     if para and (not p['dftKS']): convert_processes.convert(wopt['so'], fh_info)
@@ -1236,6 +1242,10 @@ if __name__ == '__main__':
     print('Relaxing Structure=', RelaxingStructure, file=fh_info)
     
     while icycle < charge_cycles:
+        # The first suffix in sig.inp.<cycle>.<solve> labels this entire cycle.
+        # Its impurity solves and its later charge updates have separate substeps.
+        cycle_number = icycle + 1
+        print(f'\n   starting cycle {cycle_number} of {charge_cycles}  {time.asctime()}\n', file=fday, flush=True)
 
         if (icycle>0): # Does not exists yet. Will find it after dmft1
             (nl_imp,nd_imp) = FindLatticeNd(w2k.case, wopt['m_extn'], inl.siginds, imp2latt, fh_info, scf_name='scf2')
@@ -1244,6 +1254,7 @@ if __name__ == '__main__':
         # DMFT loop         #
         #####################
         sigmas=[]
+        gdiff0 = nan  # frozen cycles have no new impurity measurement
         itt = 0
         n_imp = zeros(len(list(iSigind.keys())))
         
@@ -1259,7 +1270,7 @@ if __name__ == '__main__':
         
         while itt < p['max_dmft_iterations']:
             
-            extn = str(icycle+1)+'.'+str(itt+1)  # Extension for the output files
+            extn = f'{cycle_number}.{itt + 1}'
             p.refresh()                          # updating parameters in case user changes them
             
             # Recomputing the chemical potential, but only if more than one DMFT step. Otherwise EF was recomputed in charge-SC step.
@@ -1300,6 +1311,11 @@ if __name__ == '__main__':
                     n_imp[iat] += ni
                     measured_occupations[iat] = ni
                     print('STOP  IMPURITY_'+str(iat), file=sys.stderr)
+                # sjoin has just produced the lattice G for this solve. A
+                # disabled dmft1 step can leave a previous geometry's G here.
+                gdiff0 = nan
+                if inl.matsubara and p['runGF'] and p['solver'] in ('CTQMC', 'BCTQMC'):
+                    gdiff0 = record_green_difference(extn, icols, solver, fh_info, first_solve=nimp == 1)
                 SGather(dmfe.ROOT, fh_info, p, wopt['m_extn'])
                 
                 IEorb = 0.0
@@ -1331,7 +1347,7 @@ if __name__ == '__main__':
                 shutil.copy2('sig.inp','sig.inp.'+extn)
                 sigmas.append('sig.inp.'+extn) # save the filename
                 
-            print('------- DMFT part of the step # ', itt, 'done ---------\n', file=fh_info)
+            print(f'------- DMFT step {extn} done ---------\n', file=fh_info)
             fh_info.flush()
 
             itt += 1   # END DMFT INNER LOOP
@@ -1361,6 +1377,7 @@ if __name__ == '__main__':
         
         lda_steps = range(p['max_lda_iterations'])
         for ita in lda_steps:
+            charge_step = ita + 1
             if ita%2 == 1 : p.refresh()
 
             dEF, recomputeEF = lattice_charge_step(
@@ -1401,25 +1418,27 @@ if __name__ == '__main__':
             if block is not None:
                 block.check_ordinary(drho, dene, p)
 
-            # Writting to info.iterate file
+            # One row per charge update; the file suffix after the dot counts impurity solves.
             if os.path.isfile('EF.dat'): EF = float(open('EF.dat').read())
             (ETOT,SUM,XSUM,YSUM,ZSUM,EORB,XEORB,ZEORB) = FindEtot(w2k.case,wopt)
             
-            fh_pinfo.write( '%3d %3s.%4s %12.6f %12.6f %15.6f %15.6f %15.6f ' % (istep0, icycle, ita, EF, Vdc, ETOT, ETOT-SUM+ZSUM-EORB+ZEORB, ETOT-SUM+YSUM-EORB+XEORB) )
-            for iat in list(iSigind.keys()):   # Over all inequivalent impurity problems
+            fh_pinfo.write('%6d %5d. %6d %12.6f %12.6f %15.6f %15.6f %15.6f ' %
+                           (istep0, cycle_number, charge_step, EF, Vdc, ETOT,
+                            ETOT-SUM+ZSUM-EORB+ZEORB, ETOT-SUM+YSUM-EORB+XEORB))
+            for index, iat in enumerate(iSigind):
                 if os.path.exists('imp.'+str(iat)+'/Eimp.inp'):
                     fEimp = open('imp.'+str(iat)+'/Eimp.inp', 'r')
                     (Eimp,Olap,Edc) = [array([float(x) for x in line.split('#')[0].split()]) for line in fEimp.readlines()]  # throw out comments
                 else: # If runGF=False, this is not available
                     Eimp=array([0,0])
-                fh_pinfo.write( '%12.6f %12.6f %12.6f %12.6f ' % (nc[iat], n_imp[iat], Eimp[0], Eimp[-1]) )
+                fh_pinfo.write('%12.6f %12.6f ' % (nc[iat], n_imp[iat]))
+                if index == 0:
+                    fh_pinfo.write('%12.5e ' % gdiff0)
+                fh_pinfo.write('%12.6f %12.6f ' % (Eimp[0], Eimp[-1]))
             fh_pinfo.write('\n')
             fh_pinfo.flush()
             istep0 += 1
-            print('------- LDA(charge) step', ita, icycle, 'done ---------', file=fh_info)
-            
-            istep1 = icycle+1
-            istep2 = ita+1
+            print(f'------- charge step {charge_step} of cycle {cycle_number} done ---------', file=fh_info)
 
             if fstc.AreWeRelaxingStructure(w2k.case):
                 succi = False # Do not stop DFT iterations when relaxing structure
@@ -1428,12 +1447,8 @@ if __name__ == '__main__':
             else:
                 succi = (drho<p['cc'] and dene<p['ec'] and (block is None or block.frozen))
                 
-            if succi or ita==(p['max_lda_iterations']-1):
-                istep1 += 1
-                istep2 = 1
-            
-            cycles_left = builtins.max(0, charge_cycles-istep1)
-            print('\n:ITT%-2d   cycle %s \t%s %s/%s to go\n' % (istep2, istep1,time.asctime(),cycles_left,cycles_left%p['riter']), file=fday)
+            print(f'\n:ITT{charge_step:<2d}   cycle {cycle_number}   charge step completed  {time.asctime()}\n',
+                  file=fday, flush=True)
             
             # At a cycle boundary, wait for the outer stopping decision. The
             # last potential must be generated with the final LAPW0 mode.

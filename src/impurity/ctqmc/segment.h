@@ -46,13 +46,37 @@ double Segment_ComputeTryalExponentSum(function2D<NState>& state_evolution_left,
 }
 
 
-Number Segment_UpdateStateEvolution(function2D<NState>& state_evolution_left, int op_i, const NOperators& Operators, const function1D<NState>& praStates, const ClusterData& cluster,
-				    function1D<Number>& Trace, function2D<double>& Prob, long long istep)
+// Equal-time state probabilities are only accumulated by StoreCurrentStateFast.
+inline void Segment_FillProb(const function2D<NState>& state_evolution_left, const NOperators& Operators,
+                             const ClusterData& cluster, const function1D<Number>& Trace,
+                             const Number& total_trace, function2D<double>& Prob)
 {
-  int npra = praStates.size();
-  int nsize = Operators.size();
-  for (int ist=0; ist<npra; ist++) Prob(ist,0) = 0.0;
-  
+  const int nsize = Operators.size();
+  for (int ist=0; ist<Trace.size(); ++ist) Prob(ist,0) = 0.0;
+  if (nsize == 0) {
+    for (int ist=0; ist<Trace.size(); ++ist) Prob(ist,0) = cluster.P_atom(ist,0);
+    return;
+  }
+  for (int ist=0; ist<Trace.size(); ++ist) {
+    if (Trace[ist].mantisa == 0.0) continue;
+    const double weight_of_chain = divide(Trace[ist], total_trace);
+    if (abs(weight_of_chain) < 1e-10) continue;
+    for (int ip=0; ip<nsize-1; ++ip) {
+      const int state = state_evolution_left(ist,ip).istate;
+      Prob(state-1,0) += weight_of_chain*(Operators.t(ip+1)-Operators.t(ip))/common::beta;
+    }
+    Prob(ist,0) += weight_of_chain*(1-(Operators.t(nsize-1)-Operators.t(0))/common::beta);
+  }
+}
+
+Number Segment_UpdateStateEvolution(function2D<NState>& state_evolution_left, int op_i, const NOperators& Operators,
+                                    const function1D<NState>& praStates, const ClusterData& cluster,
+                                    function1D<Number>& Trace, vector<vector<Number>>& prefix)
+{
+  const int npra = praStates.size();
+  const int nsize = Operators.size();
+  constexpr int block_size = 32;
+  prefix.resize(npra);
   Number ms=0;
   for (int ist=0; ist<npra; ist++){
     Trace[ist]=0;
@@ -62,6 +86,20 @@ Number Segment_UpdateStateEvolution(function2D<NState>& state_evolution_left, in
     double mantisa=1;
     double survived_exp_sum=0.0;
     int ip=0;
+    // op_i is the first changed operator. Checkpoint k contains the signed
+    // operator product and accumulated exponent after (k+1)*block_size
+    // operators. Keep complete unchanged blocks only. The atomic state at
+    // that boundary already lives in state_evolution_left. Resuming the
+    // two accumulators preserves the original floating-point summation order.
+    auto& row = prefix[ist];
+    const int keep = std::min<int>(row.size(), op_i / block_size);
+    row.resize(keep);
+    if (keep) {
+      ip = keep * block_size;
+      istate = state_evolution_left(ist,ip-1).istate;
+      mantisa = row.back().mantisa;
+      survived_exp_sum = row.back().exponent;
+    }
     for (; ip<nsize; ++ip){                     // go over the all operators
       //survived_exp_sum += Operators.exp_(ip)(istate,0); // This is like Evolve
       survived_exp_sum += Operators.exp_(ip)[istate-1]; // This is like Evolve
@@ -74,6 +112,7 @@ Number Segment_UpdateStateEvolution(function2D<NState>& state_evolution_left, in
       }
       mantisa *= cluster.FM(iop,istate)(0,0);          // This is like apply
       istate = new_istate;
+      if ((ip+1) % block_size == 0) row.emplace_back(mantisa, survived_exp_sum);
     }
     if (survived && istate==praStates[ist].istate){
       //survived_exp_sum += Operators.exp_last()(istate,0); // This is like Evolve
@@ -85,19 +124,6 @@ Number Segment_UpdateStateEvolution(function2D<NState>& state_evolution_left, in
     state_evolution_left[ist].resize(ip); // we have stored state evolution, remember the new size
   }
 
-  if (nsize==0){
-    for (int ist=0; ist<npra; ist++) Prob(ist,0) = cluster.P_atom(ist,0);
-  }else{
-    for (int ist=0; ist<npra; ist++){
-      double weight_of_chain = divide(Trace[ist],ms);
-      if (abs(weight_of_chain)<1e-10) continue;
-      for (int ip=0; ip<nsize-1; ++ip){                     // go over the all operators
-	int istate = state_evolution_left(ist,ip).istate;
-	Prob(istate-1,0) += weight_of_chain*(Operators.t(ip+1)-Operators.t(ip))/common::beta;
-      }
-      Prob(ist,0) +=  weight_of_chain*(1-(Operators.t(nsize-1)-Operators.t(0))/common::beta);
-    }
-  }
   return ms;
 }
 

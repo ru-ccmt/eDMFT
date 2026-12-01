@@ -63,7 +63,12 @@ significant digits, its target (cc), and whether the unrounded value meets
 that target. Energy convergence (ec) is still checked.
 A small force while :DIS is large calls for more electronic iterations.
 During STRFT, the second log shows preparation and
-the individual GMRES residuals. It is rewritten for each dmft2 call.
+the individual GMRES residuals. Each new call starts a fresh progress log and
+retains the latest completed screened measurement, labeled with its geometry.
+Look for SCREENED TOTALS AT THE MEASURED GEOMETRY in case.outputdmf2_response
+for the tensile stress tensor, compression-positive pressure and Cartesian
+forces on the reported inequivalent atoms. During ordinary iterations the
+retained block refers to the previous screened geometry.
 During FOR, case.scfm can list a very large pressure marked partial.
 The ordinary pass lacks the full valence stress. Only the completed STRFT
 tensor in case.relax/history is used to update the lattice. The log reports
@@ -132,3 +137,45 @@ iteration limits. An exhausted limit or failed response is reported. Restart
 run_dmft.py in the same directory to continue from the saved geometry and
 charge. A cell-step journal supports recovery after an interrupted update.
 Keep each case.relax directory with its own calculation.
+
+Pure DFT with run_dft.py
+------------------------
+
+Start from an initialized, spin-unpolarized scalar-relativistic WIEN2k case
+with a case.struct and a case.clmsum. Use the patched WIEN2k 24 installation
+and the eDMFT installation that provides the DFT response workers. The energy
+functional is set in case.in0. For example, put "TOT  XC_PBESOL" on line 1.
+Use Mermin occupations on line 3 of the active case.in2 or case.in2c, e.g.
+"TEMPS    0.002" (the width is in Ry). Use the same width and k mesh in all
+structures being compared. No params.dat, impurity solver or self-energy is
+required. Use a separate calculation directory for each phase and pressure.
+
+    run_dft.py --relax
+    run_dft.py --relax --pressure -0.5
+    tail -f CASE.relax/history
+
+The first command targets zero external pressure. The second targets 0.5 GPa
+of tension. The cell optimizer uses P = -Tr(stress)/3 for a tensile stress
+tensor. The history prints this compression-positive pressure. Its residual
+is the largest absolute principal stress of the symmetry-projected
+(stress + P_external I), so hydrostatic equilibrium also requires the allowed
+deviatoric components to vanish.
+
+At each cell, ordinary LAPW forces drive MSR1a. Once forces are small, MSR1
+holds the ions while charge converges. If the force grows again at converged
+charge, internal relaxation resumes. A fresh fixed-position STRFT cycle
+then supplies native atomic forces and the screened pure-DFT stress.
+Each cell change transports the integrated charge, resets the mixer history
+and retains the space group and muffin-tin radii. The default thresholds are
+0.5 mRy/Bohr for the largest allowed atomic force, 0.02 GPa for the principal
+stress residual and 1e-6 for the charge distance. Use -c to change the charge
+tolerance, -N for the per-cell SCF limit and --cell-steps for the number of
+stress measurements per invocation (default 20). An ordinary run without
+--relax retains its 1e-3 charge default.
+
+The live case.struct and case.clmsum follow the relaxation. Numbered
+CASE.relax/ directories contain the measured structures and measurement.json.
+CASE.output2_response points to the latest analytic stress report. On normal
+exit or interruption the driver restores the original input-mode headers.
+If the cell-step budget is exhausted, rerun the same command to continue
+from the last measured geometry.

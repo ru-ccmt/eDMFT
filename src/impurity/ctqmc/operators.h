@@ -65,12 +65,15 @@ public:
   void ExchangeTwo(int ip_a, int ip_b);
 
   int FindSuccessive(int opera, int which, int istart) const;
+  int FindByTimeOrOrdinal(int opera, double tau, int ordinal) const;
+  int FirstAfter(double tau) const;
   int FindIndex(int opera, double tc, int lo, int istep) const;
   int FindIndexSlow(int opera, double tc) const;
   int FindExactTime(double tc, int lo) const;
   void Resize(int newNmax);
   void ReleaseSomeTempMemory();
 private:
+  vector<unsigned char> used_after_move;
   void ChangeEntry(int isort, double time_, int type_, double dt, int new_place, function1D<int>& x_index, const IntervalIndex& p_ifl_);
   void Add(int op, double t, int& is, int& count, const IntervalIndex& iflx);
   int Remove(int to_remove);
@@ -162,6 +165,28 @@ inline int NOperators::FindSuccessive(int opera, int which, int istart=0) const
   if (i==nsize){cout<<"Could not find in FindSuccessive!! "<<nsize<<" "<<opera<<" "<<which<<" "<<istart<<endl;}
  label:
   return i;
+}
+
+// Chronological position strictly after tau. Ties at tau belong on its left.
+inline int NOperators::FirstAfter(double tau) const
+{
+  int lo = 0, hi = size();
+  while (lo < hi) {
+    int mid = lo + (hi-lo)/2;
+    if (t(mid) <= tau) lo = mid+1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Both the bath and global lists store the same time. Keep the original
+// type/ordinal lookup for coincident times or an inconsistent time record.
+inline int NOperators::FindByTimeOrOrdinal(int opera, double tau, int ordinal) const
+{
+  const int pos = FirstAfter(tau)-1;
+  if (pos >= 0 && t(pos) == tau && typ(pos) == opera &&
+      (pos == 0 || t(pos-1) != tau)) return pos;
+  return FindSuccessive(opera,ordinal);
 }
 
 inline int NOperators::FindIndex(int opera, double tc, int lo=0, int istep=-1) const
@@ -418,12 +443,12 @@ inline void NOperators::Move(int ip_old, int ip_new)
   // after the step is accepted
   int nsize = size();
   for (int i=0; i<Empty_used; i++) Empty.pop_front();
-  for (int i=0; i<nsize; i++){
-    int ii = index[i]; bool used=false;
-    for (int j=0; j<nsize; j++) // is this index still used?
-      if (ii==tr_index[j]){ used=true; break;}
-    if (!used) Empty.push_back(ii);
-  }
+  // Preserve the old free-list ordering. Marking the trial slots once
+  // makes this linear in the list capacity instead of quadratic in order.
+  used_after_move.assign(index.size(),0);
+  for (int i=0; i<nsize; ++i) used_after_move[tr_index[i]]=1;
+  for (int i=0; i<nsize; ++i)
+    if (!used_after_move[index[i]]) Empty.push_back(index[i]);
   if (size()!=nsize) cerr<<"Did not correctly fill up Empty array!"<<endl;
   for (int i=0; i<nsize; i++) index[i] = tr_index[i];
   ChangeEntry(nsize+1,  common::beta,  -1,  common::beta-time[index[nsize-1]], index.size(), index, -1);
@@ -434,7 +459,7 @@ inline bool NOperators::Try_Move_(int opera, double t_old, int i_old, double& t_
 {// Only trial step // migh succeed or might not. This step should not modify the status of the system
   // This is very optimized routine which is called at every trial to move a kink.
   // With simple lookups in the table tries to determin if the matrix element is zero or not.
-  int ip_old = FindSuccessive(opera, i_old);
+  int ip_old = FindByTimeOrOrdinal(opera,t_old,i_old);
   if (time[index[ip_old]]!=t_old) cerr<<"TryMove_basic failed, did not find the right time "<<t_old<<" "<<time[index[ip_old]]<<endl;
   
   int nsize = size();
@@ -503,7 +528,7 @@ inline void NOperators::TryMove(int opera, double t_old, int i_old, int& ip_old,
   // After the lookup was successful, the matrix element is probably nonzero and the move has a finite probability.
   // This is still a trial step and therefore should not modify the status of the system. However, it has to
   // give the matrix element of the trial "new" configuration.
-  ip_old = FindSuccessive(opera, i_old);
+  ip_old = FindByTimeOrOrdinal(opera,t_old,i_old);
   if (time[index[ip_old]]!=t_old){
     cerr<<"TryMove_basic failed, did not find the right time "<<t_old<<" "<<time[index[ip_old]]<<endl;
   }

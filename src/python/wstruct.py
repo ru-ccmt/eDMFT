@@ -7,6 +7,22 @@ from numpy import *
 from numpy import linalg
 import sys
 
+def _position_fields(position):
+    # A negative fraction fits F10.8 when its leading zero is omitted.
+    fields = [f'{v:.8f}'.replace('-0.', '-.').rjust(10) for v in position]
+    if len(''.join(fields)) != 30:
+        raise ValueError('Fractional coordinate exceeds the STRUCT F10.8 field')
+    return f'X={fields[0]} Y={fields[1]} Z={fields[2]}'
+
+def precise_position_footer(positions, *, preserve=False):
+    """Preserve the optional block or create it when F10.8 would lose digits."""
+    coords = asarray(positions)
+    if not preserve and array_equal(coords, around(coords, decimals=8)):
+        return ''
+    return 'Precise positions\n' + ''.join(
+        ''.join(f'{v:20.15f}' for v in row) + '\n' for row in coords)
+
+
 class Struct:
     def __init__(self, inAngs=True):
         self.tobohr = 1/0.5291772083
@@ -14,6 +30,7 @@ class Struct:
         ort2rho = array([[1/sqrt(3),1/sqrt(3),-2/sqrt(3)],[-1,1,0],[1,1,1]])
         hex2rho = hex2ort @ ort2rho
         self.rho2hex = linalg.inv(hex2rho)
+        self.has_precise_positions = False
         self.HRtransf = False
         self.inAngs = inAngs
         
@@ -57,6 +74,7 @@ class Struct:
         
     def ReadStruct(self, fname, log=sys.stdout):
         f = open(fname, 'r')
+        self.has_precise_positions = False
         self.title = next(f).strip()
         line = next(f)
         self.lattyp = line[0:4].strip()
@@ -122,9 +140,9 @@ class Struct:
         self.timat=[]
         self.tau=[]
         
-        line = next(f)
+        line = next(f, '')
         dt = line.split()
-        if len(line)<2 or dt[1][:6]!='NUMBER':
+        if len(dt)<2 or dt[1][:6]!='NUMBER':
             f.close()
             print('No symmetry operations yet!', file=log)
             return
@@ -141,7 +159,22 @@ class Struct:
                 print('WARNING : issues with reading symmetry operations in struct file at isym=', isym+1, 'ii=', ii, file=log)
                 f.close()
                 return
-        f.close()
+        with f:
+            if next(f, '').rstrip() == 'Precise positions':
+                # Native LAPW1 uses this block for the phase exp(i K.R).
+                # A mismatch beyond the displayed precision can indicate an
+                # old footer left behind after editing the ATOM records.
+                coords = empty_like(self.pos)
+                for site, displayed in enumerate(self.pos):
+                    fields = next(f, '').split()
+                    if len(fields) != 3:
+                        raise ValueError(f"{fname}: invalid Precise positions record at site {site+1}")
+                    coords[site] = [float(x.replace('D', 'E').replace('d', 'e')) for x in fields]
+                    delta = coords[site] - displayed
+                    if not isfinite(delta).all() or abs(delta-rint(delta)).max() > 1e-8:
+                        raise ValueError(f"{fname}: inconsistent site and Precise positions records at site {site+1}")
+                self.pos = coords
+                self.has_precise_positions = True
         
     def WriteStruct(self, fname=None, log=sys.stdout):
         if self.inAngs:
@@ -199,11 +232,11 @@ class Struct:
             print('{:10.6f}{:10.6f}{:10.6f}{:10.6f}{:10.6f}{:10.6f}'.format(self.a,self.b,self.c,self.alpha,self.beta,self.gamma), file=f)
             index = 0
             for jatom in range(self.nat):
-                print('ATOM{:4d}: X={:10.8f} Y={:10.8f} Z={:10.8f}'.format(self.iatnr[jatom],*self.pos[index,:]), file=f)
+                print('ATOM{:4d}: {}'.format(self.iatnr[jatom], _position_fields(self.pos[index,:])), file=f)
                 print('          MULT={:2d}          ISPLIT={:2d}'.format(self.mult[jatom],self.isplit[jatom]), file=f)
                 index += 1
                 for m in range(1,self.mult[jatom]):
-                    print('    {:4d}: X={:10.8f} Y={:10.8f} Z={:10.8f}'.format(self.iatnr[jatom],*self.pos[index,:]),file=f)
+                    print('    {:4d}: {}'.format(self.iatnr[jatom], _position_fields(self.pos[index,:])),file=f)
                     index += 1
                 
                 # fix for label not in position3, PB June 2016
@@ -224,6 +257,11 @@ class Struct:
                     print('{:2d}{:2d}{:2d} {:10.8f}'.format(*self.timat[iord,j,:], self.tau[iord,j]), file=f)
                 print('      {:2d}'.format(iord+1), file=f)
 
+            f.write(self._precise_footer())
+
+    def _precise_footer(self):
+        return precise_position_footer(self.pos, preserve=self.has_precise_positions)
+
     def flat(self, notflat):
         '''Return a flat view of given data as a list.
         Example: if w.mult = [2,4] and w.aname = ['V', 'O']
@@ -243,11 +281,11 @@ class Struct:
         lines += '{:10.6f}{:10.6f}{:10.6f}{:10.6f}{:10.6f}{:10.6f}\n'.format(self.a,self.b,self.c,self.alpha,self.beta,self.gamma)
         index = 0
         for jatom in range(self.nat):
-            lines += 'ATOM{:4d}: X={:10.8f} Y={:10.8f} Z={:10.8f}\n'.format(self.iatnr[jatom],*self.pos[index,:])
+            lines += 'ATOM{:4d}: {}\n'.format(self.iatnr[jatom], _position_fields(self.pos[index,:]))
             lines += '          MULT={:2d}          ISPLIT={:2d}\n'.format(self.mult[jatom],self.isplit[jatom])
             index += 1
             for m in range(1,self.mult[jatom]):
-                lines += '    {:4d}: X={:10.8f} Y={:10.8f} Z={:10.8f}\n'.format(self.iatnr[jatom],*self.pos[index,:])
+                lines += '    {:4d}: {}\n'.format(self.iatnr[jatom], _position_fields(self.pos[index,:]))
                 index += 1
             R0s='{:10.9f}'.format(self.r0[jatom])
             lines += '{:10s} NPT={:5d}  R0={:10s} RMT={:10.5f}   Z:{:10.5f}\n'.format(self.aname[jatom], self.jrj[jatom], R0s[1:], self.rmt[jatom], self.Znuc[jatom])
@@ -260,7 +298,7 @@ class Struct:
             for j in range(3):
                 lines += '{:2d}{:2d}{:2d} {:10.8f}\n'.format(*self.timat[iord,j,:], self.tau[iord,j])
             lines += '      {:2d}\n'.format(iord+1)
-        return lines
+        return lines + self._precise_footer()
         
 if __name__ == '__main__':
     if len(sys.argv)<2:

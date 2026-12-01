@@ -100,3 +100,5 @@ check-rela-operator: dmft2
 	    EDMFT_STRESS_RELA_REFERENCE=1 "$$trial_dir/check" write "$$trial_dir/reference"; \
 	    EDMFT_STRESS_RELA_REFERENCE=0 "$$trial_dir/check" check "$$trial_dir/reference"; \
 	done
+
+structure.o: ../includes/read_precise_positions.inc

@@ -10,11 +10,77 @@ import brod  # should be replaced by system call
 import subprocess
 import dmft_DC
 import builtins
+import gzip
+from pathlib import Path
+import tarfile
+import tempfile
+import zlib
 
 Default_CoulombF = 'Ising'
 mom=0       # We need those variables to be global in order to use python exect
 TrSigmaG=0  # We need those variables to be global in order to use python exect
             
+def _restore_status_archive(directory, log):
+    """Restore a single generation of rank checkpoints before launching MPI."""
+    directory = Path(directory)
+    rank_name = re.compile(r'status\.[0-9]{3,}')
+    if builtins.any(rank_name.fullmatch(p.name) and p.is_file()
+                    for p in directory.glob('status.*')):
+        return  # Never fill the gaps in a live set with an older generation.
+
+    for name in ('status_1.tgz', 'status_2.tgz'):
+        archive = directory / name
+        if not archive.is_file():
+            continue
+        with tempfile.TemporaryDirectory(dir=directory, prefix='.restore-status-') as tmp:
+            staged = Path(tmp)
+            try:
+                # Older drivers wrote flat tar archives. Accept an optional './'
+                # prefix, and copy only regular rank files, never paths or links.
+                with gzip.open(archive, 'rb') as stream:
+                    with tarfile.open(fileobj=stream, mode='r|') as tar:
+                        for member in tar:
+                            label = member.name
+                            if label.startswith('./'):
+                                label = label[2:]
+                            if not rank_name.fullmatch(label):
+                                continue
+                            dest = staged / label
+                            if not member.isfile() or member.size == 0 or dest.exists():
+                                raise tarfile.ReadError('invalid or duplicate checkpoint ' + label)
+                            with tar.extractfile(member) as src, dest.open('wb') as out:
+                                shutil.copyfileobj(src, out)
+                    # tar can reach its end markers before gzip checks its CRC.
+                    while stream.read(1024 * 1024):
+                        pass
+                files = sorted(staged.iterdir())
+                if not files:
+                    raise tarfile.ReadError('no rank checkpoints')
+            except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError) as error:
+                print(f'WARNING: skipping {archive}: {error}', file=log, flush=True)
+                continue
+
+            # Publish only after the complete archive passed validation. A hard
+            # link cannot overwrite a live file. Undo any partial publication
+            # on a filesystem error, and report it before launching the solver.
+            published = []
+            try:
+                for checkpoint in files:
+                    dest = directory / checkpoint.name
+                    os.link(checkpoint, dest)
+                    published.append(dest)
+            except OSError:
+                for dest in published:
+                    dest.unlink()
+                raise
+            print(f'Restored {len(files)} CTQMC rank checkpoints from {archive}',
+                  file=log, flush=True)
+            return
+    if (directory / 'status_1.tgz').exists() or (directory / 'status_2.tgz').exists():
+        print('WARNING: no usable CTQMC checkpoint archive; starting fresh chains',
+              file=log, flush=True)
+
+
 class IMP_CTQMC:
     """Wrapper for ctqmc
     """
@@ -365,15 +431,18 @@ class IMP_CTQMC:
         
         shutil.copy2(self.dir+self.sparams['Delta'], self.dir+self.sparams['Delta']+'.'+extn)
         
-        # saving three previous steps of status files, in case we need to restart from previous steps.
-        if os.path.exists(self.dir+'status_2.tgz'):
-            shutil.move(self.dir+'status_2.tgz', self.dir+'status_3.tgz')
-        if os.path.exists(self.dir+'status_1.tgz'):
-            shutil.move(self.dir+'status_1.tgz', self.dir+'status_2.tgz')
-        if os.path.exists(self.dir+'status.000'):
+        # The first solve may receive just an archive. Restore it before any
+        # backup rotation; copying it to another generation would evict useful
+        # history without creating a new Monte Carlo configuration.
+        if not os.path.isfile(self.dir+'status.000'):
+            _restore_status_archive(self.dir, self.fh_info)
+        else:
+            if os.path.exists(self.dir+'status_2.tgz'):
+                shutil.move(self.dir+'status_2.tgz', self.dir+'status_3.tgz')
+            if os.path.exists(self.dir+'status_1.tgz'):
+                shutil.move(self.dir+'status_1.tgz', self.dir+'status_2.tgz')
             cmd = 'cd '+self.dir+'; tar czvf status_1.tgz status.*'
             ret = subprocess.call(cmd,shell=True,stderr=self.fh_info,stdout=self.fh_info)
-        
 
         # Below we execute ctqmc
         cmd = 'cd '+self.dir+'; '+self.mpi_prefix+' '+self.q_exe+' '+self.PARAMS+' > nohup_imp.out 2>&1 '

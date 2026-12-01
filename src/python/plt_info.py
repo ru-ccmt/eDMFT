@@ -6,7 +6,8 @@ Ry2eV = 13.60569193
 
 if __name__ == '__main__':
     
-    dat = np.loadtxt('info.iterate')
+    # Restart histories can contain rows from both sides of the column-11 addition.
+    dat = np.loadtxt('info.iterate', usecols=range(10), ndmin=2)
     ind=[]
     istr=0
     for j in range(len(dat)-1):

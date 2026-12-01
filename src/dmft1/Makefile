@@ -87,3 +87,5 @@ clean:
 	$(CMP) -c $< -m $*
 
 
+
+structure.o: ../includes/read_precise_positions.inc

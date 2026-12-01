@@ -136,6 +136,70 @@ class SummaryTests(unittest.TestCase):
         row=text.split('Shear components')[1].splitlines()[1]
         self.assertEqual(list(map(float,row[29:].split())),[5.,3.,2.])
 
+    def test_totals_survive_ordinary_steps_and_failed_solve(self):
+        with case() as (root, status, report):
+            tensor = np.array([[1., 2., 3.], [2., 4., 5.], [3., 5., 7.]])
+            report["stress_Ry_Bohr3"] = (tensor / summary.RY_BOHR3_TO_GPA).tolist()
+            Path(status["report"]).write_text(json.dumps(report))
+            forces = root / "force.json"
+            forces.write_text(json.dumps(dict(force_mRy_Bohr=[[0., 0., 1.], [3., 0., 4.]],
+                                              selected_atoms=[2], source_method="analytic",
+                                              scope="screened total")))
+            status.update(force_ready=True, force_report=str(forces),
+                          parent_fingerprints={"sample.struct": "measured-geometry"})
+            summary.begin("sample", status)
+            summary.finish("sample", status)
+            path = summary.summary_path("sample")
+            expected = summary._previous_totals("sample", root)
+            self.assertIn("measured-geometry", expected)
+            self.assertIn("Pressure (GPa, compression positive) -4.0000000", expected)
+            self.assertRegex(expected, r"(?m)^  x\s+1\.0000000\s+2\.0000000\s+3\.0000000$")
+            self.assertRegex(expected, r"(?m)^\s+2\s+3\.0000000\s+0\.0000000\s+4\.0000000\s+5\.0000000$")
+            self.assertNotRegex(expected, r"(?m)^\s+1\s")
+            path.write_text(path.read_text() + summary._TOTALS_BEGIN + "interrupted write")
+            for state in ("disabled", "deferred_until_final", "failed"):
+                next_step = dict(requested_mode="FOR", status=state, run_id="later")
+                summary.begin("sample", next_step)
+                summary.finish("sample", next_step)
+                self.assertIn("Previous completed measurement", path.read_text())
+                self.assertEqual(path.read_text().count(summary._TOTALS_BEGIN), 1)
+                self.assertIn(expected, path.read_text())
+
+    def test_existing_relaxation_measurement_survives_old_journal_and_relocation(self):
+        with case() as (root, status, report):
+            step = root / "sample.relax/0001"
+            step.mkdir(parents=True)
+            (step / "measurement.json").write_text(json.dumps(dict(
+                run_id="first", structure="/old/scratch/measured.struct",
+                stress_GPa=np.eye(3).tolist(), force_mRy_Bohr=[[0., 4., -3.]])))
+            with patch.dict(os.environ, EDMFT_RELAX_BLOCK=str(step.parent / "0002")):
+                summary.begin("sample", dict(run_id="second", requested_mode="FOR"))
+            text = summary.summary_path("sample").read_text()
+            self.assertIn("Measurement first   mode STRFT", text)
+            self.assertIn("0001/measured.struct", text)
+            self.assertNotIn("/old/scratch", text)
+            self.assertIn("Pressure (GPa, compression positive) -1.0000000", text)
+            self.assertRegex(text, r"(?m)^\s+1\s+0\.0000000\s+4\.0000000\s+-3\.0000000\s+5\.0000000$")
+
+    def test_force_only_replaces_tensor_and_explicit_soc_addition_is_never_a_total(self):
+        with case() as (root, status, report):
+            path = Path(status["report"])
+            data = dict(force_mRy_Bohr=[[1., 2., 3.]], scope="test", source_method="analytic")
+            path.write_text(json.dumps(data))
+            status.update(requested_mode="FORT", stress_ready=False, force_ready=True, force_report=str(path))
+            summary.begin("sample", status)
+            summary.finish("sample", status)
+            block = summary._previous_totals("sample", root)
+            self.assertIn("mode FORT", block)
+            self.assertNotIn("Total tensile stress", block)
+            self.assertIn("Total screened force", block)
+            data["application"] = "add_soc_operator"
+            path.write_text(json.dumps(data))
+            status.update(run_id="soc-for", requested_mode="FOR")
+            summary.begin("sample", status)
+            summary.finish("sample", status)
+            self.assertEqual(summary._previous_totals("sample", root), block)
+
     def test_reporting_failure_does_not_invalidate_successful_publication(self):
         with case() as (root,status,report):
             correction=response_rows('sample',tensors())

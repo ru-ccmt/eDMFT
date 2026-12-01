@@ -104,22 +104,25 @@ void Get_N_at_Operator2(functionb<double>& Njc, int ops, const function1D<Number
 
 double Get_N_at_Operator3(int ops, const function1D<Number>& Trace, const Number& ms,
 			  const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right,
-			  const NOperators& Operators, const function1D<NState>& praStates, const ClusterData& cluster, long long istep)
+			  const NOperators& Operators, const function1D<NState>& praStates, const ClusterData& cluster, long long istep,
+                          const vector<pair<int,double> >* active_weights = nullptr)
 {// This routine returns the value of operator N measured at an existing creation operator, which has index ops.
  // Operator N is inserted before t_s.
  // If we have diagram with the following configuration <...... psi^+(t_s) ........>
  // We evaluate the following quantity:   <...... psi^+(t_s)psi^+{a}(t_s)psi{b}(t_s) ........>/<...... psi^+(t_s) ........>
  // for two baths {a} and {b}, which have a common index ii.
   double Njc=0.0;
-  static NState lstate(common::max_size,common::max_size), rstate(common::max_size,common::max_size);
   static function2D<double> M1(common::max_size,common::max_size), M2(common::max_size,common::max_size), M3(common::max_size,common::max_size);
   
-  for (int ist=0; ist<praStates.size(); ist++){
-    if (state_evolution_left[ist].size()>Operators.size()/* && state_evolution_right[ist].size()>Operators.size()*/){
-      double Zi = (Trace[ist]/ms).dbl();
+  // Sector weights are independent of the insertion time. SVD sampling
+  // supplies them once per configuration; other callers compute them here.
+  const int count = active_weights ? active_weights->size() : praStates.size();
+  for (int k=0; k<count; ++k) {
+      const int ist = active_weights ? (*active_weights)[k].first : k;
+      if (!active_weights && state_evolution_left[ist].size() <= Operators.size()) continue;
+      const double Zi = active_weights ? (*active_weights)[k].second : (Trace[ist]/ms).dbl();
       if (fabs(Zi) < 1e-10) continue;
-      if (ops != 0) lstate = state_evolution_left[ist][ops-1];
-      else lstate = praStates[ist];
+      const NState& lstate = ops ? state_evolution_left[ist][ops-1] : praStates[ist];
       int ilstate = lstate.istate;
       int iop = Operators.typ(ops);
       int ia = iop/2; // sice we know that iop stands for psi^+, we can get for whic bath
@@ -136,8 +139,7 @@ double Get_N_at_Operator3(int ops, const function1D<Number>& Trace, const Number
       case 2: // N is not simple indentity or zero, hence we need to evaluate the product
 	// M3 = Njm[ia] * e^{-\Delta\tau_{l+1}H}|lstate>
 
-	if (ops < Operators.size()-1) rstate = state_evolution_right[ist][Operators.size()-2-ops];
-	else rstate = praStates[ist];
+	const NState& rstate = ops < Operators.size()-1 ? state_evolution_right[ist][Operators.size()-2-ops] : praStates[ist];
 	int irstate = rstate.istate;
 
 	int new_state = cluster.Fi(iop,ilstate);
@@ -184,7 +186,6 @@ double Get_N_at_Operator3(int ops, const function1D<Number>& Trace, const Number
 	Njc += (mm/ms).dbl();
 	break;
       }
-    }
   }
   return Njc;
 }

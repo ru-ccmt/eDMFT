@@ -160,19 +160,74 @@ class TestStructuralRelaxation(unittest.TestCase):
             f.write_bytes(b"short")
             self.assertIsNone(seed.load(f))
 
-    def test_coordinate_records_must_agree(self):
+    def test_precise_coordinates_survive_relaxation_and_displacement(self):
+        from force_response_modes import displaced_struct
+        from wstruct import Struct
+
         with private_case() as root:
-            s = SimpleNamespace(pos=np.array([[0.2, 0.4, 0.3]]))
-            p = root / "X.struct"
-            p.write_text("head\nPrecise positions\n .2 .4 .3000000041\n")
-            with patch.object(relax, "structure", return_value=s):
-                relax.agree_on_positions(p)
-                np.testing.assert_equal(
-                    np.fromstring(p.read_text().splitlines()[-1], sep=" "), s.pos[0]
-                )
-                p.write_text("head\nPrecise positions\n .2 .4 .31\n")
-                with self.assertRaisesRegex(ValueError, "inconsistent"):
-                    relax.agree_on_positions(p)
+            path = root / 'X.struct'
+            pos = np.array([[.2000000041,.4,.3], [.7999999959,.6,.7]])
+            # One inequivalent atom with two sites. Use the same fixed columns
+            # as a mixer-produced STRUCT, including all four symmetry records.
+            header = (
+                "precision test\nP   LATTICE,NONEQUIV.ATOMS:  1   2 P-1\n"
+                "MODE OF CALC=RELA unit=bohr\n"
+                + "".join(f"{v:10.6f}" for v in (5,5,5,90,90,90)) + "\n"
+                + "ATOM  -1: X=0.20000000 Y=0.40000000 Z=0.30000000\n"
+                  "          MULT= 2          ISPLIT= 8\n"
+                  "      -1: X=0.80000000 Y=0.60000000 Z=0.70000000\n"
+                  "X          NPT=  781  R0=.000100000 RMT=   1.70000   Z:  23.00000\n"
+            )
+            for i, row in enumerate(np.eye(3)):
+                header += ("LOCAL ROT MATRIX:   " if i == 0 else " " * 20)
+                header += "".join(f"{v:10.7f}" for v in row) + "\n"
+            header += "   2      NUMBER OF SYMMETRY OPERATIONS\n"
+            for i, symmetry in enumerate((np.eye(3), -np.eye(3)), 1):
+                for row in symmetry:
+                    header += "".join(f"{int(v):2d}" for v in row) + " 0.00000000\n"
+                header += f"{i:8d}\n"
+            footer = "Precise positions\n" + "".join(
+                "".join(f"{v:20.15f}" for v in row) + "\n" for row in pos)
+            path.write_text(header + footer)
+            step = root / 'X.relax/0001'
+            step.mkdir(parents=True)
+            relax.ElectronicBlock('X', step, relax.DEFAULTS)
+            self.assertEqual(path.read_text(), header + footer)
+            s = Struct(inAngs=False)
+            s.ReadStruct(path)
+            np.testing.assert_array_equal(s.pos, pos)
+            dest = root / 'written.struct'
+            s.WriteStruct(dest)
+            s.ReadStruct(dest)
+            np.testing.assert_array_equal(s.pos, pos)
+            displaced = pos.copy()
+            displaced[:,0] += [2e-10,-2e-10]
+            displaced_struct(path, dest, displaced)
+            s.ReadStruct(dest)
+            np.testing.assert_allclose(s.pos, displaced, rtol=0, atol=2e-16)
+            path.write_text(header)
+            s.ReadStruct(path)
+            np.testing.assert_array_equal(s.pos, np.round(pos, 8))
+            self.assertFalse(s.has_precise_positions)
+            # Legacy inputs carry only eight digits. A new displacement or a
+            # new geometry can contain more, even when the input had no footer.
+            s.pos[:] = displaced
+            s.WriteStruct(dest)
+            s.ReadStruct(dest)
+            np.testing.assert_allclose(s.pos, displaced, rtol=0, atol=2e-16)
+            path.write_text(header.rstrip('\n'))
+            displaced_struct(path, dest, displaced)
+            s.ReadStruct(dest)
+            np.testing.assert_allclose(s.pos, displaced, rtol=0, atol=2e-16)
+            path.write_text(header + "Trailing record\n")
+            displaced_struct(path, dest, displaced)
+            self.assertTrue(dest.read_text().endswith("Trailing record\n"))
+            s.ReadStruct(dest)
+            np.testing.assert_allclose(s.pos, displaced, rtol=0, atol=2e-16)
+            for bad in (footer.rsplit('\n',2)[0]+'\n', footer.replace('0.200000004100000','0.230000004100000')):
+                path.write_text(header + bad)
+                with self.assertRaisesRegex(ValueError, "Precise positions"):
+                    s.ReadStruct(path)
 
     def test_first_force_line_shows_actual_charge_residual(self):
         with private_case() as root:

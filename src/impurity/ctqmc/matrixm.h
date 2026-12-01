@@ -1,11 +1,37 @@
 // @Copyright 2007 Kristjan Haule
 // 
 #include "timer.h"
+// We collect the coefficients multiplying u_l and its second derivative at
+// each knot of the existing SVD spline. The Green function and the interaction
+// insertion use the same pair of times and differ only by a scalar weight.
+struct EstimatorKnot {
+  double green, green_second, insertion, insertion_second;
+  EstimatorKnot() : green(0), green_second(0), insertion(0), insertion_second(0) {}
+  void Add(double value, double curvature, double local_insertion) {
+    green += value;
+    green_second += curvature;
+    insertion += value * local_insertion;
+    insertion_second += curvature * local_insertion;
+  }
+};
+
 class MatrixM{
   function1D<dcomplex> sumt;
   function2D<dcomplex> sum1, sum2;
   double beta;
   const mesh1D* ptau;
+  // An evenly spaced index into the original, generally nonuniform tau mesh.
+  // Its entries are lower-interval guesses, not sampled hybridization values.
+  vector<int> bath_knots;
+  double bath_scale;
+  intpar BathInterp(double tau) const {
+    const int last_slot = static_cast<int>(bath_knots.size()) - 1;
+    const int slot = std::min(last_slot, std::max(0, static_cast<int>(tau * bath_scale)));
+    int knot = bath_knots[slot];
+    while (knot > 0 && (*ptau)[knot] > tau) --knot;
+    while (knot < ptau->size()-2 && (*ptau)[knot+1] <= tau) ++knot;
+    return intpar(knot, (tau-(*ptau)[knot]) * ptau->Delta(knot));
+  }
   function2D<spline1D<double>* > vfun;
   const mesh1D* piom;
   function1D<double> d_ln, d_nl, d_lm, d_ml;
@@ -39,6 +65,10 @@ public:
   
   double AddDetRatio(function2D<double>& MD, int Nk, double t_start, int btype_s, double t_end, int btype_e, const nIntervals& interval);
   double AddUpdateMatrix(function2D<double>& MD, int Nk, double t_start, int is, int btype_s, double t_end, int ie, int btype_e, const nIntervals& interval, int istep);
+  // Commit the immediately preceding one-pair AddDetRatio on this bath.
+  // Standalone insertions (e.g. checkpoint restore) use AddUpdateMatrix.
+  double CommitAdd(function2D<double>& MD, int Nk, int is, int ie);
+  void AddRightProduct(const function2D<double>& MD, int Nk);
   double AddUpdateMatrixSlow(function2D<double>& MD, int Nk, double t_start, int is, int btype_s, double t_end, int ie, int btype_e, const nIntervals& interval, int istep);
   void AddUpdate_Gf(const nIntervals& interval, vector<function2D<dcomplex> >& Mv, int istep);
   
@@ -67,6 +97,10 @@ public:
   void ComputeGtau(const function2D<double>& MD, const nIntervals& interval, function2D<double>& Gtau);
   void ComputeG_svd(function2D<double>& gl, double tsign, const SVDFunc& svd, const function2D<double>& MD, const nIntervals& interval);
   void ComputeFG_svd(vector<function2D<double> >& gl, double tsign, const SVDFunc& svd, const function2D<double>& MD, const nIntervals& interval);
+  void AccumulateFGKnots(vector<vector<EstimatorKnot> >& knots, const vector<int>& lookup,
+                         const SVDFunc& svd, const function2D<double>& MD,
+                         const nIntervals& interval, const functionb<double>& insertion,
+                         double sign) const;
   void ComputeFGF_svd(vector<function2D<double> >& gs, vector<function2D<double> >& ge, vector<function3D<double> >& ges, bool Vertex_subtract, double tsign, const SVDFunc& svd, const function2D<double>& MD, const nIntervals& interval);
   void Resize(int new_Nmax);
   void ReleaseSomeTempMemory();
@@ -86,6 +120,10 @@ inline void MatrixM::SetUp(int Nmax, const mesh1D& tau_, const function2D<spline
 {
   beta = beta_;
   ptau = &tau_;
+  constexpr int lookup_size = 8192;
+  bath_knots.resize(lookup_size);
+  bath_scale = lookup_size / beta;
+  for (int k=0; k<lookup_size; ++k) bath_knots[k] = ptau->find(k / bath_scale);
   ptfl_index = &tfl_index_;
   vfun = fun_;
   d_ln.resize(Nmax);
@@ -203,26 +241,22 @@ inline double MatrixM::Interp_Antiperiodic_Delta(int bs, int be, double dt)
 
 inline void MatrixM::AddComputeGs(int Nk, double t_start, int btype_s, double t_end, int btype_e, const nIntervals& interval)
 {
-  tint pos1 = ptau->InitInterpLeft();
-  tint pos2 = ptau->InitInterpLeft();
   for (int i=0; i<Nk; i++){
     int bs = interval.btype_s(i);
     int be = btype_e;
     if (interval.time_s(i)<t_end)
-      d_ln[i] = -Interp_Delta(bs, be, ptau->InterpLeft(interval.time_s(i)-t_end+beta,pos1));
+      d_ln[i] = -Interp_Delta(bs, be, BathInterp(interval.time_s(i)-t_end+beta));
     else
-      d_ln[i] = Interp_Delta(bs, be, ptau->InterpLeft(interval.time_s(i)-t_end,pos2));
+      d_ln[i] = Interp_Delta(bs, be, BathInterp(interval.time_s(i)-t_end));
   }
   
-  pos1 = ptau->InitInterpRight();
-  pos2 = ptau->InitInterpRight();
   for (int i=0; i<Nk; i++){
     int bs = btype_s; 
     int be = interval.btype_e(i);
     if (t_start<interval.time_e(i))
-      d_nl[i] = -Interp_Delta(bs, be, ptau->InterpRight(t_start-interval.time_e(i)+beta,pos1));
+      d_nl[i] = -Interp_Delta(bs, be, BathInterp(t_start-interval.time_e(i)+beta));
     else
-      d_nl[i] = Interp_Delta(bs, be, ptau->InterpRight(t_start-interval.time_e(i),pos2));
+      d_nl[i] = Interp_Delta(bs, be, BathInterp(t_start-interval.time_e(i)));
   }
   d_nn = Interp_Antiperiodic_Delta(btype_s, btype_e, t_start-t_end);
 }
@@ -230,28 +264,34 @@ inline void MatrixM::AddComputeGs(int Nk, double t_start, int btype_s, double t_
 inline double MatrixM::AddDetRatio(function2D<double>& MD, int Nk, double t_start, int btype_s, double t_end, int btype_e, const nIntervals& interval)
 {
   AddComputeGs(Nk, t_start, btype_s, t_end, btype_e, interval);
-  double* __restrict__ _Lt = Lt.MemPt();
-  double* __restrict__ _Rt = Rt.MemPt();
+  // Schur complement: ratio = d_nn - d_nl * (MD * d_ln).
+  // Only the left product enters the Metropolis test.
   const double* __restrict__ _d_ln = d_ln.MemPt();
   const double* __restrict__ _d_nl = d_nl.MemPt();
-  int Nd0 = MD.fullsize_Nd();
-  const double* __restrict__ _MD = MD.MemPt();
-  for (int i=0; i<Nk; i++){
-    double sumL=0;
-    double sumR=0;
-    for (int l=0; l<Nk; l++){// should be optimised by dgemv
-      //sumL += MD(i,l)*_d_ln[l];
-      //sumR += _d_nl[l]*MD(l,i);
-      sumL += _MD[i*Nd0+l]*_d_ln[l];
-      sumR += _d_nl[l]*_MD[l*Nd0+i];
-    }
-    _Lt[i] = sumL;
-    _Rt[i] = sumR;
+  double* __restrict__ _Lt = Lt.MemPt();
+  for (int i=0; i<Nk; ++i) {
+    const double* row = MD[i].MemPt();
+    double sum = 0;
+    for (int l=0; l<Nk; ++l) sum += row[l]*_d_ln[l];
+    _Lt[i] = sum;
   }
   double qsum=0;
   for (int l=0; l<Nk; l++) qsum += _d_nl[l]*_Lt[l]; // should be optimized by ddot
   ratio = d_nn - qsum;
   return ratio;
+}
+
+// An accepted rank-one update also needs d_nl * MD. The trial left
+// product, interpolated bath row and ratio remain in this bath's workspace.
+inline void MatrixM::AddRightProduct(const function2D<double>& MD, int Nk)
+{
+  const double* data = MD.MemPt();
+  const int stride = MD.fullsize_Nd();
+  for (int i=0; i<Nk; ++i) {
+    double sum = 0;
+    for (int l=0; l<Nk; ++l) sum += d_nl[l]*data[l*stride+i];
+    Rt[i] = sum;
+  }
 }
 
 inline double MatrixM::Move_start_DetRatio(const function2D<double>& MD, int Nk, double ts_old, double ts_new, int btype_s, int is_old, const nIntervals& interval)
@@ -498,6 +538,7 @@ inline void MatrixM::Move_end_UpdateMatrix(function2D<double>& MD, int Nk, doubl
 inline double MatrixM::AddUpdateMatrixSlow(function2D<double>& MD, int Nk, double t_start, int is, int btype_s, double t_end, int ie, int btype_e, const nIntervals& interval, int istep)
 {
   AddDetRatio(MD, Nk, t_start, btype_s, t_end, btype_e, interval);
+  AddRightProduct(MD,Nk);
   Lt.resize(Nk+1); Rt.resize(Nk+1);
   
   for (int i=Nk; i>ie; i--) Lt[i] = Lt[i-1];
@@ -542,6 +583,12 @@ inline double MatrixM::AddUpdateMatrixSlow(function2D<double>& MD, int Nk, doubl
 inline double MatrixM::AddUpdateMatrix(function2D<double>& MD, int Nk, double t_start, int is, int btype_s, double t_end, int ie, int btype_e, const nIntervals& interval, int istep)
 {
   AddDetRatio(MD, Nk, t_start, btype_s, t_end, btype_e, interval);
+  return CommitAdd(MD,Nk,is,ie);
+}
+
+inline double MatrixM::CommitAdd(function2D<double>& MD, int Nk, int is, int ie)
+{
+  AddRightProduct(MD,Nk);
   Lt.resize(Nk+1); Rt.resize(Nk+1);
 
   double* __restrict__ _Lt = Lt.MemPt();
@@ -1191,6 +1238,44 @@ void MatrixM::ComputeFG_svd(vector<function2D<double> >& gl, double tsign, const
       svd.FastInterp_( M_ul, p, md);
       gl[ind][is] += M_ul;
       */
+    }
+  }
+}
+
+// Adjoint of FastInterp for G and F. A cubic spline is linear in its
+// tabulated values and second derivatives. Accumulating the four endpoint
+// weights per pair lets us do the loop over SVD modes after many pairs.
+// We retain the distinct bath channels and the original antiperiodic sign.
+void MatrixM::AccumulateFGKnots(vector<vector<EstimatorKnot> >& knots, const vector<int>& lookup,
+                                const SVDFunc& svd, const function2D<double>& MD,
+                                const nIntervals& interval, const functionb<double>& insertion,
+                                double sign) const
+{
+  const int nk = interval.size()/2;
+  const int last_interval = svd.tau.size()-2;
+  const double scale = lookup.size()/beta;
+  for (int ie=0; ie<nk; ++ie) {
+    const double end = interval.time_e(ie);
+    const int end_bath = interval.btype_e(ie);
+    for (int is=0; is<nk; ++is) {
+      double time = end - interval.time_s(is);
+      double weight = -MD(ie,is)*sign/beta;
+      if (time < 0) {
+        time += beta;
+        weight = -weight;
+      }
+      // The uniform guide only seeds the search on the nonuniform tau mesh.
+      // Recheck the actual knots, including a possible rounded time == beta.
+      int i = lookup[std::min(int(lookup.size())-1, int(time*scale))];
+      while (i > 0 && time < svd.tau[i]) --i;
+      while (i < last_interval && time >= svd.tau[i+1]) ++i;
+      const double p = (time-svd.tau[i])*svd.tau.Delta(i);
+      const double q = 1-p;
+      const double dx26 = svd.dxi[i]*svd.dxi[i]/6;
+      const int channel = (*ptfl_index)(end_bath,interval.btype_s(is));
+      EstimatorKnot* pair = &knots[v2fl_index[channel]][i];
+      pair[0].Add(weight*q, weight*(dx26*q*(q*q-1)), insertion[is]);
+      pair[1].Add(weight*p, weight*(dx26*p*(p*p-1)), insertion[is]);
     }
   }
 }

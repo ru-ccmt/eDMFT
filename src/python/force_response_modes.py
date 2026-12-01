@@ -22,7 +22,7 @@ import re
 import numpy as np
 
 from lapw_lattice import NativeLattice
-from wstruct import Struct
+from wstruct import Struct, precise_position_footer
 from force_screened_diagnostic import compact_endpoint, one_pair, prepare_endpoint
 from lapw_potential_core_state import load_potential_core_state
 
@@ -108,13 +108,7 @@ def displaced_struct(source, target, positions):
              if re.search(r"\bX=\s*[-+\d.]", line)]
     if len(index) != number:
         raise ValueError("STRUCT site count does not match parsed positions")
-    # Native WIEN readers can consult either the eight-decimal site records
-    # or the optional precise-position tail. Make them numerically identical:
-    # a 5e-10 fractional mismatch otherwise perturbs large cancelling terms
-    # in the force reference at an observable level.
-    rounded = np.array([[float(f"{value:.8f}") for value in position]
-                        for position in positions])
-    for line_no, position in zip(index, rounded):
+    for line_no, position in zip(index, positions):
         line = lines[line_no]
         prefix = line[:line.index("X=")]
         ending = "\n" if line.endswith("\n") else ""
@@ -126,11 +120,23 @@ def displaced_struct(source, target, positions):
             raise ValueError("displaced position does not fit a WIEN F10.8 field")
         lines[line_no] = prefix + f"X={fields[0]} Y={fields[1]} Z={fields[2]}" + ending
     precise = next((i for i, line in enumerate(lines) if line.strip() == "Precise positions"), None)
+    footer = precise_position_footer(positions, preserve=precise is not None)
     if precise is not None:
         if len(lines) < precise + 1 + number:
             raise ValueError("truncated STRUCT precise positions")
-        for site, position in enumerate(rounded):
-            lines[precise + 1 + site] = "".join(f"{value:20.15f}" for value in position) + "\n"
+        lines[precise:precise + 1 + number] = [footer]
+    elif footer:
+        # Native readers look immediately after the last symmetry operation.
+        header = next((i for i, line in enumerate(lines)
+                       if "NUMBER OF SYMMETRY OPERATIONS" in line.upper()), None)
+        if header is None:
+            raise ValueError("cannot place precise coordinates without STRUCT symmetry records")
+        end = header + 1 + 4 * int(lines[header].split()[0])
+        if end > len(lines):
+            raise ValueError("incomplete STRUCT symmetry records")
+        if not lines[end - 1].endswith("\n"):
+            lines[end - 1] += "\n"
+        lines.insert(end, footer)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("".join(lines))
 

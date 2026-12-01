@@ -134,6 +134,19 @@ class DFTFermiModel:
         return dict(model="Mermin DFT", retained_bands=self.eps.shape[1])
 
 
+def native_temperature(in2):
+    """Read the Mermin temperature before any LAPW calculation is needed."""
+    lines = in2.read_text().splitlines()
+    fields = lines[2].split() if len(lines) > 2 else []
+    if len(fields) < 2 or fields[0].upper() != "TEMPS":
+        raise ValueError("DFT response requires TEMPS in case.in2[c]")
+    parameter = float(fields[1])
+    temperature = parameter - np.floor(parameter)
+    if not 1e-7 < temperature < 0.1:
+        raise ValueError("TEMPS requires an explicit temperature between 1e-7 and 0.1 Ry")
+    return temperature
+
+
 def native_fermi_parameters(directory, case, *, complex_vectors=None):
     """Read the precise native Fermi energy and the requested Mermin smearing.
 
@@ -145,13 +158,7 @@ def native_fermi_parameters(directory, case, *, complex_vectors=None):
     if complex_vectors is None:
         complex_vectors = (directory / (case + ".in1c")).is_file()
     in2 = directory / (case + (".in2c" if complex_vectors else ".in2"))
-    fields = in2.read_text().splitlines()[2].split()
-    if len(fields) < 2 or fields[0].upper() != "TEMPS":
-        raise ValueError("DFT response requires TEMPS in case.in2[c]")
-    parameter = float(fields[1])
-    temperature = parameter - np.floor(parameter)
-    if not 1e-7 < temperature < 0.1:
-        raise ValueError("TEMPS requires an explicit temperature between 1e-7 and 0.1 Ry")
+    temperature = native_temperature(in2)
     weight = (directory / (case + ".weight")).read_text().splitlines()[0].split()
     if len(weight) < 3 or not weight[2].upper().startswith("TEMP"):
         raise ValueError("native LAPW2 weight file does not use temperature broadening")

@@ -1,13 +1,94 @@
 #!/usr/bin/env python
 # @Copyright 2007 Kristjan Haule
 import sys,re,os
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 import optparse
 import utils
 from indmffile import Indmfl, ParsIndmfi
 from numpy import *
-#import numpy as np
+import numpy as np
 from functools import reduce
 from numpy import zeros,array,loadtxt,savetxt,atleast_1d
+
+# dmft1 prints frequencies to 12 decimal places. Historically sjoin also
+# mixed the frequency row, which can shift an otherwise identical endpoint.
+MESH_ATOL = 1.e-12
+MESH_RTOL = 16 * np.finfo(float).eps
+
+
+def same_mesh(first, second):
+    return (first.shape == second.shape and
+            np.allclose(first, second, rtol=MESH_RTOL, atol=MESH_ATOL))
+
+
+def read_bath_table(filename, mesh=None):
+    """Read frequency and real/imaginary pairs; all current lattice sites share a mesh."""
+    table = loadtxt(filename, ndmin=2).T
+    if table.shape[0] % 2 != 1 or table.shape[1] == 0:
+        raise ValueError(f"{filename}: expected frequencies and real/imaginary column pairs")
+    if not np.isfinite(table).all() or np.any(np.diff(table[0]) <= 0):
+        raise ValueError(f"{filename}: need finite values and strictly increasing frequencies")
+    if mesh is not None and not same_mesh(table[0], mesh):
+        raise ValueError(f"{filename}: frequency mesh differs from the current lattice bath")
+    return table
+
+
+def mix_hybridization(current, previous, weight, filename):
+    """Mix bath values on the current mesh, leaving the frequency column untouched."""
+    if current.shape[0] != previous.shape[0]:
+        raise ValueError(f"{filename}: saved bath has {previous.shape[0]-1} value columns, "
+                         f"current bath has {current.shape[0]-1}")
+    omega, old_omega = current[0], previous[0]
+    mixed = current.copy()
+    if same_mesh(omega, old_omega):
+        mixed[1:] = weight * current[1:] + (1 - weight) * previous[1:]
+        return mixed
+
+    # The lattice supplies the new bath everywhere. Only mix where the old
+    # bath has support: extrapolating a cubic can overwhelm the physical tail.
+    lo, hi = old_omega[0], old_omega[-1]
+    inside = ((omega >= lo - (MESH_ATOL + MESH_RTOL * abs(lo))) &
+              (omega <= hi + (MESH_ATOL + MESH_RTOL * abs(hi))))
+    count = np.count_nonzero(inside)
+    print(f"{filename}: bath mesh {len(old_omega)} -> {len(omega)}; "
+          f"mixing {count} frequencies in the saved range, "
+          f"using the new bath alone at {len(omega)-count} outside")
+    if count:
+        if len(old_omega) == 1:
+            old_values = previous[1:, :1]
+        else:
+            from scipy.interpolate import CubicSpline
+            spline = CubicSpline(old_omega, previous[1:], axis=1, extrapolate=False)
+            old_values = spline(np.clip(omega[inside], lo, hi))
+        mixed[1:, inside] = weight * current[1:, inside] + (1 - weight) * old_values
+    return mixed
+
+
+def write_impurity_inputs(outputs):
+    """Finish formatting every impurity input before replacing any saved input."""
+    with ExitStack() as cleanup:
+        replacements = []
+        for filename, values, level_file in outputs:
+            if not np.isfinite(values).all():
+                raise ValueError(f"{filename}: joined impurity input contains nonfinite values")
+            # Follow existing file symlinks as the original in-place writer did.
+            target = Path(filename).resolve()
+            staging = cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
+            staged = Path(staging) / target.name
+            with staged.open('w') as stream:
+                if level_file:
+                    for row, label in zip(values, ('Eimp', 'Overlap', 'Edc')):
+                        print("%15.10f " * len(row) % tuple(row), ' # ' + label, file=stream)
+                else:
+                    savetxt(stream, values.T)
+            if target.exists():
+                staged.chmod(target.stat().st_mode & 0o777)
+            replacements.append((staged, target))
+        for staged, target in replacements:
+            os.replace(staged, target)
+
 
 def SimplifySiginds(siginds):
     """Takes dictionary of Sigind's and creates list of non-zero values
@@ -130,7 +211,7 @@ if __name__=='__main__':
     # to check number of frequency points
     filename = re.sub(r'\?', str(1), options.indlt)
     print('filename=', filename)
-    data = loadtxt( filename, ndmin=2 ).transpose()
+    data = read_bath_table(filename)
     om = data[0]
     
     # Array of all Delta's, after averaging over all columns and over all impurity problems.
@@ -145,7 +226,7 @@ if __name__=='__main__':
     for icix in list(cols.keys()):
         if len(cols[icix])==0: continue
         filename = re.sub(r'\?', str(icix), options.indlt)
-        data = loadtxt( filename ).transpose()
+        data = read_bath_table(filename, om)
         mincol = min(cols[icix])
         print(('icix=%d reading from: %s' % (icix, filename)), 'cols=', cols[icix])
         for c in cols[icix]:
@@ -154,7 +235,7 @@ if __name__=='__main__':
             rDeltas[2*c]   += data[2*(c-mincol+1)  ]*(1./noccur[c-1])
 
         filename = re.sub(r'\?', str(icix), options.ginp)
-        data = loadtxt( filename ).transpose()
+        data = read_bath_table(filename, om)
         mincol = min(cols[icix])
         print(('icix=%d reading from: %s' % (icix, filename)), 'cols=', cols[icix])
         for c in cols[icix]:
@@ -176,7 +257,7 @@ if __name__=='__main__':
             if len(colsdn[icix])==0: continue
             filename = re.sub(r'\?', str(icix), options.indlt)
             filename += options.m_extn
-            data = loadtxt( filename ).transpose()
+            data = read_bath_table(filename, om)
             
             mincol = min(colsdn[icix])
             print(('icix=%d reading from: %s' % (icix, filename)), 'cols=', colsdn[icix])
@@ -190,7 +271,7 @@ if __name__=='__main__':
 
             filename = re.sub(r'\?', str(icix), options.ginp)
             filename += options.m_extn
-            data = loadtxt( filename ).transpose()
+            data = read_bath_table(filename, om)
             
             print(('icix=%d reading from: %s' % (icix, filename)), 'cols=', colsdn[icix])
             for c in colsdn[icix]:
@@ -253,6 +334,7 @@ if __name__=='__main__':
     
     
     # Arranging the Delta's for the impurity problems.
+    outputs = []
     for icix in list(icols.keys()):
         # Processing Delta
         mincol = min(icols[icix])
@@ -286,14 +368,11 @@ if __name__=='__main__':
 
         if options.mix!=1.0 and os.path.isfile(filename) and os.path.getsize(filename)>0:
             print('Mixing delta with mix=', options.mix)
-            data0 = loadtxt(filename).transpose()
-            data = options.mix*data + (1-options.mix)*data0
-            
-        # Writting Delta
-        savetxt(filename, data.transpose())
-        # Writting Glatt
-        savetxt(fileGout, datG.transpose())
-        
+            previous = read_bath_table(filename)
+            data = mix_hybridization(data, previous, options.mix, filename)
+        outputs.append((filename, data, False))
+        outputs.append((fileGout, datG, False))
+
         # Processing Impurity levels
         Edat=zeros(len(icols[icix]), dtype=float)
         Odat=zeros(len(icols[icix]), dtype=float)
@@ -306,18 +385,13 @@ if __name__=='__main__':
         # Writting impurity levels to the file
         filename = re.sub(r'\?', str(icix), options.outE)
         
+        levels = np.array([Edat, Odat, Edca])
         if options.mix!=1.0 and os.path.isfile(filename) and os.path.getsize(filename)>0:
             print('Mixing impurity levels with mix=', options.mix)
-            data0 = loadtxt(filename)
-            
-            print('shape1', shape(data0[0]))
-            print('shape2', shape(Edat))
-            
-            Edat = options.mix*Edat + (1-options.mix)*data0[0]
-            Odat = options.mix*Odat + (1-options.mix)*data0[1]
-            Edca = options.mix*Edca + (1-options.mix)*data0[2]
-        
-        fE = open(filename, 'w')
-        print("%15.10f "*len(Edat) % tuple(Edat), ' # Eimp', file=fE)
-        print("%15.10f "*len(Odat) % tuple(Odat), ' # Overlap', file=fE)
-        print("%15.10f "*len(Edca) % tuple(Edca), ' # Edc', file=fE)
+            previous = loadtxt(filename, ndmin=2)
+            if previous.shape != levels.shape or not np.isfinite(previous).all():
+                raise ValueError(f"{filename}: expected three finite rows for {len(Edat)} orbitals")
+            levels = options.mix * levels + (1 - options.mix) * previous
+        outputs.append((filename, levels, True))
+
+    write_impurity_inputs(outputs)

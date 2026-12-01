@@ -11,6 +11,7 @@ from functools import wraps
 from pathlib import Path
 import hashlib
 import json
+import os
 import shutil
 import sys
 
@@ -54,6 +55,61 @@ def progress(path, message):
         _append(path, f"[{_time()}] {message}\n")
 
 
+_TOTALS_BEGIN = "SCREENED TOTALS AT THE MEASURED GEOMETRY\n"
+_TOTALS_END = "END SCREENED TOTALS\n"
+
+
+def _screened_totals(run_id, mode, geometry, stress=None, forces=None, atoms=None, pressure=None):
+    """Format one geometry only. Both the response and relaxation use Cartesian quantities."""
+    import numpy as np
+    lines = [_TOTALS_BEGIN, f"Measurement {run_id}   mode {mode}\n"]
+    if geometry:
+        lines.append(f"Geometry: {geometry}\n")
+    if stress is not None:
+        tensor = np.asarray(stress, float)
+        lines.append("Total tensile stress (GPa)             x              y              z\n")
+        for axis, row in zip("xyz", tensor):
+            lines.append(f"  {axis}                       " + "".join(f"{v:15.7f}" for v in row) + "\n")
+        pressure = -np.trace(tensor) / 3
+    if pressure is not None:
+        lines.append(f"Pressure (GPa, compression positive) {pressure:.7f}\n")
+    if forces is not None:
+        lines.append("Total screened force per reported inequivalent atom (mRy/Bohr, Cartesian)\n"
+                     "  Atom              x              y              z           norm\n")
+        selected = range(1, len(forces) + 1) if atoms is None else atoms
+        for atom in selected:
+            row = forces[atom - 1]
+            lines.append(f"  {atom:4d}" + "".join(f"{v:15.7f}" for v in row) +
+                         f"{np.linalg.norm(row):15.7f}\n")
+    lines.append(_TOTALS_END)
+    return "".join(lines)
+
+
+def _previous_totals(case, directory):
+    """Prefer the relaxation's accepted measurement, even after restarting older jobs."""
+    block = os.environ.get("EDMFT_RELAX_BLOCK")
+    relax = Path(directory) / (case + ".relax")
+    if block and Path(block).resolve().parent == relax.resolve():
+        records = sorted(relax.glob("[0-9]*/measurement.json"), reverse=True)
+        for path in records:
+            try:
+                result = json.loads(path.read_text())
+                return _screened_totals(result["run_id"], "STRFT", str(path.parent / "measured.struct"),
+                                        result["stress_GPa"], result["force_mRy_Bohr"])
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+
+    # Keep a single completed block across ordinary, deferred, or failed calls.
+    # A partially written new result must never displace a complete older one.
+    path = summary_path(case, directory)
+    if path.is_file():
+        before_end, end, _ = path.read_text().rpartition(_TOTALS_END)
+        _, begin, body = before_end.rpartition(_TOTALS_BEGIN)
+        if begin and end:
+            return begin + body + end
+    return ""
+
+
 @best_effort
 def begin(case, status, *, directory=".", reconstructed=False):
     """Start the latest-run view. Completed runs also keep an archived copy."""
@@ -76,6 +132,9 @@ def begin(case, status, *, directory=".", reconstructed=False):
     )
     if reconstructed:
         text += "Reconstructed from saved results; no calculation was rerun.\n\n"
+    previous = _previous_totals(case, directory)
+    if previous:
+        text += "Previous completed measurement (its geometry may differ from this step)\n" + previous + "\n"
     summary_path(case, directory).write_text(text)
 
 
@@ -251,6 +310,7 @@ def finish(case, status, *, directory="."):
         _append(path, "Failure: " + status.get("error", "unspecified") + "\n")
     if state == "complete" and status.get("report"):
         report = json.loads(Path(status["report"]).read_text())
+        force = None
         if "stress_Ry_Bohr3" in report:
             _append(path, _report_text(report))
         elif status.get("pressure_ready"):
@@ -316,6 +376,22 @@ def finish(case, status, *, directory="."):
             progress(path, "NEXT: lcore and SCF assembly will publish the requested response.")
         else:
             progress(path, "Status JSON records successful SCF publication; see comparison below.")
+        if (status.get("converged") and not report.get("diagnostic_only")
+                and status.get("requested_mode") in {"STRFT", "STRT", "FORT", "PRES"}):
+            import numpy as np
+            stress = (np.asarray(report["stress_Ry_Bohr3"], float) * RY_BOHR3_TO_GPA
+                      if status.get("stress_ready") else None)
+            pressure = report.get("compression_pressure_GPa") if status.get("pressure_ready") else None
+            total_force = force if force and force.get("application") != "add_soc_operator" else {}
+            if stress is not None or pressure is not None or total_force:
+                block = os.environ.get("EDMFT_RELAX_BLOCK")
+                geometry = "relaxation block " + Path(block).name if block else report.get("structure")
+                fingerprint = status.get("parent_fingerprints", {}).get(case + ".struct")
+                if fingerprint:
+                    geometry = f"{geometry or case + '.struct'} (SHA256 {fingerprint})"
+                _append(path, "\n" + _screened_totals(
+                    _run_id(status), status["requested_mode"], geometry, stress,
+                    total_force.get("force_mRy_Bohr"), total_force.get("selected_atoms"), pressure))
     _archive(case, status, directory)
 
 
