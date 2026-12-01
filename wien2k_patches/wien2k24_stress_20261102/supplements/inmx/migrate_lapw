@@ -1,0 +1,23 @@
+#!/bin/sh
+# Import a genuine legacy atomic input once. On a case-insensitive volume
+# the old spelling also resolves the charge input; never import that alias.
+set -eu
+stem=$1
+legacy=$stem.inM
+charge=$stem.inm
+atomic=$stem.inMx
+[ ! -e "$atomic" ] && [ -s "$legacy" ] || exit 0
+if [ -e "$charge" ] && [ "$legacy" -ef "$charge" ]; then
+    exit 0
+fi
+# Keep the old reader usable. Publish a complete copy without overwriting
+# a concurrent creation by another process or a user's preferred input.
+tmp=$(mktemp "${atomic}.import.XXXXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cp -p "$legacy" "$tmp"
+if ln "$tmp" "$atomic" 2>/dev/null; then
+    printf 'Imported atomic controls from %s. Use %s for subsequent edits.\n' "$legacy" "$atomic" >&2
+else
+    [ -f "$atomic" ] || exit 1
+fi

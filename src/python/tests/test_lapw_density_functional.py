@@ -4,7 +4,7 @@ from pathlib import Path
 from copy import deepcopy
 import tempfile, unittest
 import numpy as np
-from lapw_density_functional import PreparedDensityFunctional
+from dftPot.lapw_density_functional import PreparedDensityFunctional
 from lapw_potential_core_state import save_potential_core_state
 from test_lapw_potential_core_state import inputs
 

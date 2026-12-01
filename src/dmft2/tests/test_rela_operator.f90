@@ -12,14 +12,22 @@ program test_rela_operator
        w_radp1,w_radp2,w_radpe1,w_radpe2,w_a1lo,w_b1lo,w_ap1lo,w_bp1lo
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
-  integer, parameter :: nb=5,nlm=(lmax2+1)**2
-  complex*16 :: a(nlm,nb),b(nlm,nb),c(nlm,nb,nloat),out(3,3,nb,4),reference(3,3,nb,4)
+  integer, parameter :: nb=5
+  integer :: nlm
+  complex*16, allocatable :: a(:,:),b(:,:),c(:,:,:)
+  complex*16 :: out(3,3,nb,4),reference(3,3,nb,4)
   real*8 :: f,r,x,g,max_error
   integer :: atom,l,n,lm,i,j,visit,u
-  character(10) :: mode
+  character(10) :: mode,cutoff
   character(512) :: path
   call get_command_argument(1,mode)
   call get_command_argument(2,path)
+  call get_command_argument(3,cutoff)
+  lmax2=8
+  if (cutoff/='') read(cutoff,*) lmax2
+  if (lmax2<lomax) error stop 'invalid fixture cutoff'
+  nlm=(lmax2+1)**2
+  allocate(a(nlm,nb),b(nlm,nb),c(nlm,nb,nloat))
   if (mode=='write') then
      open(newunit=u,file=path,access='stream',form='unformatted',status='replace')
   else if (mode=='check') then

@@ -11,8 +11,8 @@ from __future__ import annotations
 from lapw_lattice import NativeLattice
 import numpy as np
 from scipy.special import spherical_jn
-from lapw_density_response import checked
-from lapw_hartree_periodic import native_charge_weights
+from lapw_array_utils import checked
+from dftPot.lapw_hartree_periodic import native_charge_weights
 from stress_response_adjoint import PairedOperator
 
 

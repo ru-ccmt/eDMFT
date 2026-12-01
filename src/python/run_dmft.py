@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 from copy import deepcopy
 import subprocess
+import shlex
 from functools import reduce
 from numpy import *
 from itertools import chain
@@ -167,41 +168,25 @@ def lapw0(fday, case, WIEN, para, fh_info):
     AStep(fday, case, 'lapw0', 'in0', WIEN, para, fh_info)
 
         
+def internal_band_step(name, case, flags, dmfe, fday, fh_info):
+    """Print the backend in the dayfile; x_dmft.py owns the single :log record."""
+    args = ['-f', case, '--edmft', *flags]
+    cmd = shlex.join([str(Path(dmfe.ROOT) / 'x_dmft.py'), name, *args])
+    print(f">   {name:<8}  {shlex.join(args):<24}  ({time.strftime('%H:%M:%S')})",
+          file=fday, flush=True)
+    print(f'#<{name}>: ', cmd, file=fh_info, flush=True)
+    status = subprocess.call(cmd, shell=True, stdout=fh_info)
+    if status and os.environ.get("EDMFT_RELAX_BLOCK"):
+        raise RuntimeError(f"relaxation command failed ({status}): {cmd}")
+
+
 def lapw1(fday, case, WIEN, para, dftKS, dmfe, wopt, fh_info):
     pcmplx = '-c' if wopt['cmplx'] else ''
     if dftKS:
-        name='lapw1'
-        sname = 'lapw1'+wopt['cmplx']
-        if not wopt['updn']:   # just one type of core file, so V_{KS} is not polarized
-            print('>%-10s' % sname, '( '+time.strftime("%I:%M:%S %p")+' )', file=fday)
-            with open(':log', 'a') as fl:
-                print(time.strftime("%a %b %d %I:%M:%S %p %Z %Y")+'>     '+sname, file=fl)
-            cmd = dmfe.ROOT+'/x_dmft.py'+para+' '+pcmplx+' '+name
-            print(('#<'+sname+'>: '), cmd, file=fh_info)
-            fh_info.flush()
-            info=subprocess.call(cmd,shell=True,stdout=fh_info)
-            if info and os.environ.get("EDMFT_RELAX_BLOCK"):
-                raise RuntimeError(f"relaxation command failed ({info}): {cmd}")
-        else:                  # V_{KS} is polarized, need to lapw1 steps
-            print('>%-10s' % (sname+' --up'), '( '+time.strftime("%I:%M:%S %p")+' )', file=fday)
-            with open(':log', 'a') as fl:
-                print(time.strftime("%a %b %d %I:%M:%S %p %Z %Y")+'>     '+sname+'up', file=fl)
-            cmd = dmfe.ROOT+'/x_dmft.py'+para+' '+pcmplx+' --up '+name
-            print(('#<'+sname+'>: '), cmd, file=fh_info)
-            fh_info.flush()
-            info=subprocess.call(cmd,shell=True,stdout=fh_info)
-            if info and os.environ.get("EDMFT_RELAX_BLOCK"):
-                raise RuntimeError(f"relaxation command failed ({info}): {cmd}")
-            
-            print('>%-10s' % (sname+' --dn'), '( '+time.strftime("%I:%M:%S %p")+' )', file=fday)
-            with open(':log', 'a') as fl:
-                print(time.strftime("%a %b %d %I:%M:%S %p %Z %Y")+'>     '+sname+'dn', file=fl)
-            cmd = dmfe.ROOT+'/x_dmft.py'+para+' '+pcmplx+' --dn '+name
-            print(('#<'+sname+'>: '), cmd, file=fh_info)
-            fh_info.flush()
-            info=subprocess.call(cmd,shell=True,stdout=fh_info)
-            if info and os.environ.get("EDMFT_RELAX_BLOCK"):
-                raise RuntimeError(f"relaxation command failed ({info}): {cmd}")
+        spins = [['--up'], ['--dn']] if wopt['updn'] else [[]]
+        for spin in spins:
+            flags = para.split() + pcmplx.split() + spin
+            internal_band_step('lapw1', case, flags, dmfe, fday, fh_info)
     else:
         if not wopt['updn']: # just one type of core file, so V_{KS} is not polarized
             AStep(fday, case, 'lapw1', 'in1', WIEN, para, fh_info, pcmplx)
@@ -211,16 +196,7 @@ def lapw1(fday, case, WIEN, para, dftKS, dmfe, wopt, fh_info):
         
 def lapwso(fday, case, WIEN, para, dftKS, dmfe, fh_info):
     if dftKS:
-        name='lapwso'
-        print('>%-10s' % name, '( '+time.strftime("%I:%M:%S %p")+' )', file=fday)
-        with open(':log', 'a') as fl:
-            print(time.strftime("%a %b %d %I:%M:%S %p %Z %Y")+'>     '+name, file=fl)
-        cmd = dmfe.ROOT+'/x_dmft.py'+para+' '+name
-        print(('#<'+name+'>: '), cmd, file=fh_info)
-        fh_info.flush()
-        info=subprocess.call(cmd,shell=True,stdout=fh_info)
-        if info and os.environ.get("EDMFT_RELAX_BLOCK"):
-            raise RuntimeError(f"relaxation command failed ({info}): {cmd}")
+        internal_band_step('lapwso', case, para.split(), dmfe, fday, fh_info)
     else:
         AStep(fday, case, 'lapwso', 'inso', WIEN, para, fh_info)
 

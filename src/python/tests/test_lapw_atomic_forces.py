@@ -2,8 +2,8 @@
 import unittest
 import numpy as np
 from lapw_geometry_response import interstitial_geometry
-from lapw_hartree_periodic import NativeStarTable
-from lapw_strain_field import harmonic_average_direction
+from dftPot.lapw_hartree_periodic import NativeStarTable
+from dftPot.lapw_strain_field import harmonic_average_direction
 
 
 class AtomicGeometryTests(unittest.TestCase):

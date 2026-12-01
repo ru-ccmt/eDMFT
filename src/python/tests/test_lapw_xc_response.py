@@ -4,7 +4,7 @@ import numpy as np
 import unittest
 import functools
 from scipy.special import eval_legendre
-from lapw_xc_response import (
+from dftPot.lapw_xc_response import (
     unpolarized_xc,
     local_jacobian,
     NativeSplineDerivative,
@@ -12,7 +12,7 @@ from lapw_xc_response import (
     MuffinTinXCResponse,
     InterstitialXCResponse,
 )
-from lapw_hartree_periodic import NativeStarTable, NativeHartreeReanalysis
+from dftPot.lapw_hartree_periodic import NativeStarTable, NativeHartreeReanalysis
 
 
 def cases(*values):

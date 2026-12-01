@@ -195,7 +195,7 @@ SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm, &
     
     call c_alpha_m(c_am)
     
-    index = (lmax2n+1)*(lmax2n+1)
+    index = (lmax2+1)*(lmax2+1)
     DO L = 1, index
        DO num = nemin, nemax
           ABLM(0,L,num) = ALM(L,num)
@@ -210,8 +210,8 @@ SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm, &
        ENDDO
     ENDDO
         
-    DO l = 0, lmax2n
-       DO lp = 0, lmax2n                    
+    DO l = 0, lmax2
+       DO lp = 0, lmax2                    
           jlpl(0,0,l,lp) = jllp00(l,lp)          
           jlpl(0,1,l,lp) = jllp01(l,lp)          
           jlpl(1,0,l,lp) = jllp10(l,lp)          
@@ -259,7 +259,7 @@ SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm, &
  
  !  go to 977  
  !----calculating DLM(a,b) -------------
-     maxindex = (lmax2n+1)**2
+     maxindex = (lmax2+1)**2
  !_REAL           lda=2*(LMAX2+1)*(LMAX2+1)
  !_COMPLEX        lda=(LMAX2+1)*(LMAX2+1)             
 !              ldb = ibpp_max
@@ -356,7 +356,7 @@ SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm, &
 !     time_cal_D = time_cal_D + (tim_tmp2_D-tim_tmp1_D)
          
     index = 0
-    DO l = 0, lmax2n
+    DO l = 0, lmax2
        DO m = -l,l
           index = index +1
           DO alpha = 1,3
@@ -404,8 +404,8 @@ SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm, &
           DO t = -1,1
              DO u = -1,1
                 IF((-tp+t+u) .ne. 0) CYCLE
-                DO l = 0, lmax2n
-                   DO lp = 0, lmax2n
+                DO l = 0, lmax2
+                   DO lp = 0, lmax2
                       IF(NOTRI(lp,l,sp) .lt. 0) CYCLE
                       DO m = -l,l
                          index1 = l*(l+1)+m+1
@@ -488,10 +488,10 @@ SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm, &
        ENDDO                                                                                                                     !END tp
     ENDDO                                                                                                                        !END sp 
     
-    DO l = 0, lmax2n
+    DO l = 0, lmax2
        DO v = -1,1,2
           IF((l+v) .lt. 0)   CYCLE
-          DO lp = 0, lmax2n
+          DO lp = 0, lmax2
              IF(NOTRI(lp,1,l+v) .lt. 0) CYCLE              
              DO m = -l,l
                 index1 = l*(l+1)+m+1
@@ -588,7 +588,7 @@ END SUBROUTINE val_corr_stress
 ! rank-one strain tensors.
 SUBROUTINE val_nsp_stress(nemin,nemax,jatom,ALM,BLM,CLM, &
      CAPD0LM,CAPD1LM,buf_match,buf_radial,buf_angular)
-  use param, only: lmax2,lmax2n,nume,nloat
+  use param, only: lmax2,nume,nloat
   use defs, only: zeroc
   use lo, only: ilo
   use w_atpar, only: Vts,VPts,WPts,lpv,lv,mpv,mv,Nhmx,nsp_geometry
@@ -690,7 +690,7 @@ SUBROUTINE build_nsp_geometry(jatom)
   ! lines of Eq. (G2).  The cache is sparse in (radial channel,m_bra,m_ket)
   ! and is owned by w_atpar together with the case.nsh matrices whose labels
   ! define it.
-  use param, only: lmax2n
+  use param, only: lmax2
   use defs, only: zeroc
   use com_mpi, only: myrank,master
   use w_atpar, only: VPts,WPts,lpv,lv,llv,mmv,Nhmx,nsp_geometry
@@ -906,7 +906,7 @@ SUBROUTINE val_kinstrmt(nemin,nemax,alm,blm,clm,F_buf_total,RMT)
 
                                   
 !=====================    
-    lmax = lmax2n        !at least lmax = 7 is needed
+    lmax = lmax2        !at least lmax = 7 is needed
 !=====================                                      
 
     ! G1 product rule (audit 2026-11-07): F2 differentiates n_alpha only.

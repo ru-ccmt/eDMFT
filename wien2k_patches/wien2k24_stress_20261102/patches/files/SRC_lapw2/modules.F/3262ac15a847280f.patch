@@ -1,0 +1,36 @@
+--- a/SRC_lapw2/modules.F
++++ b/SRC_lapw2/modules.F
+@@ -2,7 +2,7 @@
+   INTEGER           :: IBLOCK= 128     ! 256
+   !c.....Optimize IBLOCK for your hardware (32-255)
+   INTEGER,PARAMETER :: LMAX2=    10 ! 8     ! 10  !stress
+-  INTEGER           :: LMAX2N
++  INTEGER           :: LMAX2N, stress_lnsmax
+   INTEGER,PARAMETER :: LOMAX=    3
+   INTEGER,PARAMETER :: NCOM=   121
+   ! for ncom parameter check format 1003 in l2main.frc
+@@ -662,6 +662,8 @@
+                            
+    real*8,allocatable   :: jlaplo1_02(:,:), jlaplo1_12(:,:)                           
+                            
++   real*8,allocatable :: g2_overlap(:,:,:,:)  ! primitive-bra, primitive-ket, l, lp
++
+    !for the kinetic stress tensor                        
+    real*8,allocatable   :: TC1S00(:,:),TC1S10(:,:), &
+                            TC1S01(:,:),TC1S11(:,:), &
+@@ -688,6 +690,7 @@
+                     jr3upu_22(nloat,nloat,0:lomax,0:lomax),jr3upu_02(nloat,0:lomax,0:lmax2), &
+                     jr3upu_12(nloat,0:lomax,0:lmax2) )
+    
++        allocate(g2_overlap(0:1+nloat,0:1+nloat,0:lmax2n,0:lmax2n))
+         ALLOCATE( jlaplo1_02(nloat,0:lomax), jlaplo1_12(nloat,0:lomax) )
+       
+       if(.not.allocated(TC1S00)) then
+@@ -724,6 +727,7 @@
+ !       deallocate( Illp00,Illp01,Illp10,Illp11 )
+       deallocate( jr3upu_20,jr3upu_21,jr3upu_22 )
+       deallocate( jr3upu_02,jr3upu_12 )
++      deallocate(g2_overlap)
+       deallocate( jlaplo1_02,jlaplo1_12 )
+ !       deallocate( TC1S00,TC1S10,TC1S01,TC1S11)
+ !       deallocate( TC2S00,TC2S10,TC2S01,TC2S11)

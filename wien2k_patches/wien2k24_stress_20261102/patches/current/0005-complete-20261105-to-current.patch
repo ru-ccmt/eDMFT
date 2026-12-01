@@ -1217,7 +1217,482 @@
 +end subroutine g1_radial_derivative
 --- a/SRC_lapw2/val_corr_stress.F
 +++ b/SRC_lapw2/val_corr_stress.F
-@@ -670,7 +670,11 @@
+@@ -1,6 +1,6 @@
+ ! SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm,CAPD0LM,CAPD1LM,buf_sph_val_fin, jatom, rmt,latom, &
+ !                             lfirst)
+-SUBROUTINE val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,clm, &
++SUBROUTINE val_corr_stress(capd0lm,capd1lm,nemin,nemax,ALM,BLM,clm, &
+                            buf_sph_val_fin,buf_sph_val_parts, &
+                            buf_nsp_match,buf_nsp_radial, &
+                            buf_nsp_angular,buf_nsp_radial_parts, &
+@@ -13,25 +13,24 @@
+                            wuu12,wuu21,wuu22,wud21,wdu12, &
+                            vpuu12,vpuu21,vpuu22,vpud21,vpdu12, &
+                            wpuu12,wpuu21,wpuu22,wpud21,wpdu12, &
+-                           lv,lpv,llv,mv,mpv,mmv,g2_diag_enabled)
++                           lv,lpv,llv,mv,mpv,mmv,with_nsp,g2_diag_enabled)
++    use native_g2, only: add_lo_matching, contract_g2_potential
+     use param
+-    use xa3   ,    only: a,bkx, bky, bkz
+                          
+-    use struk ,    only: vol, rotloc, rotij, br1, pos, tauij
++    use struk, only: vol
+     use defs  ,    only: zeroc, zero, pi, TWO, imag
+-    use atspdt,    only: pei, el, P, DP, PE, DPE
+-    use xa    ,    only: e, fj, dfj        
+-    use stress_pw, only: ddfj, dfj_st,ddfj_st, KPLUSG 
++    use atspdt, only: pei,el
++    use xa, only: e
+     use stress_kb, only: jllp00,jllp10,jllp01,jllp11,&
+-                         Illp00,Illp01,Illp10,Illp11, &
++                         g2_overlap, &
+                          jr3upu_20,jr3upu_21,jr3upu_22 , &
+                          jr3upu_02,jr3upu_12,jlaplo1_12, &
+                          jlaplo1_02
+     use lo,        only: loor,elo,ilo,plo,dplo,lapw            !plo and dplo are the radial fn and derivative for lo at rmt                         
+     implicit none
+     REAL*8, parameter       :: hf = 1.0/2.D0
+-    integer, intent(in)     :: nemin,nemax,isize,ibpp_max,ibb,jatom,latom,lfirst,ihmx
+-    logical, intent(in)     :: g2_diag_enabled
++    integer, intent(in)     :: nemin,nemax,jatom,latom,lfirst,ihmx
++    logical, intent(in)     :: with_nsp,g2_diag_enabled
+     complex*16, intent(in)  :: ALM((lmax2+1)*(lmax2+1),nume), &
+                                BLM((lmax2+1)*(lmax2+1),nume)
+     complex*16, intent(in)  :: clm((lmax2+1)*(lmax2+1),nume,nloat)                                   
+@@ -66,31 +65,25 @@
+                                wpuu22(nloat,nloat,ngau), &
+                                wpud21(nloat,ngau),wpdu12(nloat,ngau)
+     
+-    complex*16              :: CAPD0LM(3,3,(lmax2+1)*(lmax2+1),nume), &
++    complex*16,intent(inout) :: CAPD0LM(3,3,(lmax2+1)*(lmax2+1),nume), &
+                                CAPD1LM(3,3,(lmax2+1)*(lmax2+1),nume)
++    complex*16 :: capdclm(3,3,(min(lmax2n,lomax)+1)**2,nume,nloat)
++    complex*16 :: hket(0:1+nloat,(lmax2+1)**2,nume),angular_band(nume)
+     complex*16              :: buf_rela_pulay_d(3,3,nume)
+-    complex*16 before_lo,afac_nsp,bfac_nsp,vmat_nsp,wmat_nsp, &
+-               wmat_parts(4), &
+-               angular_factor,radial_factor, &
+-               radial_geom(3,3),angular_geom(3,3)
++    complex*16 afac_nsp,bfac_nsp,vmat_nsp,wmat_parts(4),angular_factor
+     integer                 :: delta(0:1,0:1), lmd, lmdp, ii
+-    integer                 :: sp,t,tp,u,v,v1, l, lp, m, mp , index, index1, &
++    integer                 :: sp,t,tp,u,v, l, lp, m, mp , index, index1, &
+                                index2, alpha, beta, num, i3, index3, index4, &
+-                               ig, igp, jlo, jlop, maxx,ih,ly,lpy,klo, &
+-                               lint,nu,mbra,mket
++                               ig, igp, jlo, jlop, maxx,ih,ly,lpy,klo
+                                
+-    real*8                  :: gaunt1, gaunt2,gaunt_orig,gaunt_pot, &
+-                               gaunt_couple,gaunt_ratio, &
+-                               channel_diff,channel_scale, &
++    real*8                  :: gaunt1, gaunt2,gaunt_orig, &
+                                g2_d_scale, &
+-                               jlpl(0:1,0:1,0:lmax2,0:lmax2), &
+-                               Ilpl(0:1,0:1,0:lmax2,0:lmax2)                               
+-    logical                 :: duplicate_radial_channel, d_fd_check_enabled, &
+-                               d_component_energy,d_component_cross, &
++                               jlpl(0:1,0:1,0:lmax2,0:lmax2)                               
++    logical                 :: d_component_energy,d_component_cross, &
+                                d_component_lo
+-    integer                 :: g2_d_scale_status, d_fd_check_status, &
++    integer                 :: g2_d_scale_status, &
+                                d_component_status
+-    character(len=32)       :: g2_d_scale_env, d_fd_check_env, &
++    character(len=32)       :: g2_d_scale_env, &
+                                d_component_env,rela_pulay_d_env
+     integer                 :: rela_pulay_d_status
+     logical                 :: rela_pulay_d_apply
+@@ -101,49 +94,11 @@
+                                buf_sph_val1(3,3,nume), buf_sph_val2(3,3,nume), &
+                                buf_sph_val0(3,3,nume), buf_sph_val1_buf1(3,3,nume), &
+                                buf_sph_val1_buf2(3,3,nume),buf_sph_val1_buf3(3,3,nume), &
+-                               ABLM(0:1,(lmax2+1)*(lmax2+1),nume)
++                               ABLM(0:1+nloat,(lmax2+1)*(lmax2+1),nume)
+                                
+-    integer                 :: maxindex, lda, ldb, ldc, lmx_tmp_st                          
+-    real*8                  :: twopi,fac,fac1, d_al1(isize), d_bl1(isize), &
+-                               h_al(isize),h_bl(isize), rmt2p, &
+-                               fd_step, fd_k0, fd_kplus, fd_kminus, &
+-                               fd_fjplus(0:lmax2),fd_dfjplus(0:lmax2), &
+-                               fd_fjminus(0:lmax2),fd_dfjminus(0:lmax2), &
+-                               fd_an_norm0,fd_an_norm1, &
+-                               fd_ref_norm0,fd_ref_norm1, &
+-                               fd_diff_norm0,fd_diff_norm1, &
+-                               fd_cross0,fd_cross1, &
+-                               fd_scale0,fd_scale1,fd_relerr0,fd_relerr1
+-                                       
+-    complex*16              :: pcfac,pcfac1,pcfac2
+-    complex*16              :: h_yl1((lmax2+2)*(lmax2+2),isize), &                                                              
+-                               dl0ab_buf((lmax2+1)*(lmax2+1), isize), &
+-                               dl1ab_buf((lmax2+1)*(lmax2+1), isize), &
+-                               dl0ab_trace((lmax2+1)*(lmax2+1), isize), &
+-                               dl1ab_trace((lmax2+1)*(lmax2+1), isize), &
+-                               CAPD0LM_BUF((lmax2+1)*(lmax2+1),nume), &
+-                               CAPD1LM_BUF((lmax2+1)*(lmax2+1),nume)
+-    complex*16              :: fd_coeff0_plus,fd_coeff0_minus,fd_deriv0, &
+-                               fd_coeff1_plus,fd_coeff1_minus,fd_deriv1, &
+-                               fd_analytic0,fd_analytic1
+-                                   
+-!     complex*16, intent(in)  :: h_yl((lmax2+1)*(lmax2+1),isize) !, &
+-                             !  yl1((lmax2+2)*(lmax2+2)), phshel(isize), &
+-                             !  h_yll11((lmax2+2)*(lmax2+2),isize)
+-    COMPLEX*16              :: yl1((lmax2+2)*(lmax2+2)), phshel(isize), &
+-                               h_yll11((lmax2+2)*(lmax2+2),isize) , &
+-                               h_yl2(isize)
+-                               
+-    REAL*8                  :: bkrloc_p(3,isize), bk(3), bkr(3), bkr1(3)
+-    REAL*8                  :: tim_tmp1_D,tim_tmp2_D, time_cal_D
+-                
+-!   write(6,*)'in 2dd',ddfj_st(0,1) 
+-    twopi = two*pi
+-    fac   = 4.D0*pi*rmt**2/sqrt(vol)
+-    fac1  = 4.D0*pi/sqrt(vol)
+-    rmt2p = 1.d0/(rmt*rmt)
+-   
+-        
++    real*8 :: fac
++
++    fac=4.d0*pi*rmt**2/sqrt(vol)
+     buf_sph_val0 = zeroc
+     buf_sph_val1 = zeroc    
+     buf_sph_val2 = zeroc
+@@ -207,30 +162,6 @@
+        len_trim(g2_d_scale_env).gt.0) then
+        read(g2_d_scale_env,*,err=998) g2_d_scale
+     endif
+-
+-    ! Optional, non-invasive verification of the matching-coefficient
+-    ! derivative D in Eq. (G4).  Under an isotropic strain eps=t*I the
+-    ! reciprocal vector changes as q(t)=(1-t)q, whereas its direction and
+-    ! the phase at a fixed fractional atomic coordinate do not change.  We
+-    ! can therefore finite-difference the *same* matching coefficients used
+-    ! by LAPW without rerunning lapw1.  The comparison below is between
+-    !
+-    !   sum_alpha D^{alpha alpha}_{lm,G}
+-    !
+-    ! assembled by the analytic code and a central finite difference of the
+-    ! Bessel matching formula.  It changes no stress contribution.  The
+-    ! fitted scale printed in :DBG_STR_D_FD is the number by which the
+-    ! analytic D would have to be multiplied to best match the numerical D;
+-    ! it must be one if D itself is correct.  Enable only for debugging with
+-    ! WIEN_STRESS_D_FD_CHECK=1 because it evaluates extra Bessel functions.
+-    d_fd_check_enabled = .false.
+-    d_fd_check_env = ''
+-    call get_environment_variable('WIEN_STRESS_D_FD_CHECK', &
+-                                  d_fd_check_env, &
+-                                  status=d_fd_check_status)
+-    if(d_fd_check_status.eq.0 .and. &
+-       len_trim(d_fd_check_env).gt.0 .and. &
+-       trim(d_fd_check_env).ne.'0') d_fd_check_enabled = .true.
+ 
+     ! Component selector for diagnosing the first line of Eq. (G2).  The
+     ! three algebraically distinct pieces test different possible sources
+@@ -276,14 +207,27 @@
+     
+     call c_alpha_m(c_am)
+     
+-    index = (lmax2n+1)*(lmax2n+1)
+-    DO L = 1, index
+-       DO num = nemin, nemax
+-          ABLM(0,L,num) = ALM(L,num)
+-          ABLM(1,L,num) = BLM(L,num)
+-       ENDDO
+-    ENDDO  
+-    
++    ! H_sph applied on the ket gives E_l u for u and E_l udot + u
++    ! for udot. Each genuine LO has its own radial energy.
++    ablm=zeroc
++    hket=zeroc
++    do l=0,lmax2n
++       do m=-l,l
++          index=l*(l+1)+m+1
++          do num=nemin,nemax
++             ablm(0,index,num)=alm(index,num)
++             ablm(1,index,num)=blm(index,num)
++             hket(0,index,num)=(el(l)-e(num))*alm(index,num)+blm(index,num)
++             hket(1,index,num)=(el(l)-e(num))*blm(index,num)
++             do jlo=1,ilo(l)
++                if(.not.loor(jlo,l)) cycle
++                ablm(1+jlo,index,num)=clm(index,num,jlo)
++                hket(1+jlo,index,num)=(elo(l,jlo)-e(num))*clm(index,num,jlo)
++             enddo
++          enddo
++       enddo
++    enddo
++
+     delta = 0
+     DO lmd = 0, 1
+        DO lmdp = 0, 1
+@@ -298,251 +242,11 @@
+           jlpl(1,0,l,lp) = jllp10(l,lp)          
+           jlpl(1,1,l,lp) = jllp11(l,lp) 
+           
+-          Ilpl(0,0,l,lp) = Illp00(l,lp)
+-          Ilpl(0,1,l,lp) = Illp01(l,lp)
+-          Ilpl(1,0,l,lp) = Illp10(l,lp)
+-          Ilpl(1,1,l,lp) = Illp11(l,lp)
+        ENDDO
+     ENDDO
+     
+-!===========to calculate the phase factor, and spherical harmonics================
+-!       call cputim(tim_tmp1_D)
+-       DO i3 = 1, isize
+-          bk(1) = bkx(i3)
+-          bk(2) = bky(i3)
+-          bk(3) = bkz(i3)
+-          
+-          CALL ROTATE (bk,rotij(1,1,latom), bkr)
+-          
+-          bk(1) = bkr(1)*BR1(1,1) + bkr(2)*BR1(1,2) + bkr(3)*BR1(1,3)
+-          bk(2) = bkr(1)*BR1(2,1) + bkr(2)*BR1(2,2) + bkr(3)*BR1(2,3)
+-          bk(3) = bkr(1)*BR1(3,1) + bkr(2)*BR1(3,2) + bkr(3)*BR1(3,3)
+-          
+-         CALL ROTATE (bk,rotloc(1,1,jatom), bkr1)
+-         
+-         CALL YLM(bkr1, lmax2+1, yl1)
+-         h_yll11(:,i3) = yl1(:)
+-         
+-         phshel(i3) = exp(imag*( bkr(1)*pos(1,lfirst)*twopi + &
+-                                 bkr(2)*pos(2,lfirst)*twopi + &
+-                                 bkr(3)*pos(3,lfirst)*twopi + &
+-                               bkx(i3)*tauij(1,latom)*twopi + &
+-                               bky(i3)*tauij(2,latom)*twopi + &
+-                               bkz(i3)*tauij(3,latom)*twopi ) )
+-         
+-          bkrloc_p(1,i3) = bkr1(1)
+-          bkrloc_p(2,i3) = bkr1(2)
+-          bkrloc_p(3,i3) = bkr1(3)   
+-       ENDDO                                                                      !END i3
+-        
+- !================================================================================
+- 
+- 
+- !  go to 977  
+- !----calculating DLM(a,b) -------------
+-     maxindex = (lmax2n+1)**2
+- !_REAL           lda=2*(LMAX2+1)*(LMAX2+1)
+- !_COMPLEX        lda=(LMAX2+1)*(LMAX2+1)             
+-!              ldb = ibpp_max
+-!              ldc = lda
+-
+-              ldb = isize
+-              ldc = ldb
+-              
+-              CAPD0LM = zeroc
+-              CAPD1LM = zeroc
+-              dl0ab_trace = zeroc
+-              dl1ab_trace = zeroc
+-            
+-     DO alpha = 1,3
+-        DO beta = 1,3
+-              h_yl1 = zeroc                        
+-              h_yl2 = zeroc                         
+-                 index = 0
+-                 DO l = 0, lmax2
+-                    pcfac = imag**l
+-                    pcfac = pcfac*fac             
+-                    DO m = -l,l
+-                       index = index+1                      
+-                       call c_factor(l,m,ca_st_lm)
+-                       
+-                     DO i3 = 1, isize  
+-                       DO v = -1,1,2
+-                          DO t = -1,1
+-                             IF((l+v) .lt. 0) CYCLE
+-                             IF((m+t) .lt. -(l+v)) CYCLE
+-                             IF((m+t) .gt.  (l+v)) CYCLE
+-                             index1 = (l+v)*(l+v+1)+(t+m) + 1
+-                             
+-                             h_yl1(index,i3) = h_yl1(index,i3) - &
+-                                ( conjg(ca_st_lm(alpha,v,t))*bkrloc_p(beta,i3) + &
+-                                 conjg(ca_st_lm(beta,v,t) )*bkrloc_p(alpha,i3) )* &
+-                                 conjg(h_yll11(index1,i3))*phshel(i3)/two                                                                                                                                                                     
+-                          ENDDO
+-                       ENDDO
+-                                             
+-                       
+-                     ENDDO                                !i3 END
+-                     
+-                     DO i3 = 1, isize
+-                       
+-                       d_al1(i3) = rmt*DPE(l)*dfj_st(l,i3) - &
+-                                   PE(l)*dfj_st(l,i3)-PE(l)*ddfj_st(l,i3)
+-!                           if(d_al1(i3).gt.10.d0.and.index.eq.1) write(6,'("d_al1",2i4,7f20.10)')  l,i3,ddfj_st(l,i3)
+-                                   
+-                       d_bl1(i3) =-rmt*DP(l)*dfj_st(l,i3) + &
+-                                   P(l)*dfj_st(l,i3)+P(l)*ddfj_st(l,i3)                                                                              
+-                       
+-                       h_al(i3)  = dfj(l,i3)*pe(l)-fj(l,i3)*dpe(l) 
+-                       h_bl(i3)  = fj(l,i3)*dp(l)-dfj(l,i3)*p(l)                      
+-                       IF(KPLUSG(i3) .eq. 0.D0) THEN
+-                         dl0ab_buf(index,i3) = zeroc                            !This is because we have the |k+G| in the denominator
+-                         dl1ab_buf(index,i3) = zeroc                                                
+-                       ELSE                                                                    
+-                               if(abs(kplusg(i3)).lt.1.10-6) print*,'kplusg',i3,kplusg(i3) 
+-                         dl0ab_buf(index,i3) = ( h_yl1(index,i3)*h_al(i3) + &
+-                         bkrloc_p(alpha,i3)*bkrloc_p(beta,i3)*conjg(h_yll11(index,i3))*&
+-                         phshel(i3)*d_al1(i3) )*pcfac/sqrt(KPLUSG(i3))
+-                         
+-                         dl1ab_buf(index,i3) = ( h_yl1(index,i3)*h_bl(i3) + &
+-                         bkrloc_p(alpha,i3)*bkrloc_p(beta,i3)*conjg(h_yll11(index,i3))*&
+-                         phshel(i3)*d_bl1(i3) )*pcfac/sqrt(KPLUSG(i3))
+-                          
+-                       ENDIF 
+-                       IF(d_fd_check_enabled .and. alpha.eq.beta) THEN
+-                          dl0ab_trace(index,i3) = dl0ab_trace(index,i3) + &
+-                                                 dl0ab_buf(index,i3)
+-                          dl1ab_trace(index,i3) = dl1ab_trace(index,i3) + &
+-                                                 dl1ab_buf(index,i3)
+-                       ENDIF
+-!                        IF(i3.eq.1.and.index.eq.1.and.abs(dl0ab_buf(index,i3)).gt.1.d0) write(6, '("dl0",6f20.10)') dl0ab_buf(index,i3), h_yll11(index,i3),d_al1(i3)
+-                     ENDDO                                                                                              !END i3
+-                     
+-                    ENDDO                                                                                               !END m
+-                 ENDDO                                                                                                  !END l 
+-                      
+-                      ! D_{lm,nu}^{alpha beta} is the dense contraction
+-                      !
+-                      !   sum_G dA_{lm,G}^{alpha beta} A_{G,nu} .
+-                      !
+-                      ! This used to be evaluated by the three scalar loops
+-                      ! over lm, band, and G above.  At realistic RKMAX the
+-                      ! contraction dominates the LAPW2 stress run, although
+-                      ! it is precisely a matrix multiplication.  Use BLAS
+-                      ! here, as the older blocked implementation in L2MAIN
+-                      ! was designed to do.  This changes only the summation
+-                      ! order; the mathematical expression and all phase
+-                      ! conventions are unchanged.
+-                      !
+-                      ! In the REAL executable DL* and CAPD* remain complex,
+-                      ! while A is real.  Treating the complex arrays as two
+-                      ! adjacent real rows lets DGEMM form real and imaginary
+-                      ! parts together.  The COMPLEX executable uses ZGEMM
+-                      ! directly.  The leading dimensions must be those of
+-                      ! the allocated arrays, not MAXINDEX, because LMAX2N
+-                      ! can be smaller than LMAX2.
+-!_REAL                lda=2*(LMAX2+1)*(LMAX2+1)
+-!_REAL                ldc=lda
+-!_REAL                ldb=ibpp_max
+-!_REAL                CALL dgemm('N','N',2*maxindex,nemax-nemin+1,isize, &
+-!_REAL                     1.d0,dl0ab_buf,lda,a(1,nemin),ldb,0.d0, &
+-!_REAL                     CAPD0LM_BUF(1,nemin),ldc)
+-!_REAL                CALL dgemm('N','N',2*maxindex,nemax-nemin+1,isize, &
+-!_REAL                     1.d0,dl1ab_buf,lda,a(1,nemin),ldb,0.d0, &
+-!_REAL                     CAPD1LM_BUF(1,nemin),ldc)
+-!_COMPLEX             lda=(LMAX2+1)*(LMAX2+1)
+-!_COMPLEX             ldc=lda
+-!_COMPLEX             ldb=ibpp_max
+-!_COMPLEX             CALL zgemm('N','N',maxindex,nemax-nemin+1,isize, &
+-!_COMPLEX                  (1.d0,0.d0),dl0ab_buf,lda,a(1,nemin),ldb, &
+-!_COMPLEX                  (0.d0,0.d0),CAPD0LM_BUF(1,nemin),ldc)
+-!_COMPLEX             CALL zgemm('N','N',maxindex,nemax-nemin+1,isize, &
+-!_COMPLEX                  (1.d0,0.d0),dl1ab_buf,lda,a(1,nemin),ldb, &
+-!_COMPLEX                  (0.d0,0.d0),CAPD1LM_BUF(1,nemin),ldc)
+-                      CAPD0LM(alpha,beta,1:maxindex,nemin:nemax) = &
+-                           CAPD0LM_BUF(1:maxindex,nemin:nemax)
+-                      CAPD1LM(alpha,beta,1:maxindex,nemin:nemax) = &
+-                           CAPD1LM_BUF(1:maxindex,nemin:nemax)
+-                                                                                          
+-        ENDDO                                                                                                           !END beta
+-     ENDDO                                                                                                              !END alpha
+-
+-     IF(d_fd_check_enabled) THEN
+-        fd_step = 1.d-6
+-        fd_an_norm0 = 0.d0
+-        fd_an_norm1 = 0.d0
+-        fd_ref_norm0 = 0.d0
+-        fd_ref_norm1 = 0.d0
+-        fd_diff_norm0 = 0.d0
+-        fd_diff_norm1 = 0.d0
+-        fd_cross0 = 0.d0
+-        fd_cross1 = 0.d0
+-        DO i3 = 1,isize
+-           IF(KPLUSG(i3).le.0.d0) CYCLE
+-           fd_k0 = sqrt(KPLUSG(i3))
+-           ! '+' and '-' refer to the sign of the real-space strain.  A
+-           ! positive isotropic strain reduces the reciprocal length.
+-           fd_kplus  = fd_k0*(1.d0-fd_step)
+-           fd_kminus = fd_k0*(1.d0+fd_step)
+-           CALL SPHBES(lmax2,rmt*fd_kplus,fd_fjplus)
+-           CALL DVBES1(fd_fjplus,fd_dfjplus,rmt*fd_kplus,rmt,lmax2+1)
+-           CALL SPHBES(lmax2,rmt*fd_kminus,fd_fjminus)
+-           CALL DVBES1(fd_fjminus,fd_dfjminus,rmt*fd_kminus,rmt,lmax2+1)
+-           index = 0
+-           DO l = 0,lmax2
+-              pcfac = imag**l
+-              pcfac = pcfac*fac
+-              DO m = -l,l
+-                 index = index+1
+-                 fd_coeff0_plus = pcfac*conjg(h_yll11(index,i3))* &
+-                                  phshel(i3)*(fd_kplus*fd_dfjplus(l)*PE(l) - &
+-                                  fd_fjplus(l)*DPE(l))
+-                 fd_coeff0_minus = pcfac*conjg(h_yll11(index,i3))* &
+-                                   phshel(i3)*(fd_kminus*fd_dfjminus(l)*PE(l) - &
+-                                   fd_fjminus(l)*DPE(l))
+-                 fd_coeff1_plus = pcfac*conjg(h_yll11(index,i3))* &
+-                                  phshel(i3)*(fd_fjplus(l)*DP(l) - &
+-                                  fd_kplus*fd_dfjplus(l)*P(l))
+-                 fd_coeff1_minus = pcfac*conjg(h_yll11(index,i3))* &
+-                                   phshel(i3)*(fd_fjminus(l)*DP(l) - &
+-                                   fd_kminus*fd_dfjminus(l)*P(l))
+-                 fd_deriv0 = (fd_coeff0_plus-fd_coeff0_minus)/(2.d0*fd_step)
+-                 fd_deriv1 = (fd_coeff1_plus-fd_coeff1_minus)/(2.d0*fd_step)
+-                 fd_analytic0 = dl0ab_trace(index,i3)
+-                 fd_analytic1 = dl1ab_trace(index,i3)
+-                 fd_an_norm0 = fd_an_norm0 + abs(fd_analytic0)**2
+-                 fd_an_norm1 = fd_an_norm1 + abs(fd_analytic1)**2
+-                 fd_ref_norm0 = fd_ref_norm0 + abs(fd_deriv0)**2
+-                 fd_ref_norm1 = fd_ref_norm1 + abs(fd_deriv1)**2
+-                 fd_diff_norm0 = fd_diff_norm0 + &
+-                                 abs(fd_analytic0-fd_deriv0)**2
+-                 fd_diff_norm1 = fd_diff_norm1 + &
+-                                 abs(fd_analytic1-fd_deriv1)**2
+-                 fd_cross0 = fd_cross0 + &
+-                             dble(conjg(fd_analytic0)*fd_deriv0)
+-                 fd_cross1 = fd_cross1 + &
+-                             dble(conjg(fd_analytic1)*fd_deriv1)
+-              ENDDO
+-           ENDDO
+-        ENDDO
+-        fd_scale0 = 0.d0
+-        fd_scale1 = 0.d0
+-        fd_relerr0 = 0.d0
+-        fd_relerr1 = 0.d0
+-        IF(fd_an_norm0.gt.0.d0) fd_scale0 = fd_cross0/fd_an_norm0
+-        IF(fd_an_norm1.gt.0.d0) fd_scale1 = fd_cross1/fd_an_norm1
+-        IF(fd_ref_norm0.gt.0.d0) &
+-           fd_relerr0 = sqrt(fd_diff_norm0/fd_ref_norm0)
+-        IF(fd_ref_norm1.gt.0.d0) &
+-           fd_relerr1 = sqrt(fd_diff_norm1/fd_ref_norm1)
+-        write(6,'(a,3i6,6es22.12)') ':DBG_STR_D_FD ', &
+-             jatom,latom,lfirst,fd_scale0,fd_relerr0, &
+-             sqrt(fd_an_norm0),fd_scale1,fd_relerr1,sqrt(fd_an_norm1)
+-     ENDIF
+-     
+-!     call cputim(tim_tmp2_D)
+-!     time_cal_D = time_cal_D + (tim_tmp2_D-tim_tmp1_D)
+-         
++    capdclm=zeroc
++    call add_lo_matching(jatom,latom,lfirst,nemin,nemax,fac,capd0lm,capd1lm,capdclm)
+     index = 0
+     DO l = 0, lmax2n
+        DO m = -l,l
+@@ -570,11 +274,13 @@
+                          ENDIF
+                       ENDDO
+ !                       !For the moment this below part is only for C-Diamond test
+-      before_lo=buf_sph_val0(1,1,1)
+                       IF(d_component_lo) THEN
+                          DO num = nemin,nemax
+                             DO jlo = 1, ilo(l)
+                                IF(loor(jlo,l)) THEN
++                                 buf_sph_val0(alpha,beta,num)=buf_sph_val0(alpha,beta,num)+ &
++                                    conjg(capdclm(alpha,beta,index,num,jlo))* &
++                                    sum(g2_overlap(1+jlo,0:1+ilo(l),l,l)*hket(0:1+ilo(l),index,num))
+                                  buf_sph_val0(alpha,beta,num) = &
+                                  buf_sph_val0(alpha,beta,num) + &
+                                  (CONJG(CAPD0LM(alpha,beta,index,num))* &
+@@ -670,7 +376,11 @@
                                             !     buf_sph_val1_buf3(alpha,beta,num) = buf_sph_val1_buf3(alpha,beta,num) + & 
                                                   gaunt1*gaunt2*conjg(c_am(alpha,t))*conjg(c_am(beta,u))*&
                                                   conjg(clm(index1,num,jlo))*clm(index2,num,jlop)* &
@@ -1230,74 +1705,715 @@
                                                ENDIF
                                             ENDDO                                           
                                          ENDIF
-@@ -803,7 +807,9 @@
-        ! ATPAR/FORFHS writes all (m,m') replicas of one radial channel
-        ! consecutively, so comparison with the preceding record is sufficient
-        ! and avoids an O(ihmx**2) search at every k point.
--       IF (ih.GT.1 .AND. lpv(ih-1).EQ.l .AND. lv(ih-1).EQ.lp .AND. &
-+       ! Fortran .AND. need not short circuit: guard ih-1 separately.
-+       IF (ih.GT.1) THEN
-+       IF (lpv(ih-1).EQ.l .AND. lv(ih-1).EQ.lp .AND. &
-            llv(ih-1).EQ.llv(ih) .AND. mmv(ih-1).EQ.mmv(ih)) THEN
-           channel_diff = ABS(vpuu(ih-1)-vpuu(ih))+ &
-                          ABS(vpdd(ih-1)-vpdd(ih))+ &
-@@ -818,6 +824,7 @@
-                           ABS(wpud(ih))+ABS(wpdu(ih))
-           duplicate_radial_channel = &
-                channel_diff.LE.1.d-12*(1.d0+channel_scale)
-+       ENDIF
-        ENDIF
-        IF (duplicate_radial_channel) CYCLE
+@@ -705,34 +415,23 @@
+                          IF((-mp+u+m+t) .ne. 0) CYCLE
+                          gaunt1 = GAUNT(lp,1,l+v,mp,u,m+t)                         
+                          CALL c_factor(l,m,ca_st_lm)
+-                         DO alpha = 1, 3
+-                            DO beta = 1,3                               
+-                               DO lmd = 0,1
+-                                  DO lmdp = 0,1
+-                                  
+-                                     DO num = nemin, nemax                                           
+-                                    !    buf_sph_val2(alpha,beta,num) = buf_sph_val2(alpha,beta,num) + &
+-                                    !    (el(lp)-e(num))*conjg(ABLM(lmd,index1,num))*ABLM(lmdp,index2,num)*&
+-                                    !  ( conjg(ca_st_lm(beta,v,t))*conjg(c_am(alpha,u)) +  &
+-                                    !    conjg(ca_st_lm(alpha,v,t))*conjg(c_am(beta,u)) )*gaunt1*hf*Ilpl(lmd,lmdp,l,lp)+&
+-                                        
+-                                    !    delta(lmdp,1)*conjg(ABLM(lmd,index1,num))*ABLM(lmdp,index2,num)*&
+-                                    !    (conjg(ca_st_lm(beta,v,t))*conjg(c_am(alpha,u)) +  &
+-                                    !    conjg(ca_st_lm(alpha,v,t))*conjg(c_am(beta,u)))*gaunt1*hf*Ilpl(lmd,0,l,lp)
+-                                        
+-                                        buf_sph_val2(alpha,beta,num) = buf_sph_val2(alpha,beta,num) + &
+-                                       hf* conjg(ABLM(lmd,index1,num))*ABLM(lmdp,index2,num)*gaunt1* &
+-                                       (  conjg(ca_st_lm(alpha,v,t))*conjg(c_am(beta,u))  +  & 
+-                                          conjg(ca_st_lm(beta,v,t))* conjg(c_am(alpha,u))  )* &
+-                                       ( ( el(lp)-e(num) )*Ilpl(lmd,lmdp,l,lp)+delta(lmdp,1)*Ilpl(lmd,0,l,lp) )   
+-                                     ENDDO
+-                                     
+-                                  ENDDO
+-                               ENDDO
+-                            ENDDO
+-                         ENDDO
+-                   !     print*,l,v,lp,m,t,mp,u
+-                   !     print*,buf_sph_val2(1,1,1) 
++                         angular_band(nemin:nemax)=zeroc
++                         do lmdp=0,1+ilo(lp)
++                            do lmd=0,1+ilo(l)
++                               do num=nemin,nemax
++                                  angular_band(num)=angular_band(num)+conjg(ablm(lmd,index1,num))* &
++                                      g2_overlap(lmd,lmdp,l,lp)*hket(lmdp,index2,num)
++                               enddo
++                            enddo
++                         enddo
++                         do beta=1,3
++                            do alpha=1,3
++                               angular_factor=hf*gaunt1*conjg(ca_st_lm(alpha,v,t)*c_am(beta,u) &
++                                                    +ca_st_lm(beta,v,t)*c_am(alpha,u))
++                               buf_sph_val2(alpha,beta,nemin:nemax)=buf_sph_val2(alpha,beta,nemin:nemax) &
++                                                   +angular_factor*angular_band(nemin:nemax)
++                            enddo
++                         enddo
+                       ENDDO
+                    ENDDO
+                 ENDDO
+@@ -741,15 +440,11 @@
+        ENDDO
+     ENDDO  
  
-@@ -855,9 +862,14 @@
-                                IF (ABS(gaunt_couple).LT.1.d-30) CYCLE
-                                DO alpha = 1,3
-                                   DO beta = 1,3
-+                                     ! This Gaunt ordering expands n_alpha*n_beta
-+                                     ! on the KET side of <Y_bra|...|Y_ket>.
-+                                     ! Conjugating c_am here reverses xy/yz signs.
-+                                     ! The spherical block uses another ordering
-+                                     ! and must NOT be changed in the same way.
-                                      radial_factor = &
+-    ! Fourth line of Blaha et al. Eq. (G2): contraction of the strain
+-    ! derivative D of the APW matching coefficients with the nonspherical
+-    ! effective-potential matrix.  LAPW1 already writes these matrix elements
+-    ! for forces; reusing them here guarantees the same Gaunt, phase, and
+-    ! local-orbital conventions as the Hamiltonian.  Return this contribution
+-    ! separately because the following W and angular-V lines of Eq. (G2) must
+-    ! still be implemented before this can become a production contribution.
+-    IF (g2_diag_enabled) THEN
++    ! The native .nsh prefix is the represented nonspherical Hamiltonian.
++    ! D now has a genuine LO component on the differentiated leg as well.
++    if(with_nsp) then
+     DO ih = 1,ihmx
++       if(lpv(ih)>lmax2n.or.lv(ih)>lmax2n) cycle
+        lpy = lpv(ih)*(lpv(ih)+1)+mpv(ih)+1
+        ly  = lv(ih) *(lv(ih)+1) +mv(ih) +1
+        DO alpha = 1,3
+@@ -765,6 +460,15 @@
+                    bfac_nsp = bfac_nsp + &
+                         conjg(clm(lpy,num,jlo))*tud21(jlo,ih)
+                 ENDDO
++                do klo=1,ilo(lv(ih))
++                   if(.not.loor(klo,lv(ih))) cycle
++                   vmat_nsp=conjg(alm(lpy,num))*tuu12(klo,ih)+conjg(blm(lpy,num))*tdu12(klo,ih)
++                   do jlo=1,ilo(lpv(ih))
++                      vmat_nsp=vmat_nsp+conjg(clm(lpy,num,jlo))*tuu22(jlo,klo,ih)
++                   enddo
++                   buf_nsp_match(alpha,beta,num)=buf_nsp_match(alpha,beta,num)+ &
++                                           vmat_nsp*capdclm(alpha,beta,ly,num,klo)
++                enddo
+                 buf_nsp_match(alpha,beta,num) = &
+                      buf_nsp_match(alpha,beta,num) + &
+                      afac_nsp*CAPD0LM(alpha,beta,ly,num) + &
+@@ -774,147 +478,10 @@
+        ENDDO
+     ENDDO
+ 
+-    ! Fifth line of Eq. (G2): radial-coordinate variation of the
+-    ! nonspherical potential matrix, containing
+-    ! W = integral r*u_l*V_L*u_l' dr.
+-    !
+-    ! A crucial distinction from the force/Hamiltonian contraction is that
+-    ! strain inserts two rank-one tensors.  The resulting three-Gaunt product
+-    ! can be nonzero even when the original Hamiltonian Gaunt
+-    !
+-    !                 G_{l,L,l'}^{m,M,m'}
+-    !
+-    ! vanishes.  The force file, however, contains one record only for the
+-    ! Hamiltonian-allowed pairs -m+M+m'=0.  The radial integral in that record
+-    ! is independent of m and m'.  We must therefore take one representative
+-    ! record for each (l,L,M,l',potential-phase) radial channel and explicitly
+-    ! sum *all* bra and ket magnetic quantum numbers.  Looping directly over
+-    ! the force records (the former implementation below) silently omitted
+-    ! most of Eq. (G2) and generated a large spurious anisotropy.
+-    DO ih = 1,ihmx
+-       l  = lpv(ih)
+-       lp = lv(ih)
+-
+-       ! LQIND repeats the same radial channel for every Hamiltonian-allowed
+-       ! (m,m') pair.  Retain its first occurrence.  V/W values include the
+-       ! real/cubic-harmonic phase, so the comparison keeps distinct potential
+-       ! harmonics separate even if they have the same L and |M| labels.
+-       duplicate_radial_channel = .FALSE.
+-       ! ATPAR/FORFHS writes all (m,m') replicas of one radial channel
+-       ! consecutively, so comparison with the preceding record is sufficient
+-       ! and avoids an O(ihmx**2) search at every k point.
+-       IF (ih.GT.1 .AND. lpv(ih-1).EQ.l .AND. lv(ih-1).EQ.lp .AND. &
+-           llv(ih-1).EQ.llv(ih) .AND. mmv(ih-1).EQ.mmv(ih)) THEN
+-          channel_diff = ABS(vpuu(ih-1)-vpuu(ih))+ &
+-                         ABS(vpdd(ih-1)-vpdd(ih))+ &
+-                         ABS(vpud(ih-1)-vpud(ih))+ &
+-                         ABS(vpdu(ih-1)-vpdu(ih))+ &
+-                         ABS(wpuu(ih-1)-wpuu(ih))+ &
+-                         ABS(wpdd(ih-1)-wpdd(ih))+ &
+-                         ABS(wpud(ih-1)-wpud(ih))+ &
+-                         ABS(wpdu(ih-1)-wpdu(ih))
+-          channel_scale = ABS(vpuu(ih))+ABS(vpdd(ih))+ABS(vpud(ih))+ &
+-                          ABS(vpdu(ih))+ABS(wpuu(ih))+ABS(wpdd(ih))+ &
+-                          ABS(wpud(ih))+ABS(wpdu(ih))
+-          duplicate_radial_channel = &
+-               channel_diff.LE.1.d-12*(1.d0+channel_scale)
+-       ENDIF
+-       IF (duplicate_radial_channel) CYCLE
+-
+-       DO mbra = -l,l
+-          index1 = l*(l+1)+mbra+1
+-          DO mket = -lp,lp
+-             index2 = lp*(lp+1)+mket+1
+-             radial_geom = zeroc
+-             DO sp = 0,2
+-                IF (NOTRI(sp,1,1).LT.0) CYCLE
+-                DO tp = -sp,sp
+-                   DO t = -1,1
+-                      DO u = -1,1
+-                         ! GAUNT does not reliably return zero for a
+-                         ! magnetically forbidden triplet.  Every historical
+-                         ! stress loop tests -m1+m2+m3=0 before calling it;
+-                         ! do the same here.  Omitting this guard fed
+-                         ! undefined values into the experimental G2 term.
+-                         IF (-tp+t+u.NE.0) CYCLE
+-                         gaunt1 = GAUNT(sp,1,1,tp,t,u)
+-                         IF (ABS(gaunt1).LT.1.d-30) CYCLE
+-                         ! The recoupled angular momentum is not a basis
+-                         ! expansion index.  It may exceed lmax2n; the exact
+-                         ! finite upper bound follows from L'' x l'.
+-                         DO v1 = 0,llv(ih)+lp
+-                            IF (NOTRI(v1,llv(ih),lp).LT.0) CYCLE
+-                            IF (NOTRI(l,sp,v1).LT.0) CYCLE
+-                            DO v = -v1,v1
+-                               IF (-v+mmv(ih)+mket.NE.0) CYCLE
+-                               gaunt_pot = GAUNT(v1,llv(ih),lp,v, &
+-                                                mmv(ih),mket)
+-                               IF (ABS(gaunt_pot).LT.1.d-30) CYCLE
+-                               IF (-mbra+tp+v.NE.0) CYCLE
+-                               gaunt_couple = GAUNT(l,sp,v1,mbra,tp,v)
+-                               IF (ABS(gaunt_couple).LT.1.d-30) CYCLE
+-                               DO alpha = 1,3
+-                                  DO beta = 1,3
+-                                     radial_factor = &
 -                                          conjg(c_am(alpha,t))* &
 -                                          conjg(c_am(beta,u))*gaunt1* &
-+                                          c_am(alpha,t)* &
-+                                          c_am(beta,u)*gaunt1* &
-                                           gaunt_pot*gaunt_couple
-                                      radial_geom(alpha,beta) = &
-                                           radial_geom(alpha,beta)+radial_factor
-@@ -1037,7 +1049,9 @@
-        l  = lpv(ih)
-        lp = lv(ih)
-        duplicate_radial_channel = .FALSE.
--       IF (ih.GT.1 .AND. lpv(ih-1).EQ.l .AND. lv(ih-1).EQ.lp .AND. &
-+       ! Fortran .AND. need not short circuit: guard ih-1 separately.
-+       IF (ih.GT.1) THEN
-+       IF (lpv(ih-1).EQ.l .AND. lv(ih-1).EQ.lp .AND. &
-            llv(ih-1).EQ.llv(ih) .AND. mmv(ih-1).EQ.mmv(ih)) THEN
-           channel_diff = ABS(vpuu(ih-1)-vpuu(ih))+ &
-                          ABS(vpdd(ih-1)-vpdd(ih))+ &
-@@ -1053,6 +1067,7 @@
-           duplicate_radial_channel = &
-                channel_diff.LE.1.d-12*(1.d0+channel_scale)
-        ENDIF
-+       ENDIF
-        IF (duplicate_radial_channel) CYCLE
+-                                          gaunt_pot*gaunt_couple
+-                                     radial_geom(alpha,beta) = &
+-                                          radial_geom(alpha,beta)+radial_factor
+-                                  ENDDO
+-                               ENDDO
+-                            ENDDO
+-                         ENDDO
+-                      ENDDO
+-                   ENDDO
+-                ENDDO
+-             ENDDO
+-             ! The radial matrix has no dependence on the intermediate
+-             ! Gaunt indices.  Contract it only once per (m,m',band), after
+-             ! the complete geometrical tensor has been assembled above.
+-             DO num = nemin,nemax
+-                ! Keep the four radial-function sectors separate.  Their
+-                ! sum is the published fifth line of Eq. (G2), while the
+-                ! split identifies whether a bad result enters through the
+-                ! ordinary APW block or through a particular LO channel.
+-                wmat_parts = zeroc
+-                wmat_parts(1) = &
+-                     conjg(ALM(index1,num))*( &
+-                       wpuu(ih)*ALM(index2,num) + &
+-                       wpud(ih)*BLM(index2,num) ) + &
+-                     conjg(BLM(index1,num))*( &
+-                       wpdu(ih)*ALM(index2,num) + &
+-                       wpdd(ih)*BLM(index2,num) )
+-                DO jlo = 1,ilo(l)
+-                   wmat_parts(2) = wmat_parts(2) + &
+-                        conjg(clm(index1,num,jlo))*( &
+-                        wpuu21(jlo,ih)*ALM(index2,num) + &
+-                        wpud21(jlo,ih)*BLM(index2,num) )
+-                ENDDO
+-                DO klo = 1,ilo(lp)
+-                   wmat_parts(3) = wmat_parts(3) + ( &
+-                        conjg(ALM(index1,num))*wpuu12(klo,ih) + &
+-                        conjg(BLM(index1,num))*wpdu12(klo,ih) )* &
+-                        clm(index2,num,klo)
+-                   DO jlo = 1,ilo(l)
+-                      wmat_parts(4) = wmat_parts(4) + &
+-                           conjg(clm(index1,num,jlo))* &
+-                           wpuu22(jlo,klo,ih)*clm(index2,num,klo)
+-                   ENDDO
+-                ENDDO
+-                wmat_nsp = SUM(wmat_parts)
+-                buf_nsp_radial(:,:,num) = buf_nsp_radial(:,:,num) + &
+-                                           radial_geom(:,:)*wmat_nsp
+-                DO ii=1,4
+-                   buf_nsp_radial_parts(:,:,num,ii) = &
+-                        buf_nsp_radial_parts(:,:,num,ii) + &
+-                        radial_geom(:,:)*wmat_parts(ii)
+-                ENDDO
+-             ENDDO
+-          ENDDO
+-       ENDDO
+-    ENDDO
+-
++    call contract_g2_potential(nemin,nemax,alm,blm,clm,buf_nsp_radial,buf_nsp_angular,buf_nsp_radial_parts)
++    endif
++
++    if(with_nsp.and.g2_diag_enabled) then
+     ! Independent hydrostatic check of the recoupled fifth line of Eq. (G2).
+     ! Under an isotropic strain, sum_alpha rhat_alpha*rhat_alpha = 1.  The
+     ! three-Gaunt tensor above must therefore collapse to the ordinary Gaunt
+@@ -925,6 +492,7 @@
+     DO ih=1,ihmx
+        l=lpv(ih)
+        lp=lv(ih)
++       if(l>lmax2n.or.lp>lmax2n) cycle
+        index1=l*(l+1)+mpv(ih)+1
+        index2=lp*(lp+1)+mv(ih)+1
+        gaunt_orig=GAUNT(l,llv(ih),lp,mpv(ih),mmv(ih),mv(ih))
+@@ -1022,120 +590,11 @@
+        ENDDO
+     ENDDO
  
-        DO mbra = -l,l
-@@ -1062,7 +1077,11 @@
-              index2 = lp*(lp+1)+mket+1
-              angular_geom = zeroc
-              DO v = -1,1,2
+-    ! Sixth (last) line of Eq. (G2): change of the angular part of the
+-    ! nonspherical potential matrix element.  The published equation uses
+-    ! the symbol s both for the outer shift s=+/-1 and for an independent
+-    ! intermediate angular momentum.  The latter cannot be negative; here
+-    ! V is the +/-1 shift and LINT is the independent angular momentum.
+-    !
+-    ! LAPW1 supplies the phase-weighted bare V radial matrix, so GAUNT_POT
+-    ! installs the new intermediate angular coupling without any division by
+-    ! the original Hamiltonian Gaunt.  APW and LO channels are both present.
+-    ! Keeping this term separate prevents an unvalidated G2 block from
+-    ! entering production.
+-    DO ih = 1,ihmx
+-       l  = lpv(ih)
+-       lp = lv(ih)
+-       duplicate_radial_channel = .FALSE.
+-       IF (ih.GT.1 .AND. lpv(ih-1).EQ.l .AND. lv(ih-1).EQ.lp .AND. &
+-           llv(ih-1).EQ.llv(ih) .AND. mmv(ih-1).EQ.mmv(ih)) THEN
+-          channel_diff = ABS(vpuu(ih-1)-vpuu(ih))+ &
+-                         ABS(vpdd(ih-1)-vpdd(ih))+ &
+-                         ABS(vpud(ih-1)-vpud(ih))+ &
+-                         ABS(vpdu(ih-1)-vpdu(ih))+ &
+-                         ABS(wpuu(ih-1)-wpuu(ih))+ &
+-                         ABS(wpdd(ih-1)-wpdd(ih))+ &
+-                         ABS(wpud(ih-1)-wpud(ih))+ &
+-                         ABS(wpdu(ih-1)-wpdu(ih))
+-          channel_scale = ABS(vpuu(ih))+ABS(vpdd(ih))+ABS(vpud(ih))+ &
+-                          ABS(vpdu(ih))+ABS(wpuu(ih))+ABS(wpdd(ih))+ &
+-                          ABS(wpud(ih))+ABS(wpdu(ih))
+-          duplicate_radial_channel = &
+-               channel_diff.LE.1.d-12*(1.d0+channel_scale)
+-       ENDIF
+-       IF (duplicate_radial_channel) CYCLE
+-
+-       DO mbra = -l,l
+-          index1 = l*(l+1)+mbra+1
+-          CALL c_factor(l,mbra,ca_st_lm)
+-          DO mket = -lp,lp
+-             index2 = lp*(lp+1)+mket+1
+-             angular_geom = zeroc
+-             DO v = -1,1,2
 -                IF (l+v.LT.0 .OR. l+v.GT.lmax2n) CYCLE
-+                ! grad_Omega Y_l contains l+1 even for l=lmax2n.
-+                ! This is an intermediate angular harmonic, not an extra
-+                ! radial basis channel.  Cutting it spoils the exact zero
-+                ! trace n dot grad_Omega=0, including in TRACE mode.
-+                IF (l+v.LT.0) CYCLE
-                 DO t = -1,1
-                    IF (mbra+t.LT.-(l+v) .OR. &
-                        mbra+t.GT. (l+v)) CYCLE
+-                DO t = -1,1
+-                   IF (mbra+t.LT.-(l+v) .OR. &
+-                       mbra+t.GT. (l+v)) CYCLE
+-                   DO tp = -1,1
+-                      ! Likewise this intermediate momentum belongs to the
+-                      ! four-harmonic product, not to the LAPW expansion.
+-                      ! Truncating it at lmax2n violates the hydrostatic trace
+-                      ! identity of the angular derivative.
+-                      DO lint = 0,llv(ih)+lp
+-                         IF (NOTRI(lint,llv(ih),lp).LT.0) CYCLE
+-                         IF (NOTRI(lint,1,l+v).LT.0) CYCLE
+-                         DO nu = -lint,lint
+-                            IF (-nu+mmv(ih)+mket.NE.0) CYCLE
+-                            gaunt_pot = GAUNT(lint,llv(ih),lp,nu, &
+-                                             mmv(ih),mket)
+-                            IF (ABS(gaunt_pot).LT.1.d-30) CYCLE
+-                            IF (-nu+tp+mbra+t.NE.0) CYCLE
+-                            gaunt_couple = GAUNT(lint,1,l+v,nu,tp, &
+-                                                mbra+t)
+-                            IF (ABS(gaunt_couple).LT.1.d-30) CYCLE
+-                            DO alpha = 1,3
+-                               DO beta = 1,3
+-                                  angular_factor = hf*( &
+-                                       conjg(c_am(alpha,tp))* &
+-                                       conjg(ca_st_lm(beta,v,t)) + &
+-                                       conjg(c_am(beta,tp))* &
+-                                       conjg(ca_st_lm(alpha,v,t)) )
+-                                  angular_geom(alpha,beta) = &
+-                                       angular_geom(alpha,beta) + &
+-                                       angular_factor*gaunt_pot*gaunt_couple
+-                               ENDDO
+-                            ENDDO
+-                         ENDDO
+-                      ENDDO
+-                   ENDDO
+-                ENDDO
+-             ENDDO
+-             DO num = nemin,nemax
+-                vmat_nsp = &
+-                     conjg(ALM(index1,num))*( &
+-                       vpuu(ih)*ALM(index2,num) + &
+-                       vpud(ih)*BLM(index2,num) ) + &
+-                     conjg(BLM(index1,num))*( &
+-                       vpdu(ih)*ALM(index2,num) + &
+-                       vpdd(ih)*BLM(index2,num) )
+-                DO jlo = 1,ilo(l)
+-                   vmat_nsp = vmat_nsp + &
+-                        conjg(clm(index1,num,jlo))*( &
+-                        vpuu21(jlo,ih)*ALM(index2,num) + &
+-                        vpud21(jlo,ih)*BLM(index2,num) )
+-                ENDDO
+-                DO klo = 1,ilo(lp)
+-                   vmat_nsp = vmat_nsp + ( &
+-                        conjg(ALM(index1,num))*vpuu12(klo,ih) + &
+-                        conjg(BLM(index1,num))*vpdu12(klo,ih) )* &
+-                        clm(index2,num,klo)
+-                   DO jlo = 1,ilo(l)
+-                      vmat_nsp = vmat_nsp + &
+-                           conjg(clm(index1,num,jlo))* &
+-                           vpuu22(jlo,klo,ih)*clm(index2,num,klo)
+-                   ENDDO
+-                ENDDO
+-                buf_nsp_angular(:,:,num) = buf_nsp_angular(:,:,num) + &
+-                                            angular_geom(:,:)*vmat_nsp
+-             ENDDO
+-          ENDDO
+-       ENDDO
+-    ENDDO
+-    ENDIF
+-    
++    endif
++
+     if(rela_pulay_d_apply) then
+        call rela_pulay_d_corr(nemin,nemax,jatom,alm,blm,clm, &
+-                              capd0lm,capd1lm,buf_rela_pulay_d)
++                              capd0lm,capd1lm,capdclm,buf_rela_pulay_d)
+        buf_sph_val0=buf_sph_val0+buf_rela_pulay_d
+     endif
+ 
+@@ -1167,3 +626,336 @@
+ 998 write(6,*) 'Invalid WIEN_STRESS_G2_D_SCALE: ',trim(g2_d_scale_env)
+     stop 'WIEN_STRESS_G2_D_SCALE must be a real number'
+ END SUBROUTINE val_corr_stress
++
++! Each MPI vector rank differentiates its own plane-wave coefficients.
++! The caller sums these linear D amplitudes before adding local orbitals
++! and forming the band-diagonal stress on the owning atom rank.
++subroutine stress_pw_matching(isize,ibpp_max,nemin,nemax,jatom,latom,lfirst,rmt,capd0lm,capd1lm)
++    use param, only: lmax2,lmax2n,nume
++    use xa3, only: a,bkx,bky,bkz
++    use struk, only: vol,rotloc,rotij,br1,pos,tauij
++    use defs, only: zeroc,pi,two,imag
++    use atspdt, only: p,dp,pe,dpe
++    use xa, only: fj,dfj
++    use stress_pw, only: dfj_st,ddfj_st,kplusg
++    use lo, only: lapw
++    implicit none
++    integer,intent(in) :: isize,ibpp_max,nemin,nemax,jatom,latom,lfirst
++    real*8,intent(in) :: rmt
++    complex*16,intent(out) :: capd0lm(3,3,(lmax2+1)**2,nume),capd1lm(3,3,(lmax2+1)**2,nume)
++    integer :: alpha,beta,l,m,i3,v,t,index,index1,d_fd_check_status
++    logical :: d_fd_check_enabled
++    character(len=32) :: d_fd_check_env
++    complex*16 :: ca_st_lm(3,-1:1,-1:1)
++    integer                 :: maxindex, lda, ldb, ldc, lmx_tmp_st                          
++    real*8                  :: twopi,fac,fac1, d_al1(isize), d_bl1(isize), &
++                               h_al(isize),h_bl(isize), rmt2p, &
++                               fd_step, fd_k0, fd_kplus, fd_kminus, &
++                               fd_fjplus(0:lmax2),fd_dfjplus(0:lmax2), &
++                               fd_fjminus(0:lmax2),fd_dfjminus(0:lmax2), &
++                               fd_an_norm0,fd_an_norm1, &
++                               fd_ref_norm0,fd_ref_norm1, &
++                               fd_diff_norm0,fd_diff_norm1, &
++                               fd_cross0,fd_cross1, &
++                               fd_scale0,fd_scale1,fd_relerr0,fd_relerr1
++                                       
++    complex*16              :: pcfac,pcfac1,pcfac2
++    complex*16              :: h_yl1((lmax2+2)*(lmax2+2),isize), &                                                              
++                               dl0ab_buf((lmax2+1)*(lmax2+1), isize), &
++                               dl1ab_buf((lmax2+1)*(lmax2+1), isize), &
++                               dl0ab_trace((lmax2+1)*(lmax2+1), isize), &
++                               dl1ab_trace((lmax2+1)*(lmax2+1), isize), &
++                               CAPD0LM_BUF((lmax2+1)*(lmax2+1),nume), &
++                               CAPD1LM_BUF((lmax2+1)*(lmax2+1),nume)
++    complex*16              :: fd_coeff0_plus,fd_coeff0_minus,fd_deriv0, &
++                               fd_coeff1_plus,fd_coeff1_minus,fd_deriv1, &
++                               fd_analytic0,fd_analytic1
++                                   
++!     complex*16, intent(in)  :: h_yl((lmax2+1)*(lmax2+1),isize) !, &
++                             !  yl1((lmax2+2)*(lmax2+2)), phshel(isize), &
++                             !  h_yll11((lmax2+2)*(lmax2+2),isize)
++    COMPLEX*16              :: yl1((lmax2+2)*(lmax2+2)), phshel(isize), &
++                               h_yll11((lmax2+2)*(lmax2+2),isize) , &
++                               h_yl2(isize)
++                               
++    REAL*8                  :: bkrloc_p(3,isize), bk(3), bkr(3), bkr1(3)
++    REAL*8                  :: tim_tmp1_D,tim_tmp2_D, time_cal_D
++                
++    twopi=two*pi
++    fac=4.d0*pi*rmt**2/sqrt(vol)
++    ! Optional, non-invasive verification of the matching-coefficient
++    ! derivative D in Eq. (G4).  Under an isotropic strain eps=t*I the
++    ! reciprocal vector changes as q(t)=(1-t)q, whereas its direction and
++    ! the phase at a fixed fractional atomic coordinate do not change.  We
++    ! can therefore finite-difference the *same* matching coefficients used
++    ! by LAPW without rerunning lapw1.  The comparison below is between
++    !
++    !   sum_alpha D^{alpha alpha}_{lm,G}
++    !
++    ! assembled by the analytic code and a central finite difference of the
++    ! Bessel matching formula.  It changes no stress contribution.  The
++    ! fitted scale printed in :DBG_STR_D_FD is the number by which the
++    ! analytic D would have to be multiplied to best match the numerical D;
++    ! it must be one if D itself is correct.  Enable only for debugging with
++    ! WIEN_STRESS_D_FD_CHECK=1 because it evaluates extra Bessel functions.
++    d_fd_check_enabled = .false.
++    d_fd_check_env = ''
++    call get_environment_variable('WIEN_STRESS_D_FD_CHECK', &
++                                  d_fd_check_env, &
++                                  status=d_fd_check_status)
++    if(d_fd_check_status.eq.0 .and. &
++       len_trim(d_fd_check_env).gt.0 .and. &
++       trim(d_fd_check_env).ne.'0') d_fd_check_enabled = .true.
++
++!===========to calculate the phase factor, and spherical harmonics================
++!       call cputim(tim_tmp1_D)
++       DO i3 = 1, isize
++          bk(1) = bkx(i3)
++          bk(2) = bky(i3)
++          bk(3) = bkz(i3)
++          
++          CALL ROTATE (bk,rotij(1,1,latom), bkr)
++          
++          bk(1) = bkr(1)*BR1(1,1) + bkr(2)*BR1(1,2) + bkr(3)*BR1(1,3)
++          bk(2) = bkr(1)*BR1(2,1) + bkr(2)*BR1(2,2) + bkr(3)*BR1(2,3)
++          bk(3) = bkr(1)*BR1(3,1) + bkr(2)*BR1(3,2) + bkr(3)*BR1(3,3)
++          
++         CALL ROTATE (bk,rotloc(1,1,jatom), bkr1)
++         
++         CALL YLM(bkr1, lmax2+1, yl1)
++         h_yll11(:,i3) = yl1(:)
++         
++         phshel(i3) = exp(imag*( bkr(1)*pos(1,lfirst)*twopi + &
++                                 bkr(2)*pos(2,lfirst)*twopi + &
++                                 bkr(3)*pos(3,lfirst)*twopi + &
++                               bkx(i3)*tauij(1,latom)*twopi + &
++                               bky(i3)*tauij(2,latom)*twopi + &
++                               bkz(i3)*tauij(3,latom)*twopi ) )
++         
++          bkrloc_p(1,i3) = bkr1(1)
++          bkrloc_p(2,i3) = bkr1(2)
++          bkrloc_p(3,i3) = bkr1(3)   
++       ENDDO                                                                      !END i3
++        
++ !================================================================================
++ 
++ 
++ !  go to 977  
++ !----calculating DLM(a,b) -------------
++     maxindex = (lmax2n+1)**2
++ !_REAL           lda=2*(LMAX2+1)*(LMAX2+1)
++ !_COMPLEX        lda=(LMAX2+1)*(LMAX2+1)             
++!              ldb = ibpp_max
++!              ldc = lda
++
++              ldb = isize
++              ldc = ldb
++              
++              CAPD0LM = zeroc
++              CAPD1LM = zeroc
++              if(isize==0.or.nemax<nemin) return
++              dl0ab_trace = zeroc
++              dl1ab_trace = zeroc
++            
++     DO alpha = 1,3
++        DO beta = 1,3
++              h_yl1 = zeroc                        
++              h_yl2 = zeroc                         
++                 index = 0
++                 DO l = 0, lmax2n
++                    pcfac = imag**l
++                    pcfac = pcfac*fac             
++                    DO m = -l,l
++                       index = index+1                      
++                       call c_factor(l,m,ca_st_lm)
++                       
++                     DO i3 = 1, isize  
++                       DO v = -1,1,2
++                          DO t = -1,1
++                             IF((l+v) .lt. 0) CYCLE
++                             IF((m+t) .lt. -(l+v)) CYCLE
++                             IF((m+t) .gt.  (l+v)) CYCLE
++                             index1 = (l+v)*(l+v+1)+(t+m) + 1
++                             
++                             h_yl1(index,i3) = h_yl1(index,i3) - &
++                                ( conjg(ca_st_lm(alpha,v,t))*bkrloc_p(beta,i3) + &
++                                 conjg(ca_st_lm(beta,v,t) )*bkrloc_p(alpha,i3) )* &
++                                 conjg(h_yll11(index1,i3))*phshel(i3)/two                                                                                                                                                                     
++                          ENDDO
++                       ENDDO
++                                             
++                       
++                     ENDDO                                !i3 END
++                     
++                     DO i3 = 1, isize
++                       
++                       d_al1(i3) = rmt*DPE(l)*dfj_st(l,i3) - &
++                                   PE(l)*dfj_st(l,i3)-PE(l)*ddfj_st(l,i3)
++!                           if(d_al1(i3).gt.10.d0.and.index.eq.1) write(6,'("d_al1",2i4,7f20.10)')  l,i3,ddfj_st(l,i3)
++                                   
++                       d_bl1(i3) =-rmt*DP(l)*dfj_st(l,i3) + &
++                                   P(l)*dfj_st(l,i3)+P(l)*ddfj_st(l,i3)                                                                              
++                       
++                       h_al(i3)  = dfj(l,i3)*pe(l)-fj(l,i3)*dpe(l) 
++                       h_bl(i3)  = fj(l,i3)*dp(l)-dfj(l,i3)*p(l)                      
++                       ! APW plane waves match only the value at the boundary.
++                       IF (.NOT.lapw(l)) THEN
++                          h_al(i3)=fj(l,i3)/(rmt*rmt*p(l))
++                          h_bl(i3)=0.d0
++                          d_al1(i3)=-dfj_st(l,i3)/(rmt*p(l))
++                          d_bl1(i3)=0.d0
++                       ENDIF
++                       IF(KPLUSG(i3) .eq. 0.D0) THEN
++                         dl0ab_buf(index,i3) = zeroc                            !This is because we have the |k+G| in the denominator
++                         dl1ab_buf(index,i3) = zeroc                                                
++                       ELSE                                                                    
++                         dl0ab_buf(index,i3) = ( h_yl1(index,i3)*h_al(i3) + &
++                         bkrloc_p(alpha,i3)*bkrloc_p(beta,i3)*conjg(h_yll11(index,i3))*&
++                         phshel(i3)*d_al1(i3) )*pcfac/sqrt(KPLUSG(i3))
++                         
++                         dl1ab_buf(index,i3) = ( h_yl1(index,i3)*h_bl(i3) + &
++                         bkrloc_p(alpha,i3)*bkrloc_p(beta,i3)*conjg(h_yll11(index,i3))*&
++                         phshel(i3)*d_bl1(i3) )*pcfac/sqrt(KPLUSG(i3))
++                          
++                       ENDIF 
++                       IF(d_fd_check_enabled .and. alpha.eq.beta) THEN
++                          dl0ab_trace(index,i3) = dl0ab_trace(index,i3) + &
++                                                 dl0ab_buf(index,i3)
++                          dl1ab_trace(index,i3) = dl1ab_trace(index,i3) + &
++                                                 dl1ab_buf(index,i3)
++                       ENDIF
++!                        IF(i3.eq.1.and.index.eq.1.and.abs(dl0ab_buf(index,i3)).gt.1.d0) write(6, '("dl0",6f20.10)') dl0ab_buf(index,i3), h_yll11(index,i3),d_al1(i3)
++                     ENDDO                                                                                              !END i3
++                     
++                    ENDDO                                                                                               !END m
++                 ENDDO                                                                                                  !END l 
++                      
++                      ! D_{lm,nu}^{alpha beta} is the dense contraction
++                      !
++                      !   sum_G dA_{lm,G}^{alpha beta} A_{G,nu} .
++                      !
++                      ! This used to be evaluated by the three scalar loops
++                      ! over lm, band, and G above.  At realistic RKMAX the
++                      ! contraction dominates the LAPW2 stress run, although
++                      ! it is precisely a matrix multiplication.  Use BLAS
++                      ! here, as the older blocked implementation in L2MAIN
++                      ! was designed to do.  This changes only the summation
++                      ! order; the mathematical expression and all phase
++                      ! conventions are unchanged.
++                      !
++                      ! In the REAL executable DL* and CAPD* remain complex,
++                      ! while A is real.  Treating the complex arrays as two
++                      ! adjacent real rows lets DGEMM form real and imaginary
++                      ! parts together.  The COMPLEX executable uses ZGEMM
++                      ! directly.  The leading dimensions must be those of
++                      ! the allocated arrays, not MAXINDEX, because LMAX2N
++                      ! can be smaller than LMAX2.
++!_REAL                lda=2*(LMAX2+1)*(LMAX2+1)
++!_REAL                ldc=lda
++!_REAL                ldb=ibpp_max
++!_REAL                CALL dgemm('N','N',2*maxindex,nemax-nemin+1,isize, &
++!_REAL                     1.d0,dl0ab_buf,lda,a(1,nemin),ldb,0.d0, &
++!_REAL                     CAPD0LM_BUF(1,nemin),ldc)
++!_REAL                CALL dgemm('N','N',2*maxindex,nemax-nemin+1,isize, &
++!_REAL                     1.d0,dl1ab_buf,lda,a(1,nemin),ldb,0.d0, &
++!_REAL                     CAPD1LM_BUF(1,nemin),ldc)
++!_COMPLEX             lda=(LMAX2+1)*(LMAX2+1)
++!_COMPLEX             ldc=lda
++!_COMPLEX             ldb=ibpp_max
++!_COMPLEX             CALL zgemm('N','N',maxindex,nemax-nemin+1,isize, &
++!_COMPLEX                  (1.d0,0.d0),dl0ab_buf,lda,a(1,nemin),ldb, &
++!_COMPLEX                  (0.d0,0.d0),CAPD0LM_BUF(1,nemin),ldc)
++!_COMPLEX             CALL zgemm('N','N',maxindex,nemax-nemin+1,isize, &
++!_COMPLEX                  (1.d0,0.d0),dl1ab_buf,lda,a(1,nemin),ldb, &
++!_COMPLEX                  (0.d0,0.d0),CAPD1LM_BUF(1,nemin),ldc)
++                      CAPD0LM(alpha,beta,1:maxindex,nemin:nemax) = &
++                           CAPD0LM_BUF(1:maxindex,nemin:nemax)
++                      CAPD1LM(alpha,beta,1:maxindex,nemin:nemax) = &
++                           CAPD1LM_BUF(1:maxindex,nemin:nemax)
++                                                                                          
++        ENDDO                                                                                                           !END beta
++     ENDDO                                                                                                              !END alpha
++
++     IF(d_fd_check_enabled) THEN
++        fd_step = 1.d-6
++        fd_an_norm0 = 0.d0
++        fd_an_norm1 = 0.d0
++        fd_ref_norm0 = 0.d0
++        fd_ref_norm1 = 0.d0
++        fd_diff_norm0 = 0.d0
++        fd_diff_norm1 = 0.d0
++        fd_cross0 = 0.d0
++        fd_cross1 = 0.d0
++        DO i3 = 1,isize
++           IF(KPLUSG(i3).le.0.d0) CYCLE
++           fd_k0 = sqrt(KPLUSG(i3))
++           ! '+' and '-' refer to the sign of the real-space strain.  A
++           ! positive isotropic strain reduces the reciprocal length.
++           fd_kplus  = fd_k0*(1.d0-fd_step)
++           fd_kminus = fd_k0*(1.d0+fd_step)
++           CALL SPHBES(lmax2,rmt*fd_kplus,fd_fjplus)
++           CALL DVBES1(fd_fjplus,fd_dfjplus,rmt*fd_kplus,rmt,lmax2+1)
++           CALL SPHBES(lmax2,rmt*fd_kminus,fd_fjminus)
++           CALL DVBES1(fd_fjminus,fd_dfjminus,rmt*fd_kminus,rmt,lmax2+1)
++           index = 0
++           DO l = 0,lmax2n
++              pcfac = imag**l
++              pcfac = pcfac*fac
++              DO m = -l,l
++                 index = index+1
++                 fd_coeff0_plus = pcfac*conjg(h_yll11(index,i3))* &
++                                  phshel(i3)*(fd_kplus*fd_dfjplus(l)*PE(l) - &
++                                  fd_fjplus(l)*DPE(l))
++                 fd_coeff0_minus = pcfac*conjg(h_yll11(index,i3))* &
++                                   phshel(i3)*(fd_kminus*fd_dfjminus(l)*PE(l) - &
++                                   fd_fjminus(l)*DPE(l))
++                 fd_coeff1_plus = pcfac*conjg(h_yll11(index,i3))* &
++                                  phshel(i3)*(fd_fjplus(l)*DP(l) - &
++                                  fd_kplus*fd_dfjplus(l)*P(l))
++                 fd_coeff1_minus = pcfac*conjg(h_yll11(index,i3))* &
++                                   phshel(i3)*(fd_fjminus(l)*DP(l) - &
++                                   fd_kminus*fd_dfjminus(l)*P(l))
++                 if(.not.lapw(l)) then
++                    fd_coeff0_plus=pcfac*conjg(h_yll11(index,i3))*phshel(i3)*fd_fjplus(l)/(rmt*rmt*p(l))
++                    fd_coeff0_minus=pcfac*conjg(h_yll11(index,i3))*phshel(i3)*fd_fjminus(l)/(rmt*rmt*p(l))
++                    fd_coeff1_plus=zeroc
++                    fd_coeff1_minus=zeroc
++                 endif
++                 fd_deriv0 = (fd_coeff0_plus-fd_coeff0_minus)/(2.d0*fd_step)
++                 fd_deriv1 = (fd_coeff1_plus-fd_coeff1_minus)/(2.d0*fd_step)
++                 fd_analytic0 = dl0ab_trace(index,i3)
++                 fd_analytic1 = dl1ab_trace(index,i3)
++                 fd_an_norm0 = fd_an_norm0 + abs(fd_analytic0)**2
++                 fd_an_norm1 = fd_an_norm1 + abs(fd_analytic1)**2
++                 fd_ref_norm0 = fd_ref_norm0 + abs(fd_deriv0)**2
++                 fd_ref_norm1 = fd_ref_norm1 + abs(fd_deriv1)**2
++                 fd_diff_norm0 = fd_diff_norm0 + &
++                                 abs(fd_analytic0-fd_deriv0)**2
++                 fd_diff_norm1 = fd_diff_norm1 + &
++                                 abs(fd_analytic1-fd_deriv1)**2
++                 fd_cross0 = fd_cross0 + &
++                             dble(conjg(fd_analytic0)*fd_deriv0)
++                 fd_cross1 = fd_cross1 + &
++                             dble(conjg(fd_analytic1)*fd_deriv1)
++              ENDDO
++           ENDDO
++        ENDDO
++        fd_scale0 = 0.d0
++        fd_scale1 = 0.d0
++        fd_relerr0 = 0.d0
++        fd_relerr1 = 0.d0
++        IF(fd_an_norm0.gt.0.d0) fd_scale0 = fd_cross0/fd_an_norm0
++        IF(fd_an_norm1.gt.0.d0) fd_scale1 = fd_cross1/fd_an_norm1
++        IF(fd_ref_norm0.gt.0.d0) &
++           fd_relerr0 = sqrt(fd_diff_norm0/fd_ref_norm0)
++        IF(fd_ref_norm1.gt.0.d0) &
++           fd_relerr1 = sqrt(fd_diff_norm1/fd_ref_norm1)
++        write(6,'(a,3i6,6es22.12)') ':DBG_STR_D_FD ', &
++             jatom,latom,lfirst,fd_scale0,fd_relerr0, &
++             sqrt(fd_an_norm0),fd_scale1,fd_relerr1,sqrt(fd_an_norm1)
++     ENDIF
++     
++!     call cputim(tim_tmp2_D)
++!     time_cal_D = time_cal_D + (tim_tmp2_D-tim_tmp1_D)
++         
++end subroutine stress_pw_matching
 --- a/SRC_lapw2/val_kinstrmt.F
 +++ b/SRC_lapw2/val_kinstrmt.F
 @@ -31,7 +31,7 @@
@@ -1393,17 +2509,1132 @@
           DO ri = 1, counter
 --- a/SRC_lapw2/lapw2.F
 +++ b/SRC_lapw2/lapw2.F
-@@ -360,6 +360,13 @@
+@@ -271,7 +271,7 @@
+          CALL OUTERR('LAPW2','Something wrong with case.in1 file')
+          stop 'case.in1 not present'
+       endif
+-      read(3,*) ei, LMAX2N
++      read(3,*) ei, LMAX2N, stress_lnsmax
+       if(LMAX2N.gt.LMAX2) then
+               if(myid.eq.0) write(21,'(":WARN    LMAX2 too small in lapw2 as compared to ", &
+               "lapw1. Recompile with larger LMAX2 in module.F. LMAX2N truncated ", &
+@@ -360,6 +360,11 @@
  !                                                                       
  !.....READ INPUT AND POTE                                               
        READ(5,1003)  MODUS,MODUS1,coord                                        
-+!  STRT/STRFT request final screened stress from the run driver.  LAPW2
-+!  itself still computes the native STR/STRF terms and valence charge in
-+!  every iteration; the driver adds the response only after convergence.
-+!  Keeping this mapping at input parsing makes all existing native branches
-+!  (including valence stress and force) see their established modes.
++!  Screened modes keep the ordinary valence charge and force/stress terms
++!  in LAPW2. The SCF driver schedules the corresponding response.
++      IF(MODUS.EQ.'FORT ') MODUS='FOR  '
 +      IF(MODUS.EQ.'STRT ') MODUS='STR  '
 +      IF(MODUS.EQ.'STRFT') MODUS='STRF '
  ! QDMFT !! read the mode, if MODUS==QDMFT reset it to TOT and set ifqdmft=.T.
  #ifndef Parallel
        ifqdmft=.FALSE.
+--- a/SRC_lapw2/fomai1.f
++++ b/SRC_lapw2/fomai1.f
+@@ -170,14 +170,12 @@
+         ENDDO
+         cfac2 = (0.0d0,0.0d0)
+ 
+-        if(ilo(lpv(ih)) .gt. 0)then
++        ! The differentiated ket has angular momentum lv. Its LO couples
++        ! to u and udot on the bra even when lpv has no local orbital.
+         DO klo=1,ilo(lv(ih))
+-!          DO jlo=1,ilo(lpv(ih))
+-              cfac2(klo)= dconjg(alm(lpy,num))* tuu12(klo,ih) &
+-                   + dconjg(blm(lpy,num))* tdu12(klo,ih)
+-!          ENDDO
+-        ENDDO
+-        endif
++           cfac2(klo)=dconjg(alm(lpy,num))*tuu12(klo,ih) &
++                     +dconjg(blm(lpy,num))*tdu12(klo,ih)
++        ENDDO
+ 
+         DO klo=1,ilo(lv(ih))
+            DO jlo=1,ilo(lpv(ih))
+--- a/SRC_lapw2/fomai2.F
++++ b/SRC_lapw2/fomai2.F
+@@ -1,5 +1,6 @@
+       SUBROUTINE FOMAI2(jatom,nr,lmmax,fvdrho)                           
+ !                                                                       
++      use native_g2, only: read_atom_vns
+       use param
+       use defs
+       use struk; USE xa
+@@ -21,26 +22,7 @@
+ !
+       ja=jatom
+       nr=jri(ja)
+-      do
+-!     loop over potential
+-         read(19,'(15x,i3)') idummy 
+-         read(19,'(15x,i3//)') lmp
+-         DO ilm=1,lmp
+-!     read potential, (lm=(0,0) already read
+-!     normalize potential with vlm=V(l,m)*r*r
+-!     lm=(0,) normalized differently originally 
+-!     attention: vr(ir) is in hartree !!!!!!!!!!!
+-            read(19,'(15x,i3,5x,i2/)') llp,mp
+-#ifdef Extended
+-            read(19,'(3x,4D27.20)') ( vlm1(ir,ilm+1), ir=1,jri(idummy))
+-#else
+-            read(19,'(3x,4e19.12)') ( vlm1(ir,ilm+1), ir=1,jri(idummy))
+-#endif
+-            read(19,'(/)')
+-         enddo
+-         read(19,'(///)')
+-         if (idummy.eq.jatom) exit
+-      enddo
++      call read_atom_vns(jatom,vlm1)
+       DO ir=1,nr
+          vlm1(ir,1)=vr(ir)*sqrt(4.d0*pi)*2.d0/r(ir)
+       enddo
+--- a/SRC_lapw2/l2main.F
++++ b/SRC_lapw2/l2main.F
+@@ -1,5 +1,6 @@
+ SUBROUTINE L2MAIN(cform,nnlo,coord,zz,so,NSPIN1,fnamehelp,helpfiles,vresp_write,iqtlsave)
+ !                                                                       
++  use native_g2, only: prepare_g2_potential
+   USE defs; USE parallel; USE param
+   USE atspdt
+   USE char; USE com
+@@ -72,8 +73,8 @@
+   logical, allocatable   :: forcea(:,:)
+   logical, allocatable   :: forcea_buf(:,:)
+   logical     force,forout,forb_log1,g2_diag_enabled,g2_terms_enabled
+-  integer     g2_diag_status,g2_mode_status,g2_legacy_status
+-  character(len=32) :: g2_diag_env,g2_mode_env,g2_legacy_env
++  integer     g2_diag_status,g2_mode_status
++  character(len=32) :: g2_diag_env,g2_mode_env
+   integer     g2_bad_count
+   real*8      g2_gnt,g2_record_err,g2_record_scale, &
+               g2_record_max,g2_record_max_lo
+@@ -143,6 +144,7 @@
+ 
+ ! --The variables are defined to use for the stress tensor calculations
+ !======================================================================   
++   complex*16,allocatable :: stress_d0(:,:,:,:),stress_d1(:,:,:,:)
+    complex*16, allocatable  :: buf_sph_val_fin(:,:,:), &
+                                buf_sph_val_parts(:,:,:,:),buf_nsp_match(:,:,:), &
+                                buf_nsp_radial(:,:,:),buf_nsp_angular(:,:,:), &
+@@ -166,6 +168,9 @@
+                                val_nsp_radial_atom(:,:,:), &
+                                val_nsp_angular_atom(:,:,:)
+    real*8,     allocatable  :: buf_sum_parts(:,:,:), F_total_parts(:,:,:)
++#ifdef Parallel
++   real*8                   :: g2_trace_sums(3)
++#endif
+    real*8                   :: g2_radial_direct_trace_sum, &
+                                g2_radial_phase_trace_sum, &
+                                g2_v_direct_sum,g2_v_parts_sum(4)
+@@ -318,39 +323,16 @@
+   g2_diag_enabled = g2_diag_status.eq.0 .and. &
+                     len_trim(g2_diag_env).gt.0 .and. &
+                     trim(g2_diag_env).ne.'0'
+-  ! The independently validated hydrostatic TRACE of the nonspherical G2
+-  ! terms is the production default.  It requires the extended force-file
+-  ! records even when no diagnostic output was requested.  The environment
+-  ! variable may still select NONE as an exact rollback to historical
+-  ! WIEN2k behavior, or one of the component modes for diagnostics.
+-  g2_terms_enabled = .true.
+-  g2_mode_env = ''
+-  call get_environment_variable('WIEN_STRESS_G2_MODE',g2_mode_env, &
+-                                status=g2_mode_status)
+-  if(g2_mode_status.eq.0 .and. len_trim(g2_mode_env).gt.0) then
++  ! Production G2 uses all nonspherical rows. NONE needs only the prefix
++  ! of each .nsh record, as does FULL: .vns supplies the strain tables.
++  g2_mode_env=''
++  call get_environment_variable('WIEN_STRESS_G2_MODE',g2_mode_env,status=g2_mode_status)
++  g2_terms_enabled=.true.
++  if(g2_mode_status==0) then
+      select case(trim(adjustl(g2_mode_env)))
+-     case('MATCH','match','RADIAL','radial','ANGULAR','angular', &
+-          'TRACE','trace','AFFINE','affine','FULL','full')
+-        g2_terms_enabled = .true.
+      case('NONE','none','0')
+-        ! Exact rollback: old case.nsh files contain only the historical
+-        ! record prefix, so NONE must also select the historical reader.
+-        g2_terms_enabled = .false.
+-     case default
+-        ! symmetrization_stress prints the detailed error.  Enable the
+-        ! extended read here so both parsers fail consistently rather than
+-        ! first misreading a new record with the historical layout.
+-        g2_terms_enabled = .true.
++        g2_terms_enabled=.false.
+      end select
+-  else
+-     ! With no explicit modern mode, retain TRACE as the default.  The first
+-     ! experimental switch remains a compatibility request for all three
+-     ! diagnostic tensor components; its absence must not disable TRACE.
+-     g2_legacy_env = ''
+-     call get_environment_variable('WIEN_STRESS_G2_MATCH',g2_legacy_env, &
+-                                   status=g2_legacy_status)
+-     if(g2_legacy_status.eq.0 .and. len_trim(g2_legacy_env).gt.0 .and. &
+-        trim(g2_legacy_env).eq.'0') g2_terms_enabled = .true.
+   endif
+   if(modus.eq.'FOR ') then
+         force=.true.
+@@ -526,6 +508,8 @@
+ 
+ !--allocating arrays for stress 
+    If( stress ) then                   
++      allocate(stress_d0(3,3,(lmax2+1)**2,nume),stress_d1(3,3,(lmax2+1)**2,nume))
++      kin_int_fn=zero
+       allocate( F_buf_total(1:3,1:3,nume) )
+       allocate( F_buf_parts(1:3,1:3,nume,4) )
+       allocate( buf_rela_corr(1:3,1:3,nume), &
+@@ -880,7 +864,7 @@
+            read(2) ja
+            if (ja.gt.jatom) goto 900
+            DO ih=1,ngau
+-              if(g2_terms_enabled) then
++              if(stress.and.g2_diag_enabled.and.g2_terms_enabled) then
+                  read(2,end=669)  &
+                       lpv(ih),llv(ih),lv(ih),mpv(ih),mmv(ih),mv(ih), &
+                       tuu(ih),tdd(ih),tud(ih),tdu(ih), &
+@@ -896,7 +880,7 @@
+               endif
+               if (llv(ih).eq.0) goto 669
+               IF ((LPV(IH) .LE. LOMAX).OR.(LV(IH) .LE. LOMAX)) then 
+-               if(g2_terms_enabled) then
++               if(stress.and.g2_diag_enabled.and.g2_terms_enabled) then
+                   read(2) (tuu21(i,ih),i=1,nloat),(wuu21(i,ih),i=1,nloat), &
+                           (vpuu21(i,ih),i=1,nloat),(wpuu21(i,ih),i=1,nloat)
+                   read(2) (tuu12(i,ih),i=1,nloat),(wuu12(i,ih),i=1,nloat), &
+@@ -943,7 +927,7 @@
+           ! GAUNT*(HPHASE*WNS).  A failure here means that the appended
+           ! phase-weighted radial data do not encode the same lattice/cubic
+           ! harmonic as the force matrix and cannot safely be recoupled.
+-          if (g2_diag_enabled.and.myid.eq.0.and.ja.eq.jatom) then
++          if (stress.and.g2_terms_enabled.and.g2_diag_enabled.and.myid_vec.eq.0.and.ja.eq.jatom) then
+              g2_bad_count=0
+              g2_record_max=0.d0
+              g2_record_max_lo=0.d0
+@@ -1000,6 +984,9 @@
+         enddo
+      endif
+ 
++     if(stress.and.g2_terms_enabled.and.myid_vec==0) &
++          call prepare_g2_potential(jatom,rel,min(lmax2n,stress_lnsmax))
++
+ !.....READ IN K POINT AND BASIS VECTORS                                 
+ !para begin
+ ! ensure to mimick the proper vector file
+@@ -1031,7 +1018,6 @@
+      
+     IF(STRESS) then 
+      call get_variable_pw(ibpp_max)  !Kamal stress        
+-     kin_int_fn = zero               !Kamal stress        
+     ENDIF 
+      
+      if (myid_atm.eq.0.and.myid_vec.eq.0) then
+@@ -1089,6 +1075,7 @@
+ !     CALL HARMON(N-(nlo+nlon+nlov),bkx,bky,bkz,lmax2,fj,dfj,rmt(jatom))
+ 
+      isize=MIN(ibpp*iblock,n-(nlo+nlon+nlov)-myid_vec*ibpp*iblock)
++      if(isize<0) isize=0
+      CALL HARMON(isize,bkx,bky,bkz,lmax2,fj,dfj,rmt(jatom))
+ 
+ !......for momentum program
+@@ -1180,6 +1167,7 @@
+         CALL cputim(time1)
+         CALL walltim(time1_w)
+ 
++        maxindex=(lmx+1)**2
+         blocked_loop: DO ii=1,iblock*ibpp,iblock
+            ibb=MIN(iblock,n-(nlo+nlon+nlov)-ii+1-(myid_vec*ibpp*iblock))
+            if(ibb.le.0) EXIT
+@@ -1478,10 +1466,19 @@
+         CALL cputim(time1)
+         CALL walltim(time1_w)
+ 
++      if(stress) call stress_pw_matching(isize,ibpp_max,nemin,nemax,jatom,latom,lfirst,rmt(jatom),stress_d0,stress_d1)
+       ldc=(LMAX2+1)*(LMAX2+1)
+ 
+ #ifdef Parallel
+       if (npe_vec .gt. 1)then
++        ! All four buffers are linear in the plane-wave expansion.
++        ! Add them across slices before evaluating any bilinear contraction.
++        if(stress.and.nemax>=nemin) then
++           call sum_vector_coefficients(stress_d0(1,1,1,nemin),9*ldc*(nemax-nemin+1))
++           call sum_vector_coefficients(stress_d1(1,1,1,nemin),9*ldc*(nemax-nemin+1))
++           call sum_vector_coefficients(a_surf2(1,nemin),ldc*(nemax-nemin+1))
++           call sum_vector_coefficients(t_surf2(1,nemin),ldc*(nemax-nemin+1))
++        endif
+         CALL MPI_REDUCE(alm_buf(1,nemin),alm(1,nemin),ldc*(nemax-nemin+1),&
+            MPI_DOUBLE_COMPLEX, MPI_SUM, 0, mpi_atoms_comm,ierr )
+         CALL MPI_REDUCE(blm_buf(1,nemin),blm(1,nemin),ldc*(nemax-nemin+1),&
+@@ -2271,7 +2268,7 @@
+         time_apw_srf = time_apw_srf + (tim_tmp2_D-tim_tmp1_D)
+ !         
+           call cputim(tim_tmp1_D)
+-        call val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,CLM, &
++        call val_corr_stress(stress_d0,stress_d1,nemin,nemax,ALM,BLM,CLM, &
+                    buf_sph_val_fin,buf_sph_val_parts, &
+                    buf_nsp_match,buf_nsp_radial,buf_nsp_angular, &
+                    buf_nsp_radial_parts,buf_nsp_radial_direct, &
+@@ -2283,7 +2280,7 @@
+                    wuu12,wuu21,wuu22,wud21,wdu12, &
+                    vpuu12,vpuu21,vpuu22,vpud21,vpdu12, &
+                    wpuu12,wpuu21,wpuu22,wpud21,wpdu12, &
+-                   lv,lpv,llv,mv,mpv,mmv,g2_terms_enabled)
++                   lv,lpv,llv,mv,mpv,mmv,g2_terms_enabled,g2_diag_enabled)
+ !           call val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,CLM,CAPD0LM,CAPD1LM,buf_sph_val_fin,jatom, rmt(jatom), &
+ !                    latom, lfirst)        
+           call cputim(tim_tmp2_D)         
+@@ -2463,9 +2460,10 @@
+         jatombad,lbad,helpfiles,dmat_p,dmat_d,dmat_f,densmat) !,densmatd)          
+         
+ !**********val kinetic stress in the int*********************  
+-    IF(STRESS) THEN
++    ! The interstitial has no atom label. Form it once per k-point.
++    IF(STRESS.and.jatom==1) THEN
+      call cputim(tim_tmp1_D)
+-     call val_kin_interstitial(isize,kin_int_fn,nemin,nemax)      
++     call val_kin_interstitial(isize,n-nnlo,kin_int_fn,nemin,nemax)      
+      call cputim(tim_tmp2_D)
+      time_kin_int = time_kin_int + (tim_tmp2_D-tim_tmp1_D)
+ !        tot_G = 0
+@@ -2528,7 +2526,10 @@
+      CALL cputim(time1)
+      CALL walltim(time1_w)
+ 
+-     IF(myid_vec.NE.0) CYCLE
++     IF(myid_vec.NE.0) then
++        if(stress) call deallocate_integrals
++        cycle non_equiv_loop
++     endif
+ 
+          IF((MODUS.EQ.'QTL  '.AND.IPROC.GT.0).or. &
+               (MODUS.EQ.'EFG  '.AND.IPROC.GT.0)) THEN
+@@ -2918,6 +2919,36 @@
+ 
+ #ifdef Parallel
+ 
++     ! Sphere contractions reside on one vector leader per atom group.
++     ! Interstitial bras reside on all vector ranks for the first atom.
++     if(stress.and.npe>1) then
++        call sum_stress_values(val_sph_sum,size(val_sph_sum))
++        call sum_stress_values(val_sph_parts_sum,size(val_sph_parts_sum))
++        call sum_stress_values(F_total,size(F_total))
++        call sum_stress_values(F_total_APW,size(F_total_APW))
++        call sum_stress_values(kin_int_fn,size(kin_int_fn))
++        call sum_stress_values(F_total_parts,size(F_total_parts))
++        call sum_stress_values(val_nsp_match_sum,size(val_nsp_match_sum))
++        call sum_stress_values(val_nsp_radial_sum,size(val_nsp_radial_sum))
++        call sum_stress_values(val_nsp_angular_sum,size(val_nsp_angular_sum))
++        call sum_stress_values(val_nsp_radial_parts_sum,size(val_nsp_radial_parts_sum))
++        call sum_stress_values(rmt_shape_total,size(rmt_shape_total))
++        call sum_stress_values(rmt_operator_total,size(rmt_operator_total))
++        call sum_stress_values(rela_corr_total,size(rela_corr_total))
++        call sum_stress_values(rela_sr_total,size(rela_sr_total))
++        call sum_stress_values(rela_old_total,size(rela_old_total))
++        call sum_stress_values(rela_surf_total,size(rela_surf_total))
++        call sum_stress_values(val_nsp_match_atom,size(val_nsp_match_atom))
++        call sum_stress_values(val_nsp_radial_atom,size(val_nsp_radial_atom))
++        call sum_stress_values(val_nsp_angular_atom,size(val_nsp_angular_atom))
++        call sum_stress_values(g2_v_atom_parts,size(g2_v_atom_parts))
++        call sum_stress_values(g2_v_parts_sum,size(g2_v_parts_sum))
++        g2_trace_sums=[g2_radial_direct_trace_sum,g2_radial_phase_trace_sum,g2_v_direct_sum]
++        call sum_stress_values(g2_trace_sums,size(g2_trace_sums))
++        g2_radial_direct_trace_sum=g2_trace_sums(1)
++        g2_radial_phase_trace_sum=g2_trace_sums(2)
++        g2_v_direct_sum=g2_trace_sums(3)
++     endif
+      CALL MPI_BCAST(nnlo,1,MPI_INTEGER,0,MPI_COMM_WORLD, ierr)
+ 
+      if (force.and.myid_vec.eq.0) then
+@@ -3295,3 +3326,35 @@
+              3F8.5,2X,'MULT=',I2,'  ZZ=',f7.3,2x,a10)
+ 
+       END
++
++#ifdef Parallel
++! Use in-place reduction only on the root. On non-root ranks MPI ignores
++! the receive buffer. No second array of band coefficients is needed.
++subroutine sum_vector_coefficients(buffer,count)
++  use parallel, only: myid_vec,mpi_atoms_comm,ierr
++  implicit none
++  include 'mpif.h'
++  integer,intent(in) :: count
++  complex*16,intent(inout) :: buffer(*)
++  complex*16 :: ignored
++  if(myid_vec==0) then
++     call mpi_reduce(MPI_IN_PLACE,buffer,count,MPI_DOUBLE_COMPLEX,MPI_SUM,0,mpi_atoms_comm,ierr)
++  else
++     call mpi_reduce(buffer,ignored,count,MPI_DOUBLE_COMPLEX,MPI_SUM,0,mpi_atoms_comm,ierr)
++  endif
++end subroutine
++
++subroutine sum_stress_values(buffer,count)
++  use parallel, only: myid,ierr
++  implicit none
++  include 'mpif.h'
++  integer,intent(in) :: count
++  real*8,intent(inout) :: buffer(*)
++  real*8 :: ignored
++  if(myid==0) then
++     call mpi_reduce(MPI_IN_PLACE,buffer,count,MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierr)
++  else
++     call mpi_reduce(buffer,ignored,count,MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierr)
++  endif
++end subroutine
++#endif
+--- a/SRC_lapw2/modules.F
++++ b/SRC_lapw2/modules.F
+@@ -2,7 +2,7 @@
+   INTEGER           :: IBLOCK= 128     ! 256
+   !c.....Optimize IBLOCK for your hardware (32-255)
+   INTEGER,PARAMETER :: LMAX2=    10 ! 8     ! 10  !stress
+-  INTEGER           :: LMAX2N
++  INTEGER           :: LMAX2N, stress_lnsmax
+   INTEGER,PARAMETER :: LOMAX=    3
+   INTEGER,PARAMETER :: NCOM=   121
+   ! for ncom parameter check format 1003 in l2main.frc
+@@ -662,6 +662,8 @@
+                            
+    real*8,allocatable   :: jlaplo1_02(:,:), jlaplo1_12(:,:)                           
+                            
++   real*8,allocatable :: g2_overlap(:,:,:,:)  ! primitive-bra, primitive-ket, l, lp
++
+    !for the kinetic stress tensor                        
+    real*8,allocatable   :: TC1S00(:,:),TC1S10(:,:), &
+                            TC1S01(:,:),TC1S11(:,:), &
+@@ -688,6 +690,7 @@
+                     jr3upu_22(nloat,nloat,0:lomax,0:lomax),jr3upu_02(nloat,0:lomax,0:lmax2), &
+                     jr3upu_12(nloat,0:lomax,0:lmax2) )
+    
++        allocate(g2_overlap(0:1+nloat,0:1+nloat,0:lmax2n,0:lmax2n))
+         ALLOCATE( jlaplo1_02(nloat,0:lomax), jlaplo1_12(nloat,0:lomax) )
+       
+       if(.not.allocated(TC1S00)) then
+@@ -724,6 +727,7 @@
+ !       deallocate( Illp00,Illp01,Illp10,Illp11 )
+       deallocate( jr3upu_20,jr3upu_21,jr3upu_22 )
+       deallocate( jr3upu_02,jr3upu_12 )
++      deallocate(g2_overlap)
+       deallocate( jlaplo1_02,jlaplo1_12 )
+ !       deallocate( TC1S00,TC1S10,TC1S01,TC1S11)
+ !       deallocate( TC2S00,TC2S10,TC2S01,TC2S11)
+--- /dev/null
++++ b/SRC_lapw2/native_g2.F
+@@ -0,0 +1,425 @@
++! Angular-coordinate and radial-coordinate variations of the nonspherical
++! potential. A strain couples angular momenta through two direction cosines
++! or n_a times a tangential gradient. The scalar-Hamiltonian force records
++! in .nsh therefore cannot enumerate the surviving triples.
++module native_g2
++  use iso_fortran_env, only: dp=>real64
++  use param, only: nrad,ncom
++  implicit none
++  private
++  public :: prepare_g2_potential, contract_g2_potential, read_atom_vns, add_lo_matching
++  integer,parameter :: axis_a(6)=[1,2,3,2,1,1], axis_b(6)=[1,2,3,3,3,2]
++  complex(dp),parameter :: one=(1._dp,0._dp),zero=(0._dp,0._dp)
++  integer,save :: cached_atom=0, n_harmonics, harmonics(2,ncom)
++  real(dp),save :: raw(nrad,ncom+1)
++  integer,allocatable,save :: lm_index(:),primitive(:)
++  integer,save :: ordinary_count
++  complex(dp),allocatable,save :: radial(:,:,:),angular(:,:,:)
++contains
++
++  ! The stress and force routines share unit 19. Read its current atom once
++  ! in STRF and skip intervening atoms for distributed atom ownership.
++  subroutine read_atom_vns(jatom,v)
++    use struk, only: jri
++    integer,intent(in) :: jatom
++    real(dp),intent(out) :: v(nrad,ncom+1)
++    integer :: atom,ilm,ir
++    if(cached_atom/=jatom) then
++       do
++          read(19,'(15x,i3)') atom
++          read(19,'(15x,i3//)') n_harmonics
++          if(n_harmonics<0.or.n_harmonics>ncom) error stop 'VNS harmonic count exceeds NCOM'
++          raw=0._dp
++          do ilm=1,n_harmonics
++             read(19,'(15x,i3,5x,i2/)') harmonics(:,ilm)
++#ifdef Extended
++             read(19,'(3x,4D27.20)') (raw(ir,ilm+1),ir=1,jri(atom))
++#else
++             read(19,'(3x,4e19.12)') (raw(ir,ilm+1),ir=1,jri(atom))
++#endif
++             read(19,'(/)')
++          enddo
++          read(19,'(///)')
++          if(atom==jatom) exit
++          if(atom>jatom) error stop 'Out-of-order VNS atoms'
++       enddo
++       cached_atom=jatom
++    endif
++    v=raw
++  end subroutine
++  subroutine gauss_legendre_stress(n,x,w)
++    integer,intent(in) :: n
++    real(dp),intent(out) :: x(n),w(n)
++    real(dp) :: z,old,p0,p1,p2,deriv,pi
++    integer :: i,j,it
++    pi=acos(-1._dp)
++    do i=1,(n+1)/2
++       z=cos(pi*(real(i,dp)-0.25_dp)/(real(n,dp)+0.5_dp))
++       do it=1,64
++          p0=1._dp; p1=z
++          do j=2,n
++             p2=((2*j-1)*z*p1-(j-1)*p0)/j
++             p0=p1; p1=p2
++          enddo
++          deriv=n*(z*p1-p0)/(z*z-1._dp)
++          old=z; z=old-p1/deriv
++          if(abs(z-old)<4*epsilon(z)) exit
++       enddo
++       x(i)=-z; x(n+1-i)=z
++       w(i)=2._dp/((1._dp-z*z)*deriv*deriv); w(n+1-i)=w(i)
++    enddo
++  end subroutine
++
++  subroutine g2_angular_tables(lmax,lpot,mpot,phase_plus,phase_minus,ar,aa)
++    ! <Y_i|n_a n_b Vharm|Y_j> and
++    ! <A_ab Y_i|Vharm|Y_j>.  The derivative is on the BRA in the last
++    ! expression.  Keeping it as a scalar-product integral eliminates the
++    ! otherwise easy-to-miss complex conjugation in three-Gaunt recoupling.
++    integer,intent(in) :: lmax,lpot,mpot
++    complex(dp),intent(in) :: phase_plus,phase_minus
++    complex(dp),intent(out) :: ar((lmax+1)**2,(lmax+1)**2,6),aa((lmax+1)**2,(lmax+1)**2,6)
++    integer :: nt,np,nq,nh,lymax,it,ip,q,l,m,idx,jdx,v,t,iq,a,b
++    real(dp) :: phi,pi,nvec(3)
++    real(dp),allocatable :: x(:),w(:),xyz(:,:),qw(:)
++    complex(dp),allocatable :: y(:,:),dy(:,:,:),weighted(:,:),yl(:),vp(:)
++    complex(dp) :: ca(3,-1:1,-1:1)
++    pi=acos(-1._dp); nh=(lmax+1)**2
++    ! Products have degree at most 2*lmax+lpot+2.  The extra margin
++    ! also covers top-l angular derivatives; no lmax+1 intermediate is cut.
++    nt=2*lmax+lpot+4; np=2*(2*lmax+lpot+2)+1; nq=nt*np
++    lymax=max(lmax+1,lpot)
++    allocate(x(nt),w(nt),xyz(nq,3),qw(nq),y(nq,nh),dy(nq,nh,6), &
++         weighted(nq,nh),yl((lymax+1)**2),vp(nq))
++    call gauss_legendre_stress(nt,x,w)
++    dy=zero; q=0
++    do it=1,nt
++       do ip=1,np
++          q=q+1; phi=2*pi*(ip-1)/np
++          nvec=[sqrt(max(0._dp,1-x(it)**2))*cos(phi), &
++                sqrt(max(0._dp,1-x(it)**2))*sin(phi),x(it)]
++          xyz(q,:)=nvec; qw(q)=w(it)*2*pi/np
++          call YLM(nvec,lymax,yl)
++          y(q,:)=yl(:nh)
++          vp(q)=phase_plus*yl(lpot*(lpot+1)+mpot+1)
++          if(mpot/=0) vp(q)=vp(q)+phase_minus*yl(lpot*(lpot+1)-mpot+1)
++          do l=0,lmax
++             do m=-l,l
++                idx=l*(l+1)+m+1
++                call c_factor(l,m,ca)
++                do v=-1,1,2
++                   if(l+v<0) cycle
++                   do t=-1,1
++                      if(abs(m+t)>l+v) cycle
++                      jdx=(l+v)*(l+v+1)+m+t+1
++                      do iq=1,6
++                         a=axis_a(iq); b=axis_b(iq)
++                         dy(q,idx,iq)=dy(q,idx,iq)+ &
++                              0.5_dp*(nvec(a)*ca(b,v,t)+nvec(b)*ca(a,v,t))*yl(jdx)
++                      enddo
++                   enddo
++                enddo
++             enddo
++          enddo
++       enddo
++    enddo
++    do idx=1,nh
++       weighted(:,idx)=y(:,idx)*vp*qw
++    enddo
++    do iq=1,6
++       call zgemm('C','N',nh,nh,nq,one,dy(:,:,iq),nq,weighted,nq,zero,aa(:,:,iq),nh)
++    enddo
++    do iq=1,6
++       do idx=1,nh
++          weighted(:,idx)=y(:,idx)*vp*qw*xyz(:,axis_a(iq))*xyz(:,axis_b(iq))
++       enddo
++       call zgemm('C','N',nh,nh,nq,one,y,nq,weighted,nq,zero,ar(:,:,iq),nh)
++    enddo
++    ! Numerical integration of exactly vanishing coefficients produces tiny
++    ! noise; remove only roundoff, not physically small radial amplitudes.
++    where(abs(ar)<2.e-13_dp) ar=zero
++    where(abs(aa)<2.e-13_dp) aa=zero
++    deallocate(x,w,xyz,qw,y,dy,weighted,yl,vp)
++  end subroutine
++
++  subroutine potential_phases(signed_l,m,cubic,pp,pm)
++    integer,intent(in) :: signed_l,m
++    logical,intent(in) :: cubic
++    complex(dp),intent(out) :: pp,pm
++    integer :: parity
++    parity=1
++    if(mod(m,2)/=0) parity=-1
++    pp=one;pm=one
++    if(cubic) then
++       if(any(abs(signed_l)==[3,5,7,9])) then
++          pp=cmplx(0._dp,-1._dp,dp);pm=-pp
++       endif
++    else if(m/=0) then
++       if(signed_l<0) then
++          pp=cmplx(0._dp,-real(parity,dp),dp)/sqrt(2._dp)
++          pm=cmplx(0._dp,1._dp,dp)/sqrt(2._dp)
++       else
++          pp=real(parity,dp)/sqrt(2._dp);pm=1._dp/sqrt(2._dp)
++       endif
++    endif
++  end subroutine
++
++  subroutine cubic_potential_components(v,lm,nr,nlm)
++    ! WIEN cubic harmonics are constrained real-harmonic combinations.
++    ! Transform their radial coefficients once to the complex-Y convention.
++    ! Coefficients and normalization follow LAPW1 CBCOMB.
++    real(dp),intent(inout) :: v(:,:)
++    integer,intent(in) :: lm(:,:),nr,nlm
++    real(dp) :: c(0:10,0:10),a(3),factor,total(nr)
++    integer :: i,j,count,l,m
++    c=0._dp
++    c(0,0)=1; c(3,2)=1
++    c(4,0)=sqrt(7._dp/3)/2;c(4,4)=sqrt(5._dp/3)/2
++    c(6,0)=sqrt(.5_dp)/2;c(6,2)=sqrt(11._dp)/4
++    c(6,4)=-sqrt(7._dp/2)/2;c(6,6)=-sqrt(5._dp)/4
++    c(7,2)=sqrt(13._dp/6)/2;c(7,6)=sqrt(11._dp/6)/2
++    c(8,0)=sqrt(33._dp)/8;c(8,4)=sqrt(7._dp/3)/4;c(8,8)=sqrt(65._dp/3)/8
++    c(9,2)=sqrt(3._dp)/4;c(9,4)=sqrt(17._dp/6)/2
++    c(9,6)=-sqrt(13._dp)/4;c(9,8)=-sqrt(7._dp/6)/2
++    c(10,0)=sqrt(65._dp/6)/8;c(10,2)=sqrt(247._dp/6)/8
++    c(10,4)=-sqrt(11._dp/2)/4;c(10,6)=sqrt(19._dp/3)/16
++    c(10,8)=-sqrt(187._dp/6)/8;c(10,10)=-sqrt(85._dp)/16
++    i=1
++    do while(i<=nlm)
++       l=abs(lm(1,i));m=lm(2,i)
++       select case(l)
++       case(0)
++          i=i+1;cycle
++       case(3)
++          v(:nr,i)=v(:nr,i)/sqrt(2._dp);i=i+1;cycle
++       case(4,6,7,9)
++          count=2
++       case(8,10)
++          count=3
++       case default
++          error stop 'Unsupported cubic harmonic in complete G2'
++       end select
++       if(i+count-1>nlm) error stop 'Incomplete cubic harmonic group'
++       total=0._dp
++       do j=1,count
++          a(j)=c(l,m+4*(j-1));total=total+a(j)*v(:nr,i+j-1)
++       enddo
++       do j=1,count
++          factor=sqrt(2._dp)
++          if(j==1.and.m==0) factor=1._dp
++          v(:nr,i+j-1)=total*a(j)/factor
++       enddo
++       i=i+count
++    enddo
++  end subroutine
++
++
++  subroutine prepare_g2_potential(jatom,rel,lns)
++    use param,only: nloat
++    use struk,only: jri,r0,dx,iatnr
++    use lo,only: ilo,loor,a1lo,b1lo,ap1lo,bp1lo
++    use radial_functions,only: rrad1,rrad2,rade1,rade2,radp1,radp2,radpe1,radpe2
++    integer,intent(in) :: jatom,lns
++    logical,intent(in) :: rel
++    integer :: nr,nh,i,j,l,m,p,ri,rj,n,nrfun,ilm,lp,mp
++    integer,allocatable :: rid(:)
++    real(dp) :: v(nrad,ncom+1),r(nrad),fv(nrad),gv(nrad)
++    real(dp),allocatable :: f(:,:),g(:,:),df(:,:),dg(:,:),vmat(:,:),wmat(:,:)
++    complex(dp),allocatable :: ar(:,:,:),aa(:,:,:)
++    complex(dp) :: pp,pm
++    call read_atom_vns(jatom,v)
++    nr=jri(jatom)
++    do i=1,nr
++       r(i)=r0(jatom)*exp((i-1)*dx(jatom))
++    enddo
++    if(iatnr(jatom)>0.and.n_harmonics>0) &
++         call cubic_potential_components(v(:,2:),harmonics,nr,n_harmonics)
++    if(allocated(radial)) deallocate(radial,angular,lm_index,primitive)
++    nh=(lns+1)**2
++    allocate(ar(nh,nh,6),aa(nh,nh,6))
++    nrfun=2*(lns+1)
++    ordinary_count=2*nh
++    n=ordinary_count
++    do l=0,lns
++       do p=1,ilo(l)
++          if(.not.loor(p,l)) cycle
++          nrfun=nrfun+1
++          n=n+2*l+1
++       enddo
++    enddo
++    allocate(f(nrad,nrfun),g(nrad,nrfun),df(nrad,nrfun),dg(nrad,nrfun))
++    allocate(lm_index(n),primitive(n),rid(n),radial(n,n,6),angular(n,n,6),vmat(nrfun,nrfun),wmat(nrfun,nrfun))
++    radial=zero
++    angular=zero
++    ri=0
++    n=0
++    do p=0,1+nloat
++       do l=0,lns
++          if(p>=2) then
++             if(p-1>ilo(l)) cycle
++             if(.not.loor(p-1,l)) cycle
++          endif
++          ri=ri+1
++          select case(p)
++          case(0)
++             f(:nr,ri)=rrad1(:nr,l)
++             g(:nr,ri)=rrad2(:nr,l)
++             df(:nr,ri)=r(:nr)*radp1(:nr,l)
++             dg(:nr,ri)=r(:nr)*radp2(:nr,l)
++          case(1)
++             f(:nr,ri)=rade1(:nr,l)
++             g(:nr,ri)=rade2(:nr,l)
++             df(:nr,ri)=r(:nr)*radpe1(:nr,l)
++             dg(:nr,ri)=r(:nr)*radpe2(:nr,l)
++          case default
++             f(:nr,ri)=a1lo(:nr,p-1,l)
++             g(:nr,ri)=b1lo(:nr,p-1,l)
++             df(:nr,ri)=r(:nr)*ap1lo(:nr,p-1,l)
++             dg(:nr,ri)=r(:nr)*bp1lo(:nr,p-1,l)
++          end select
++          do m=-l,l
++             n=n+1
++             rid(n)=ri
++             primitive(n)=p
++             lm_index(n)=l*(l+1)+m+1
++          enddo
++       enddo
++    enddo
++    do ilm=1,n_harmonics
++       lp=abs(harmonics(1,ilm))
++       mp=harmonics(2,ilm)
++       if(lp==0.or.lp>2*lns+2) cycle
++       if(maxval(abs(v(:nr,ilm+1)))==0._dp) cycle
++       call potential_phases(harmonics(1,ilm),mp,iatnr(jatom)>0,pp,pm)
++       call g2_angular_tables(lns,lp,mp,pp,pm,ar,aa)
++       do ri=1,nrfun
++          fv(:nr)=f(:nr,ri)*v(:nr,ilm+1)
++          gv(:nr)=g(:nr,ri)*v(:nr,ilm+1)
++          do rj=1,nrfun
++             call rint13(rel,fv,gv,f(:,rj),g(:,rj),vmat(ri,rj),jatom)
++          enddo
++          fv(:nr)=df(:nr,ri)*v(:nr,ilm+1)
++          gv(:nr)=dg(:nr,ri)*v(:nr,ilm+1)
++          do rj=1,nrfun
++             call rint13(rel,fv,gv,f(:,rj),g(:,rj),wmat(ri,rj),jatom)
++          enddo
++       enddo
++       do j=1,n
++          do i=1,n
++             radial(i,j,:)=radial(i,j,:)+wmat(rid(i),rid(j))*ar(lm_index(i),lm_index(j),:)
++             angular(i,j,:)=angular(i,j,:)+vmat(rid(i),rid(j))*aa(lm_index(i),lm_index(j),:)
++          enddo
++       enddo
++    enddo
++  end subroutine
++
++  subroutine contract_g2_potential(first,last,alm,blm,clm,rad,ang,parts)
++    integer,intent(in) :: first,last
++    complex(dp),intent(in) :: alm(:,:),blm(:,:),clm(:,:,:)
++    complex(dp),intent(inout) :: rad(:,:,:),ang(:,:,:),parts(:,:,:,:)
++    complex(dp),allocatable :: c(:,:),tmp(:,:)
++    complex(dp) :: value
++    integer :: n,nb,i,k,band,lm,iq,a,b,j1,j2,ket,sector,bra,endbra
++    n=size(primitive)
++    nb=last-first+1
++    allocate(c(n,nb),tmp(n,nb))
++    do i=1,n
++       lm=lm_index(i)
++       select case(primitive(i))
++       case(0)
++          c(i,:)=alm(lm,first:last)
++       case(1)
++          c(i,:)=blm(lm,first:last)
++       case default
++          c(i,:)=clm(lm,first:last,primitive(i)-1)
++       end select
++    enddo
++    do iq=1,6
++       a=axis_a(iq)
++       b=axis_b(iq)
++       call zgemm('N','N',n,nb,n,one,angular(1,1,iq),n,c,n,zero,tmp,n)
++       do k=1,nb
++          band=first+k-1
++          ang(a,b,band)=dot_product(c(:,k),tmp(:,k))
++          ang(b,a,band)=ang(a,b,band)
++       enddo
++       ! Split radial contractions into their four native diagnostic sectors
++       ! (u/udot or genuine LO, independently on the bra and ket).
++       do ket=1,2
++          j1=merge(1,ordinary_count+1,ket==1)
++          j2=merge(ordinary_count,n,ket==1)
++          if(j2<j1) cycle
++          call zgemm('N','N',n,nb,j2-j1+1,one,radial(1,j1,iq),n,c(j1,1),n,zero,tmp,n)
++          do sector=1,2
++             bra=merge(1,ordinary_count+1,sector==1)
++             endbra=merge(ordinary_count,n,sector==1)
++             do k=1,nb
++                band=first+k-1
++                value=dot_product(c(bra:endbra,k),tmp(bra:endbra,k))
++                i=sector+2*(ket-1)
++                parts(a,b,band,i)=value
++                parts(b,a,band,i)=value
++             enddo
++          enddo
++       enddo
++       rad(a,b,first:last)=sum(parts(a,b,first:last,:),dim=2)
++       rad(b,a,first:last)=rad(a,b,first:last)
++    enddo
++  end subroutine
++
++  ! Matching amplitudes in LAPW2 already include i**l 4*pi*R_MT**2/sqrt(V).
++  ! At fixed fractional coordinates the equivalent-site phase is invariant.
++  ! Only the direction of the LO harmonic contributes to the normalized D.
++  subroutine add_lo_matching(jatom,latom,lfirst,first,last,fac,da,db,dc)
++    use param,only: lomax,lmax2n
++    use lo,only: nlov,ilo,alo,blo,clo
++    use xa3,only: bkxlo,bkylo,bkzlo,a_lo
++    use struk,only: mult,rotloc,rotij,pos,tauij,br1
++    use defs,only: imag,pi
++    integer,intent(in) :: jatom,latom,lfirst,first,last
++    real(dp),intent(in) :: fac
++    complex(dp),intent(inout) :: da(:,:,:,:),db(:,:,:,:),dc(:,:,:,:,:)
++    real(dp) :: k(3),krot(3),klocal(3),q,phase
++    complex(dp) :: yl((lomax+2)**2),ca(3,-1:1,-1:1),gradient(3),factor,dy
++    integer :: i,l,p,site,m1,m,lm,s,t,j,aa,bb,band
++    i=nlov
++    do l=0,min(lomax,lmax2n)
++       do p=1,ilo(l)
++          do site=1,mult(jatom)
++             do m1=-l,l
++                i=i+1
++                k=[bkxlo(i),bkylo(i),bkzlo(i)]
++                krot=matmul(rotij(:,:,latom),k)
++                klocal=matmul(rotloc(:,:,jatom),matmul(br1,krot))
++                q=norm2(klocal)
++                if(q<1.e-14_dp) cycle
++                phase=2*pi*(dot_product(krot,pos(:,lfirst))+dot_product(k,tauij(:,latom)))
++                factor=fac*imag**l*exp(imag*phase)
++                call ylm(klocal,l+1,yl)
++                do m=-l,l
++                   lm=l*(l+1)+m+1
++                   call c_factor(l,m,ca)
++                   gradient=zero
++                   do s=-1,1,2
++                      do t=-1,1
++                         if(abs(m+t)>l+s) cycle
++                         j=(l+s)*(l+s+1)+m+t+1
++                         gradient=gradient+conjg(ca(:,s,t)*yl(j))
++                      enddo
++                   enddo
++                   do bb=1,3
++                      do aa=1,3
++                         dy=-0.5_dp*factor*(gradient(aa)*klocal(bb)+gradient(bb)*klocal(aa))/q
++                         do band=first,last
++                            da(aa,bb,lm,band)=da(aa,bb,lm,band)+alo(l,p)*dy*a_lo(i,band)
++                            db(aa,bb,lm,band)=db(aa,bb,lm,band)+blo(l,p)*dy*a_lo(i,band)
++                            dc(aa,bb,lm,band,p)=dc(aa,bb,lm,band,p)+clo(l,p)*dy*a_lo(i,band)
++                         enddo
++                      enddo
++                   enddo
++                enddo
++             enddo
++          enddo
++       enddo
++    enddo
++  end subroutine
++end module
+--- a/SRC_lapw2/symmetrization_stress.f
++++ b/SRC_lapw2/symmetrization_stress.f
+@@ -15,7 +15,7 @@
+                              g2_angular_enabled,g2_trace_enabled, &
+                              g2_diag_enabled,g2_mode_set, &
+                              rmt_shape_enabled,rela_apply,rela_diag
+-    character(len=32)     :: stress_debug_env,g2_match_env,g2_diag_env, &
++    character(len=32)     :: stress_debug_env,g2_diag_env, &
+                              g2_mode_env,rmt_shape_env
+     character(len=32)     :: rela_mode_env
+ !     real*8, intent(inout) :: in_stress(1:3,1:3)
+@@ -91,10 +91,7 @@
+     g2_match_enabled = .false.
+     g2_radial_enabled = .false.
+     g2_angular_enabled = .false.
+-    ! TRACE is the validated production default.  It changes only the
+-    ! hydrostatic invariant; the unvalidated deviatoric G2 tensor remains
+-    ! excluded.  WIEN_STRESS_G2_MODE=NONE restores historical behavior.
+-    g2_trace_enabled = .true.
++    g2_trace_enabled = .false.
+     g2_mode_env = ''
+     call get_environment_variable('WIEN_STRESS_G2_MODE',g2_mode_env, &
+                                   status=stress_debug_status)
+@@ -115,7 +112,6 @@
+           ! Only the hydrostatic invariant of the missing nonspherical
+           ! Eq. (G2) terms is used.  The radial trace has an independent
+           ! one-Gaunt check and the angular trace vanishes analytically.
+-          ! The unvalidated deviatoric tensor remains excluded.
+           g2_trace_enabled = .true.
+        case('AFFINE','affine','FULL','full')
+           g2_trace_enabled = .false.
+@@ -126,22 +122,12 @@
+           g2_trace_enabled = .false.
+        case default
+           write(6,*) 'Unknown WIEN_STRESS_G2_MODE: ',trim(g2_mode_env)
+-          stop 'WIEN_STRESS_G2_MODE must be NONE, MATCH, RADIAL, ANGULAR, TRACE, or AFFINE'
++          stop 'WIEN_STRESS_G2_MODE must be NONE, MATCH, RADIAL, ANGULAR, TRACE, or FULL'
+        end select
+     else
+-       ! Compatibility with the first diagnostic implementation.  Despite
+-       ! its historical name, WIEN_STRESS_G2_MATCH enabled all three terms.
+-       g2_match_env = ''
+-       call get_environment_variable('WIEN_STRESS_G2_MATCH',g2_match_env, &
+-                                     status=stress_debug_status)
+-       if(stress_debug_status.eq.0 .and. &
+-          len_trim(g2_match_env).gt.0 .and. &
+-          trim(g2_match_env).ne.'0') then
+-          g2_trace_enabled = .false.
+-          g2_match_enabled = .true.
+-          g2_radial_enabled = .true.
+-          g2_angular_enabled = .true.
+-       endif
++       g2_match_enabled=.true.
++       g2_radial_enabled=.true.
++       g2_angular_enabled=.true.
+     endif
+     g2_diag_env = ''
+     call get_environment_variable('WIEN_STRESS_G2_DIAG',g2_diag_env, &
+--- a/SRC_lapw2/val_corr_integrals.F
++++ b/SRC_lapw2/val_corr_integrals.F
+@@ -6,7 +6,7 @@
+                         Illp00,Illp01,Illp10,Illp11, & 
+                         jr3upu_20,jr3upu_21,jr3upu_22 , &
+                         jr3upu_02,jr3upu_12,jlaplo1_12, &
+-                        jlaplo1_02
++                        jlaplo1_02,g2_overlap
+                                          
+    IMPLICIT NONE
+    logical             :: REL,REL_PULAY
+@@ -65,6 +65,7 @@
+        r1(i) = r0(jatom)*exp(dx*(i-1))
+     ENDDO    
+                           
++    g2_overlap=0.d0
+     DO l = 0, lmax2n
+        DO lp = 0, lmax2n
+           
+@@ -98,6 +99,24 @@
+           CALL RINT13(rel_pulay,rade1(1,l),rade2(1,l),rrad1(1,lp),rrad2(1,lp),  Illp10(l,lp), jatom)
+           CALL RINT13(rel_pulay,rade1(1,l),rade2(1,l),rade1(1,lp),rade2(1,lp),  Illp11(l,lp), jatom)                    
+           
++          g2_overlap(0,0,l,lp)=Illp00(l,lp)
++          g2_overlap(0,1,l,lp)=Illp01(l,lp)
++          g2_overlap(1,0,l,lp)=Illp10(l,lp)
++          g2_overlap(1,1,l,lp)=Illp11(l,lp)
++          do jlo=1,ilo(l)
++             if(.not.loor(jlo,l)) cycle
++             call rint13(rel_pulay,a1lo(1,jlo,l),b1lo(1,jlo,l),rrad1(1,lp),rrad2(1,lp),tc,jatom)
++             g2_overlap(1+jlo,0,l,lp)=tc
++             g2_overlap(0,1+jlo,lp,l)=tc
++             call rint13(rel_pulay,a1lo(1,jlo,l),b1lo(1,jlo,l),rade1(1,lp),rade2(1,lp),tc,jatom)
++             g2_overlap(1+jlo,1,l,lp)=tc
++             g2_overlap(1,1+jlo,lp,l)=tc
++             do jlop=1,ilo(lp)
++                if(.not.loor(jlop,lp)) cycle
++                call rint13(rel_pulay,a1lo(1,jlo,l),b1lo(1,jlo,l),a1lo(1,jlop,lp),b1lo(1,jlop,lp),tc,jatom)
++                g2_overlap(1+jlo,1+jlop,l,lp)=tc
++             enddo
++          enddo
+        ENDDO
+     ENDDO
+     
+--- a/SRC_lapw2/val_rela_kinstrmt.F
++++ b/SRC_lapw2/val_rela_kinstrmt.F
+@@ -779,7 +779,7 @@
+ 
+ 
+ subroutine rela_pulay_d_corr(nemin,nemax,jatom,alm,blm,clm, &
+-                             capd0lm,capd1lm,buf_corr)
++                             capd0lm,capd1lm,capdclm,buf_corr)
+    ! Exact scalar-relativistic replacement of the matching-coefficient
+    ! (D) part of the spherical incomplete-basis correction.
+    !
+@@ -807,8 +807,8 @@
+    !                    +l(l+1)f_i f_j/r^2]+(V-eps)f_i f_j }
+    !        - R^2 f_i(R) A_eps(R) f_j'(R).
+    !
+-   ! CAPD0/1 are the already validated derivatives of the APW matching
+-   ! coefficients.  Only their bra-side contraction belongs to this first
++   ! CAPD contains derivatives of the APW and local-orbital matching
++   ! coefficients. Only their bra-side contraction belongs to this first
+    ! Pulay line; radial-coordinate and angular Pulay responses are separate
+    ! terms and are deliberately not mixed into this diagnostic.
+ 
+@@ -819,7 +819,7 @@
+    use xa, only: e
+    use radial_functions, only: vr,rrad1,rade1,radp1,radpe1
+    use lo, only: ilo,loor,elo,a1lo,ap1lo
+-   use stress_kb, only: jlaplo1_02,jlaplo1_12
++   use stress_kb, only: jlaplo1_02,jlaplo1_12,g2_overlap
+    implicit none
+ 
+    integer, intent(in) :: nemin,nemax,jatom
+@@ -828,11 +828,12 @@
+                              clm((lmax2+1)*(lmax2+1),nume,nloat)
+    complex*16, intent(in) :: capd0lm(3,3,(lmax2+1)*(lmax2+1),nume), &
+                              capd1lm(3,3,(lmax2+1)*(lmax2+1),nume)
++   complex*16, intent(in) :: capdclm(3,3,(min(lmax2n,lomax)+1)**2,nume,nloat)
+    complex*16, intent(out) :: buf_corr(3,3,nume)
+ 
+    integer :: imax,l,m,lm,num,alpha,beta,jlo,ich,nchan,ir,ibra,jket
+    real*8 :: c_atomic,me,r,vpot,aeps,eps,llp1,sumf,boundary
+-   complex*16 :: exact_value,old_value,ket_coeff
++   complex*16 :: exact_value,old_value,ket(2+nloat),hket(2+nloat)
+    real*8, allocatable :: rmesh(:),funct(:)
+    real*8, allocatable :: f(:,:,:),df(:,:,:),fmat(:,:)
+ 
+@@ -843,7 +844,7 @@
+    nchan=nloat+2
+    allocate(rmesh(imax),funct(imax))
+    allocate(f(imax,0:lmax2n,nchan),df(imax,0:lmax2n,nchan))
+-   allocate(fmat(2,nchan))
++   allocate(fmat(nchan,nchan))
+    do ir=1,imax
+       rmesh(ir)=r0(jatom)*exp(dx(jatom)*dble(ir-1))
+    enddo
+@@ -871,7 +872,10 @@
+       do l=0,lmax2n
+          llp1=dble(l*(l+1))
+          fmat=0.d0
+-         do ibra=1,2
++         do ibra=1,2+ilo(l)
++            if(ibra>2) then
++               if(.not.loor(ibra-2,l)) cycle
++            endif
+             do jket=1,nchan
+                ! Channels beyond the actual LO count for this l remain
+                ! identically zero and are harmless, but skip them to avoid
+@@ -900,6 +904,17 @@
+ 
+          do m=-l,l
+             lm=l*(l+1)+m+1
++            ket=(0.d0,0.d0)
++            hket=(0.d0,0.d0)
++            ket(1)=alm(lm,num)
++            ket(2)=blm(lm,num)
++            hket(1)=(el(l)-eps)*ket(1)+ket(2)
++            hket(2)=(el(l)-eps)*ket(2)
++            do jlo=1,ilo(l)
++               if(.not.loor(jlo,l)) cycle
++               ket(2+jlo)=clm(lm,num,jlo)
++               hket(2+jlo)=(elo(l,jlo)-eps)*ket(2+jlo)
++            enddo
+             do alpha=1,3
+                do beta=1,3
+                   exact_value=conjg(capd0lm(alpha,beta,lm,num))*( &
+@@ -935,6 +950,11 @@
+                           jlaplo1_12(jlo,l))* &
+                           (elo(l,jlo)-eps)*clm(lm,num,jlo)
+                   enddo
++                  do jlo=1,ilo(l)
++                     if(.not.loor(jlo,l)) cycle
++                     exact_value=exact_value+conjg(capdclm(alpha,beta,lm,num,jlo))*sum(fmat(2+jlo,:)*ket)
++                     old_value=old_value+conjg(capdclm(alpha,beta,lm,num,jlo))*sum(g2_overlap(1+jlo,:,l,l)*hket)
++                  enddo
+                   buf_corr(alpha,beta,num)=buf_corr(alpha,beta,num)+ &
+                                              exact_value-old_value
+                enddo
+--- a/SRC_lapw2/val_kin_interstitial.F
++++ b/SRC_lapw2/val_kin_interstitial.F
+@@ -1,11 +1,53 @@
+-subroutine val_kin_interstitial(isize,kin_int_fn,nemin,nemax)
++subroutine val_kin_interstitial(isize,nglobal,kin_int_fn,nemin,nemax)
++   use xa3, only: a,kx,ky,kz
++#ifdef Parallel
++   use parallel, only: npe_vec,mpi_atoms_comm,ierr
++#endif
++   implicit none
++#ifdef Parallel
++   include 'mpif.h'
++#endif
++   integer,intent(in) :: isize,nglobal,nemin,nemax
++   real*8,intent(inout) :: kin_int_fn(3,3)
++#ifdef Parallel
++   integer :: band,rank
++   integer,allocatable :: counts(:),displs(:),kg(:,:)
++!_REAL real*8,allocatable :: ket(:,:)
++!_COMPLEX complex*16,allocatable :: ket(:,:)
++   if(nemax<nemin) return
++   if(npe_vec>1) then
++      ! Each rank owns a disjoint bra slice. Every ket is needed because the
++      ! interstitial step function couples G and G' on different ranks.
++      allocate(counts(npe_vec),displs(npe_vec),kg(nglobal,3),ket(nglobal,nemax-nemin+1))
++      call mpi_allgather(isize,1,MPI_INTEGER,counts,1,MPI_INTEGER,mpi_atoms_comm,ierr)
++      displs(1)=0
++      do rank=2,npe_vec
++         displs(rank)=displs(rank-1)+counts(rank-1)
++      enddo
++      call mpi_allgatherv(kx,isize,MPI_INTEGER,kg(1,1),counts,displs,MPI_INTEGER,mpi_atoms_comm,ierr)
++      call mpi_allgatherv(ky,isize,MPI_INTEGER,kg(1,2),counts,displs,MPI_INTEGER,mpi_atoms_comm,ierr)
++      call mpi_allgatherv(kz,isize,MPI_INTEGER,kg(1,3),counts,displs,MPI_INTEGER,mpi_atoms_comm,ierr)
++      do band=nemin,nemax
++!_REAL    call mpi_allgatherv(a(1,band),isize,MPI_DOUBLE_PRECISION,ket(1,band-nemin+1),counts,displs,MPI_DOUBLE_PRECISION,mpi_atoms_comm,ierr)
++!_COMPLEX call mpi_allgatherv(a(1,band),isize,MPI_DOUBLE_COMPLEX,ket(1,band-nemin+1),counts,displs,MPI_DOUBLE_COMPLEX,mpi_atoms_comm,ierr)
++      enddo
++      call contract_interstitial(isize,nglobal,kg(1,1),kg(1,2),kg(1,3),ket,nglobal,kin_int_fn,nemin,nemax)
++      return
++   endif
++#endif
++   if(nemax>=nemin) call contract_interstitial(isize,isize,kx,ky,kz,a(1,nemin),size(a,1),kin_int_fn,nemin,nemax)
++end subroutine val_kin_interstitial
++
++subroutine contract_interstitial(isize,nket,kxket,kyket,kzket,ket,ldket,kin_int_fn,nemin,nemax)
+    use xa,    only: weight
+    use xa3,   only: a, kx, ky, kz
+    use param, only: nume
+    use stress_pw, only:F1p
+    use defs
+    implicit none
+-   integer, intent(in)    :: isize,nemin,nemax
++   integer, intent(in)    :: isize,nket,ldket,nemin,nemax,kxket(*),kyket(*),kzket(*)
++!_REAL real*8,intent(in) :: ket(ldket,*)
++!_COMPLEX complex*16,intent(in) :: ket(ldket,*)
+    real*8 , intent(inout) :: kin_int_fn(1:3,1:3)
+ !_REAL  REAL*8,ALLOCATABLE          :: thetagp(:)
+ !_COMPLEX  COMPLEX*16,ALLOCATABLE   :: thetagp(:)
+@@ -14,16 +56,17 @@
+    complex*16               :: kin_int_buf(1:3,1:3,nume)   
+    integer                  :: ialpha, ibeta, tot_G, gx, gxp, num, nbands
+    integer, allocatable     :: Xxx(:),Yyy(:),Zzz(:)    
+-       tot_G = isize*isize
++       if(isize==0.or.nemax<nemin) return
++       tot_G = isize*nket
+        allocate(thetagp(tot_G),Xxx(tot_G),Yyy(tot_G),Zzz(tot_G))
+        
+        tot_G = 0
+        DO gx = 1, isize
+-          DO gxp = 1, isize
++          DO gxp = 1, nket
+              tot_G = tot_G + 1
+-             Xxx(tot_G) = kx(gx) - kx(gxp)
+-             Yyy(tot_G) = ky(gx) - ky(gxp)
+-             Zzz(tot_G) = kz(gx) - kz(gxp)
++             Xxx(tot_G) = kx(gx) - kxket(gxp)
++             Yyy(tot_G) = ky(gx) - kyket(gxp)
++             Zzz(tot_G) = kz(gx) - kzket(gxp)
+           ENDDO
+        ENDDO       
+        call step_fun(xxx,yyy,zzz,tot_G,thetagp)
+@@ -44,10 +87,10 @@
+        ! transpose, in the complex executable).
+        nbands = nemax-nemin+1
+        allocate(kin_conv(isize,nbands))
+-!_REAL call dgemm('T','N',isize,nbands,isize,1.d0,thetagp,isize, &
+-!_REAL            a(1,nemin),size(a,1),0.d0,kin_conv,isize)
+-!_COMPLEX call zgemm('T','N',isize,nbands,isize,(1.d0,0.d0), &
+-!_COMPLEX            thetagp,isize,a(1,nemin),size(a,1),(0.d0,0.d0), &
++!_REAL call dgemm('T','N',isize,nbands,nket,1.d0,thetagp,nket, &
++!_REAL            ket,ldket,0.d0,kin_conv,isize)
++!_COMPLEX call zgemm('T','N',isize,nbands,nket,(1.d0,0.d0), &
++!_COMPLEX            thetagp,nket,ket,ldket,(0.d0,0.d0), &
+ !_COMPLEX            kin_conv,isize)
+ 
+        kin_int_buf = zeroc

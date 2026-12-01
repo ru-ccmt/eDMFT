@@ -122,7 +122,7 @@ subroutine cmp_dmft_stress(Aweight,AEweight,weight,zwe,nemin,nemax, &
                 clm_compact,Aweight,latom,lfirst,jatom,n0,nnlo,is, &
                 DM_nemin,DM_nemax,DM_nemaxx,nbands,nbandsx,first_band=nemin)
            clm_stress=0.d0
-           clm_stress(1:lmlo,:,:)=clm_compact
+           clm_stress(:min(lmlo,lmfull),:,:)=clm_compact(:min(lmlo,lmfull),:,:)
            call val_kinstrmt(nemin,DM_nemaxx,alm,blm,clm_stress,kkin,rmt(jatom))
            ! VAL_KINSTRMT is the historical nonrelativistic p_alpha p_beta
            ! operator.  In CALC=RELA the radial functions instead solve the
@@ -196,7 +196,7 @@ subroutine cmp_dmft_stress(Aweight,AEweight,weight,zwe,nemin,nemax, &
                 clm_compact,AEweight,latom,lfirst,jatom,n0,nnlo,is, &
                 DM_nemin,DM_nemax,DM_nemaxx,nbands,nbandsx,first_band=nemin)
            clm_stress=0.d0
-           clm_stress(1:lmlo,:,:)=clm_compact
+           clm_stress(:min(lmlo,lmfull),:,:)=clm_compact(:min(lmlo,lmfull),:,:)
            if (radial_fd_enabled) call radial_fd_band_contraction( &
                 alm,blm,clm_stress,eweight,nemin,DM_nemaxx,jatom,2, &
                 radial_pass)
@@ -1003,7 +1003,7 @@ subroutine cmp_dmft_overlap_stress_diag(moment_vectors,moment_values, &
                 is,DM_nemin,DM_nemax,DM_nemaxx,nbands,nbandsx,.false., &
                 time_bl,time_bl_w,time_lo,time_lo_w)
            clm_stress=0.d0
-           clm_stress(1:lmlo,:,:)=clm_compact
+           clm_stress(:min(lmlo,lmfull),:,:)=clm_compact(:min(lmlo,lmfull),:,:)
 
            call cmp_alm_blm_clm_strain(salm,sblm,sclm,alm,blm, &
                    clm_compact,moment_vectors,latom,lfirst,jatom,n0, &

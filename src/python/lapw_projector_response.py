@@ -6,7 +6,7 @@ been assembled. No density or k weights belong in this raw overlap map.
 """
 
 import numpy as np
-from lapw_density_response import checked
+from lapw_array_utils import checked
 
 
 class PreparedProjector5:

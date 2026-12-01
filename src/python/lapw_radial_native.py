@@ -98,7 +98,7 @@ class NativeRadialContext:
     these primitives to ordinary LOs; APW+lo's first LO uses u and udot.
     quadrature="atparn" preserves dmft2's RINT13 rule. "wien2k24" uses
     native LAPW1's default CHARGE rule (extended Simpson, not a cubic spline).
-    "lapwso" selects the fourth-order native LAPWSO radial integration and
+    "dftKS" and "lapwso" select the fourth-order OUTWINC integration and
     its RINT13 metric. Each policy applies to the value and both derivatives.
     Returned values are read-only. Forward and reverse use real Euclidean
     pairings; the native radial quadratures are already inside the derivative.
@@ -121,8 +121,8 @@ class NativeRadialContext:
         quadrature="atparn",
         library=None,
     ):
-        if quadrature not in ("atparn", "wien2k24", "lapwso"):
-            raise ValueError("quadrature must be atparn, wien2k24, or lapwso")
+        if quadrature not in ("atparn", "wien2k24", "dftKS", "lapwso"):
+            raise ValueError("quadrature must be atparn, wien2k24, dftKS, or lapwso")
         self.quadrature = quadrature
         if np.any(dirac_lo):
             raise NotImplementedError(

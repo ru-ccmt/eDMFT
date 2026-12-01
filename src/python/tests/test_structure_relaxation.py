@@ -160,6 +160,44 @@ class TestStructuralRelaxation(unittest.TestCase):
             f.write_bytes(b"short")
             self.assertIsNone(seed.load(f))
 
+    def test_only_accepted_measurement_replaces_seed_and_archives_reports(self):
+        with private_case() as root, patch.object(relax, "structure", return_value=cubic()):
+            step = root / "X.relax/0001"
+            step.mkdir(parents=True)
+            block = relax.ElectronicBlock.__new__(relax.ElectronicBlock)
+            block.case, block.directory, block.opts = "X", step, relax.DEFAULTS
+            block.path = root / "X.struct"
+            block.path.write_text("measured geometry")
+            block.geometry_hash, block.previous_id = relax.digest(block.path), "old"
+            block.ordinary = np.zeros((1, 3))
+            Path("X.scfm").write_text(":DIS 1e-7\n")
+            seed = step.parent / "adjoint_seed.npz"
+            seed.write_bytes(b"last verified seed")
+            (step.parent / "adjoint_seed.pending.npz").write_bytes(b"new seed")
+            sf, ff = root/"stress.json", root/"forces.json"
+            adj = dict(converged=True, residual_norm=1e-9, threshold=1e-8, full_frequency_check=False)
+            primary = dict(case="X", converged=True, stress_GPa=np.eye(3).tolist(), adjoint=adj)
+            relax.atomic_json(ff, dict(case="X", force_mRy_Bohr=block.ordinary.tolist()))
+            def publish():
+                relax.atomic_json(sf, primary)
+                relax.atomic_json("X.stress_response.status.json", dict(
+                    run_id="fresh", requested_mode="STRFT", status="complete", stress_applied=True,
+                    force_applied=True, report=str(sf), force_report=str(ff),
+                    report_sha256=relax.digest(sf), force_report_sha256=relax.digest(ff)))
+            publish()
+            with self.assertRaisesRegex(RuntimeError, "full-frequency"):
+                block.after_screen({"cc": 1e-5})
+            self.assertEqual(seed.read_bytes(), b"last verified seed")
+            adj["full_frequency_check"] = True
+            publish()
+            block.after_screen({"cc": 1e-5})
+            self.assertEqual(seed.read_bytes(), b"new seed")
+            sf.write_text("next generation")
+            ff.unlink()
+            result = relax.read_json(step/"measurement.json")
+            self.assertEqual(relax.digest(result["report"]), result["report_sha256"])
+            self.assertEqual(relax.digest(result["force_report"]), result["force_report_sha256"])
+
     def test_precise_coordinates_survive_relaxation_and_displacement(self):
         from force_response_modes import displaced_struct
         from wstruct import Struct

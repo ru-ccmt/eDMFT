@@ -8,7 +8,7 @@ from lapw_response_assembly import NativeBandProjection
 from lapw_spherical_response import PreparedSphericalBand, prepare_wronskian_band
 from lapw_projector_response import PreparedProjector5
 from lapw_nonspherical_response import PreparedNonspherical
-from lapw_density_response import herm
+from dftRho.lapw_density_response import herm
 
 
 def fixture(l=1):

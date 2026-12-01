@@ -1,10 +1,10 @@
 """Exercise the pure-DFT measurement schedule independently of native binaries."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 import io
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -26,7 +26,9 @@ class DFTMeasurement(unittest.TestCase):
             Path('X.' + ext).write_text(line + '\n')
         self.step = Path('X.relax/0001').resolve()
         self.step.mkdir(parents=True)
-        self.ctrl = SimpleNamespace(cc=1e-6, ec=1e-4, Nitt=12, pressure=-0.5, cell_steps=1)
+        argv = ['run_dft.py', '--relax', '--pressure', '-0.5', '--cell-steps', '1', '-N', '12']
+        with patch.object(sys, 'argv', argv):
+            self.ctrl = dft.parse_options()
         self.modes = []
         self.mixers = []
 
@@ -46,9 +48,10 @@ class DFTMeasurement(unittest.TestCase):
             report = work/'report.json'
             report.write_text('{}\n')
             return dict(report=str(report), workspace=str(work), reference_id='unit',
-                        screened_GPa=np.eye(3).tolist())
+                        screened_GPa=np.eye(3).tolist(), screened_force_mRy_Bohr=[[0.,0.,0.125]])
 
-        def run(case, params, *, dft_measure):
+        def run(case, params, *, dft_measure, dft_backend):
+            self.assertEqual(dft_backend, 'wien2k')
             self.assertEqual(params['relax_pressure'], -0.5)
             with relax.managed_headers(case, self.step.parent):
                 dft_measure(self.step, params)
@@ -64,6 +67,33 @@ class DFTMeasurement(unittest.TestCase):
     def measure(self):
         dft.relax_dft('X', dict(so='', cmplx=''), '.', '.', self.ctrl, io.StringIO())
 
+    def test_cli_controls_reach_cell_optimizer(self):
+        keys = ('relax_force_tol', 'relax_stress_tol', 'relax_max_strain')
+        for flags, targets in (
+            (['--relax'], (0.5, 0.02, 0.01)),
+            (['--relax', '--ftol', '0.12'], (0.12, 0.02, 0.01)),
+            (['--stol', '4e-3', '--relax', '--relmax', '0.006', '--ftol', '0.1'], (0.1, 0.004, 0.006)),
+            (['--w2k', '--relmax=0.002', '--relax', '--cc', '1e-7'], (0.5, 0.02, 0.002)),
+        ):
+            with self.subTest(flags=flags), ExitStack() as stack:
+                stack.enter_context(patch.object(sys, 'argv', ['run_dft.py', *flags]))
+                optimizer = stack.enter_context(patch.object(relax, 'run'))
+                self.ctrl = dft.parse_options()
+                self.measure()
+                params = optimizer.call_args.args[1]
+                self.assertEqual(tuple(params[k] for k in keys), targets)
+
+    def test_invalid_cli_controls_fail_before_case_setup(self):
+        for flags in (['--relax', '0.01'], ['--relax=0.01'], ['--relmax', '0.01'],
+                      ['--relax', '--relmax'], ['--relax', '--relmax', '0'], ['--relax', '--relmax', '-0.01'],
+                      ['--relax', '--relmax', 'nan'], ['--relax', '--relmax', 'inf'],
+                      ['--relax', '--stol', 'inf'], ['--relax', '--ftol', '-0.5'],
+                      ['--stol', '0.02'], ['--ftol', '0.5'], ['--relax', '--relmax', 'bad']):
+            with self.subTest(flags=flags), patch.object(sys, 'argv', ['run_dft.py', *flags]), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    dft.parse_options()
+                self.assertEqual(error.exception.code, 2)
+
     def test_hold_release_and_measure_once(self):
         self.force = iter([1.2, 0.4, 0.4, 0.7, 0.6, 0.7, 0.3, 0.3, 0.3])
         distances = [0.1, 0.0, 0.01, 0.001, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -73,7 +103,9 @@ class DFTMeasurement(unittest.TestCase):
         self.assertEqual(self.modes, [('TOT','FOR')]*8 + [('STR','STRFT')])
         self.screen.assert_called_once()
         result = relax.read_json(self.step/'measurement.json')
-        self.assertEqual(result['force_mRy_Bohr'], [[0.,0.,0.3]])
+        self.assertEqual(result['ordinary_force'], [[0.,0.,0.3]])
+        self.assertEqual(result['force_mRy_Bohr'], [[0.,0.,0.125]])
+        np.testing.assert_allclose(result['correction'], [[0.,0.,-0.175]])
         self.assertEqual(result['stress_GPa'], np.eye(3).tolist())
         self.assertEqual(Path('X.in2').read_text().split()[0], 'TOT')
 
@@ -98,3 +130,21 @@ class DFTMeasurement(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'TEMPS'):
             self.measure()
         self.assertEqual(self.modes, [])
+
+
+class CoreStressAssembly(unittest.TestCase):
+    def test_stock_core_tensor_is_only_merged_for_the_native_stress_path(self):
+        with TemporaryDirectory() as root:
+            case = str(Path(root) / 'example')
+            core = Path(case + '.scfc')
+            records = ':FCO001: 1.ATOM 4.0 0.0 0.0 4.0\n:STR_CORE001: 5.0 0.0 0.0\n:1S 001: 1S -10.0 Ry\n'
+            core.write_text(records)
+            for backend in ('wien2k', 'edmft'):
+                with self.subTest(backend=backend):
+                    suffix = '.' + backend
+                    dft.scf(case, dict(field_backend=backend, updn='', m_extn=''), outfile=suffix)
+                    merged = Path(case + suffix).read_text()
+                    self.assertEqual(':STR_CORE001:' in merged, backend == 'wien2k')
+                    self.assertIn(':FCO001: 1.ATOM 4.0', merged)
+                    self.assertIn(':1S 001: 1S -10.0 Ry', merged)
+                    self.assertEqual(core.read_text(), records)

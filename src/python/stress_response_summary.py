@@ -115,7 +115,8 @@ def begin(case, status, *, directory=".", reconstructed=False):
     """Start the latest-run view. Completed runs also keep an archived copy."""
     mode = status.get("requested_mode")
     ordinary = mode == "FOR"
-    title = "EXPLICIT SOC FORCE" if ordinary else "SCREENED RESPONSE"
+    fixed = status.get("stress_approximation") == "fixed-input"
+    title = "EXPLICIT SOC FORCE" if ordinary else "FIXED-INPUT STRESS" if fixed else "SCREENED RESPONSE"
     text = (
         f"DFT+eDMFT {title} -- {case}\n"
         + "=" * 78 + "\n"
@@ -125,6 +126,7 @@ def begin(case, status, *, directory=".", reconstructed=False):
           f"{status.get('requested_mode', 'unknown')}\n"
         + "Workflow: dmft2 -> isolated response -> lcore -> SCF assembly -> mixer\n"
         + ("The explicit SOC force is evaluated on each requested FOR pass.\n" if ordinary else
+           "run_dmft evaluates the fixed-input tensor on the final measurement pass.\n" if fixed else
            "run_dmft: screened response is deferred until the final measurement pass.\n")
         + "Stress convention: tensile positive; compression pressure = -trace/3.\n"
         + "The native :PRESSURE: line currently prints trace/3 (mean tensile stress).\n"
@@ -174,10 +176,16 @@ def _stress_table(rows):
 def _report_text(report):
     import numpy as np
     sigma = np.asarray(report["stress_Ry_Bohr3"], float) * RY_BOHR3_TO_GPA
-    lines = ["\nCOMPLETE RESPONSE RESULT\n", "-" * 78 + "\n",
-             _stress_table([("Complete stress", sigma)]),
+    fixed = report.get("stress_approximation") == "fixed-input"
+    heading = "ORDINARY STRESS AT FIXED INPUT CHARGE" if fixed else "COMPLETE RESPONSE RESULT"
+    label = "Fixed-input stress" if fixed else "Complete stress"
+    lines = ["\n" + heading + "\n", "-" * 78 + "\n",
+             _stress_table([(label, sigma)]),
              f"Compression-positive pressure: {-np.trace(sigma)/3:.9f} GPa\n",
-             f"Scope: {report.get('scope', 'see JSON report')}\n"]
+             f"Scope: {report.get('scope', report.get('observable', 'see JSON report'))}\n"]
+    if fixed:
+        lines.append("The input density is transported with the cell. The derivative includes the\n"
+                     "explicit field, radial-basis and projector terms at fixed IN1 reference EF.\n")
     if "sigma_symmetry_relative_error" in report:
         lines.append("Self-energy symmetry relative error: " +
                      _number(report["sigma_symmetry_relative_error"]) + "\n")
@@ -264,8 +272,11 @@ def _report_text(report):
               str(fixed_point.get("within_threshold", "not recorded")) + "\n",
               "Native valence/core reconstruction relative errors: " +
               _number(central.get("central_valence_relative_error")) + " / " +
-              _number(central.get("central_core_relative_error")) + "\n",
-              f"Adjoint: converged={adjoint.get('converged', 'not recorded')}, "
+              _number(central.get("central_core_relative_error")) + "\n"]
+    if fixed:
+        lines.append("Ordinary stress requires zero charge-adjoint solves.\n")
+    else:
+        lines += [f"Adjoint: converged={adjoint.get('converged', 'not recorded')}, "
               f"operator applications={adjoint.get('actions', 'not recorded')}, "
               f"GMRES info={adjoint.get('gmres_info', 'not recorded')}\n",
               "Adjoint true residual / threshold: " + _number(adjoint.get("residual_norm")) +
@@ -281,6 +292,7 @@ def _report_text(report):
         ("prepare_potential_core_seconds", "Potential/core setup"),
         ("prepare_valence_seconds", "Electronic response setup"),
         ("prepare_functional_search_seconds", "Functional/radial-search setup"),
+        ("fixed_input_sources_seconds", "Explicit strain derivatives"),
         ("adjoint_solve_seconds", "Adjoint solve"),
         ("source_readout_seconds", "Shared source readout"),
         ("total_seconds", "Response driver total"),
@@ -419,8 +431,11 @@ def published(case, status, correction, *, components=None, directory="."):
                 ("Valence contribution (-V)", -components["VAL"]),
                 ("Core contribution (-C)", -components["CORE"])]
         old = components["DENS"] - components["VAL"] - components["CORE"]
-    rows += [("Original total", old), ("Net response correction", final-old),
-             ("FINAL TOTAL", final)]
+    rows.append(("Original total", old))
+    if "fixed_input_stress_Ry_Bohr3" in report and report.get("stress_approximation") != "fixed-input":
+        fixed = np.asarray(report["fixed_input_stress_Ry_Bohr3"], float)
+        rows.extend([("Fixed-input STR", fixed), ("Screening (total - STR)", final-fixed)])
+    rows += [("Net response correction", final-old), ("FINAL TOTAL", final)]
     _append(path, "\nSCF PUBLICATION: ORIGINAL STRESS AND CORRECTION\n" + "-"*78 + "\n" +
             _stress_table([(label, value*RY_BOHR3_TO_GPA) for label,value in rows]) +
             "sigma_old = D-V-C; appended delta_VAL = sigma_old-sigma_new.\n" +
@@ -443,6 +458,8 @@ def _rebuild(case, *, directory="."):
     """
     directory = Path(directory)
     status = json.loads((directory/(case+".stress_response.status.json")).read_text())
+    from response_cleanup import verify_workspace_generation
+    verify_workspace_generation(case, directory, status)
     if status.get("report"):
         data = Path(status["report"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != status.get("report_sha256"):

@@ -57,7 +57,7 @@ CONTAINS
     ALLOCATE( iind((lomax+1)*(lomax+1),nloat,nmult) )
     iind(:,:,:)=0
     i=nlov
-    DO L=0,LoMAX
+    DO L=0,min(lomax,lmax2)
        do jlo=1,ilo(l)
           do jneq=1,mult(jatom)
              DO M1=-l,l
@@ -184,7 +184,7 @@ CONTAINS
     allocate(iind((lomax+1)*(lomax+1),nloat,nmult))
     iind=0
     i=nlov
-    do l=0,lomax
+    do l=0,min(lomax,lmax2)
        do jlo=1,ilo(l)
           do jneq=1,mult(jatom)
              do m1=-l,l

@@ -15,49 +15,21 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
 
 import numpy as np
+from dftCore.lapw_core_io import read_core_energy
 from dmft2_step import entries, local_definition
 from force_response_modes import displaced_struct, internal_modes, check_force_frame
 from frozen_sigma_screening import solve_response
 from lapw_charge_response import NativeChargeNormalization, native_mixer_inversion
-from lapw_dft_vector import _header, _record
+from dftRho.lapw_dft_vector import _header, _record
 from lapw_soc_rank import enforce_ranks, parent_lo_filter
 from lapw_lattice import NativeLattice
 from wien_response_density import Density
 from wstruct import Struct
-
-
-def _core_energy(folder, case, structure):
-    # SCFC prints every (n,kappa) in INC order, once per inequivalent site.
-    # INC gives its actual occupation, including the 2j+1 degeneracy.
-    lines = iter((folder / (case + ".inc")).read_text().splitlines())
-    records = {}
-    for line in (folder / (case + ".scfc")).read_text().splitlines():
-        match = re.fullmatch(
-            r":(\d+[A-Z]+)\s*(\d{3}):\s*\S+\s+([-+\d.Ee]+)\s+Ry\s*", line
-        )
-        if match:
-            records.setdefault(int(match[2]), []).append((match[1], float(match[3])))
-    terms = []
-    for site, mult in enumerate(structure.mult, 1):
-        count = int(next(lines).split()[0])
-        states = records.get(site, [])
-        if len(states) != count:
-            raise ValueError(f"SCFC and INC core-state counts differ at atom {site}")
-        for label, energy in states:
-            n, kappa, occ = re.split(r"[ ,]+", next(lines).strip())[:3]
-            n, kappa = int(n), int(kappa)
-            ell = kappa if kappa > 0 else -kappa - 1
-            letter = "SPDFGHI"[ell]
-            if label != str(n) + letter * (2 if kappa > 0 else 1):
-                raise ValueError(f"SCFC and INC order differs at atom {site}, {label}")
-            terms.append(mult * float(occ) * energy)
-    return math.fsum(terms)
 
 
 def _scalar(path, tag):
@@ -295,7 +267,7 @@ class NativeSOCForceMap:
         terms = np.array(
             [
                 _scalar(folder / (case + ".scf0"), ":DEN "),
-                _core_energy(folder, case, s),
+                read_core_energy(folder, case, s),
                 _scalar(folder / (case + ".scf2"), ":VSUM"),
             ]
         )

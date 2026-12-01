@@ -13,9 +13,9 @@ import unittest
 import numpy as np
 
 from lapw_radial_native import NativeRadialContext
-from lapw_basis_density_response import BasisDensityResponse
+from dftRho.lapw_basis_density_response import BasisDensityResponse
 from lapw_augmentation_response import PreparedAugmentationChannel
-from lapw_density_response import (
+from dftRho.lapw_density_response import (
     MuffinTinDensitySum,
     SpatialValenceDensity,
     InterstitialDensity,

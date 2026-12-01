@@ -75,23 +75,23 @@ def dftks_search_inputs(path, nat):
     return result
 
 
-def searched_energy_derivatives(directory, case, *, complex_vectors, library, scalar_solver="wien2k24"):
+def searched_energy_derivatives(directory, case, *, complex_vectors, library, scalar_solver="wien2k24", snapshot_inputs=None):
     if scalar_solver not in ("wien2k24", "dftKS"):
         raise ValueError("unknown radial search solver")
     directory = Path(directory)
     # Native DFT snapshots have no impurity projector control file.
-    m = _snapshot_inputs(
+    m = snapshot_inputs if snapshot_inputs is not None else _snapshot_inputs(
         case, directory, complex_vectors,
         dft=not (directory / (case + ".indmfl")).is_file(),
     )
     pattern = r":E(\d+)_(\d+):\s*E\(\s*\d+\)=\s*(\S+)\s+E\(BOTTOM\)=\s*(\S+)\s+E\(TOP\)=\s*(\S+)"
     rows = re.findall(pattern, (directory / (case + ".scf1")).read_text())
     searches = (dftks_search_inputs(directory / (case + (".in1c" if complex_vectors else ".in1")), m.s.nat)
-                if scalar_solver == "dftKS" else {})
+                if scalar_solver == "dftKS" or not rows else {})
     if not rows:
         # A perfectly valid fixed-energy basis has no SELECT roots to
         # transport. Its energy-coordinate derivative vanishes exactly.
-        if scalar_solver == "dftKS" and not searches:
+        if not searches:
             return {}, []
         raise ValueError("no successful native radial searches found")
     result = {}
@@ -128,7 +128,7 @@ def searched_energy_derivatives(directory, case, *, complex_vectors, library, sc
             charge=s.Znuc[a],
             relativistic=s.mode.strip() == "RELA",
             lapw=True,
-            quadrature=("lapwso" if scalar_solver == "dftKS" else "wien2k24"),
+            quadrature=scalar_solver,
             library=library,
         )
         derivatives = []

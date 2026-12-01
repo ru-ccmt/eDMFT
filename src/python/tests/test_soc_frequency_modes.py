@@ -72,7 +72,7 @@ class FrequencyModeTests(unittest.TestCase):
         # Force both fallback branches. The reduced operator gives a false
         # solution when J=0, or cannot converge when J=I. The true J and its
         # fixed point are known analytically in this control.
-        for approximate_j in (0.0, 1.0):
+        for approximate_j in (None, 0.0, 1.0):
             with self.subTest(approximate_j=approximate_j), ExitStack() as resources:
                 f = SOCScreenedForce.__new__(SOCScreenedForce)
                 f.parallel = SERIAL
@@ -95,10 +95,12 @@ class FrequencyModeTests(unittest.TestCase):
 
                 f.potential_readout = readout
                 modes = {0: SimpleNamespace(signs=[1], error=1e-7)}
+                if approximate_j is None:
+                    modes = {}
                 with patch("lapw_soc_screened.prepare_frequency_modes", return_value=modes):
                     sol, report, _, _, _ = f._screened_solution(
                         None, None, resources, 1, 1e-8, 2, 1e-6)
-                self.assertTrue(report["full_frequency_fallback"])
+                self.assertEqual(report["full_frequency_fallback"], bool(modes))
                 self.assertTrue(report["full_frequency_check"])
                 self.assertTrue(report["converged"])
                 np.testing.assert_allclose(sol, np.linalg.solve(np.eye(2)-true_j,

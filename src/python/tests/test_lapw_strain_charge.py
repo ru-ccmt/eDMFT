@@ -5,12 +5,12 @@ from types import SimpleNamespace
 import unittest
 import numpy as np
 from lapw_charge_response import NativeChargeNormalization, native_charge_covectors
-from lapw_strain_charge import (
+from dftRho.lapw_strain_charge import (
     charge_integration_geometry,
     material_source_from_raw,
     spatial_matching_source,
 )
-from lapw_density_response import (
+from dftRho.lapw_density_response import (
     MuffinTinDensitySum,
     SpatialValenceDensity,
     InterstitialDensity,

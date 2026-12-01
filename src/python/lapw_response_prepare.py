@@ -6,7 +6,12 @@ SCF loop. The configured physical ensemble determines whether DMFT2/fermif first
 updates the common chemical potential. Fixed-mu exports then record both spin
 branches. Preparation metadata retains the original response ensemble. Parent files are copied, never linked or modified.
 
-Workers are explicit configuration paths: lapw0_worker/lapw1_worker/lcore_worker
+The independent pure-DFT path executes dftPot and dftKS, reads the ordinary
+stock LCORE charge, and reconstructs its eigenstates from the spherical
+potential. dftKS supplies H and O for each k point using its own radial
+quadrature. All files are created in the isolated workspace.
+
+For patched-WIEN and interacting response the configured lapw0_worker/lapw1_worker/lcore_worker
 must support the native response exports; dmft2 is the response-enabled worker.
 Stock executables without these exports fail validation. The native workers
 are separate from ordinary production executables, and all their scratch
@@ -23,7 +28,7 @@ from lapw_response_policy import detect_policy
 from dmft2_spin import run_channels, run_fermif
 import argparse, json, os, re, shutil, subprocess, time, sys
 from dmft2_step import local_definition, entries
-from lapw_native_potential_export import prepare_native_potential_core
+from dftPot.lapw_native_potential_export import prepare_native_potential_core
 from lapw_potential_core_state import fingerprint_files
 
 
@@ -65,6 +70,18 @@ def prepare(config):
             raise ValueError("captured SOC moments require a spinor preparation")
         required -= {"lapw0_worker", "lcore_worker"}
         allowed |= {"lapw0_worker", "lcore_worker"}
+    field_backend = config.get("field_backend", "wien2k")
+    if field_backend not in ("wien2k", "edmft") or (field_backend == "edmft" and electronic_model != "dft"):
+        raise ValueError("invalid field backend for " + electronic_model)
+    own_fields = field_backend == "edmft"
+    allowed.update(("field_backend", "scalar_band_solver"))
+    band_solver = config.get("scalar_band_solver", "dftKS" if own_fields or soc else "wien2k24")
+    if band_solver not in {"wien2k24", "dftKS"} or ((own_fields or soc) and band_solver != "dftKS"):
+        raise ValueError(f"invalid scalar band solver for this preparation: {band_solver}")
+    if own_fields:
+        required.remove("lapw0_worker")
+        required.add("field_library")
+        allowed.add("field_fft")
     if set(config) - allowed != required:
         raise ValueError("preparation config keys must be " + str(sorted(required)))
     native_mpi = config.get("native_mpi", [])
@@ -187,9 +204,21 @@ def prepare(config):
         times.append(dict(program=label, seconds=time.perf_counter() - start))
 
     x = Path(config["wien_root"]) / "x"
-    for program in ([] if captured is not None else ["lapw0", "lcore"]):
+    def run_field(label, script, args):
+        cmd = [sys.executable, str(Path(__file__).with_name(script)), *args]
+        if lapw1_mpi:
+            cmd = lapw1_mpi + cmd + ["--mpi"]
+        run(label, cmd[0], cmd[1:])
+
+    for program in ([] if captured is not None else (["lcore"] if own_fields else ["lapw0", "lcore"])):
         run(program + "_definition", x, [program, "-f", case, "-d"])
-    if captured is None:
+    if own_fields:
+        fft = config.get("field_fft")
+        if fft is not None and (len(fft)!=3 or any(type(n) is not int or n<1 for n in fft)):
+            raise ValueError("invalid dftPot FFT shape")
+        run_field("dftPot", "dft_potential.py", ["--case", case, "--wien-output", ".",
+                  *(["--fft", *map(str,fft)] if fft else [])])
+    elif captured is None:
         run("lapw0", config["lapw0_worker"], ["lapw0.def"])
     if soc:
         # Keep both scalar and spinor eigenvector streams concatenated in this
@@ -215,6 +244,9 @@ def prepare(config):
             defs=entries((work/"lapwso.def").read_text())
             for vector,energy,norm in ((41,51,45),(42,52,46)):
                 enforce_ranks(work/defs[vector],work/defs[energy],struct.nat,layout["spinor"],work/defs[norm])
+    elif band_solver == "dftKS":
+        command = [*native_mpi, config["lapw1_worker"], "lapw1.def"]
+        run("dftKS", command[0], command[1:], {"DFTKS_OVERLAP_DUMP": str(work/"native")}, "LAPW1")
     elif lapw1_mpi:
         run(
             "lapw1",
@@ -245,6 +277,11 @@ def prepare(config):
             raise ValueError("ordinary SOC FOR did not export its spinor moments")
         for exported in captured.glob("response.*"):
             shutil.move(str(exported),work / exported.name)
+    elif own_fields:
+        complex_vectors = entries((work / "lapw1.def").read_text())[5].endswith(".in1c")
+        run_field("dftRho", "dft_density.py", ["--case", case, "--output", case+".clmval",
+                  "--fermi-record", case+".dftRho.json", "--library", config["field_library"],
+                  "--vectors", "complex" if complex_vectors else "real", "--band-solver", "dftKS"])
     elif electronic_model == "dft":
         # Native LAPW2 supplies its own Mermin occupations and valence charge.
         # Its DEF and all outputs are isolated in this response workspace.
@@ -272,13 +309,20 @@ def prepare(config):
             run_channels(definitions, policy, export, common_fermi, export=True)
     if captured is None:
         run("lcore", config["lcore_worker"], ["lcore.def"])
-        prepare_native_potential_core(work, case, work / "potential_core.npz", prepare=False)
+        if own_fields:
+            from dftPot.dftpot_geometry import case_geometry
+            from dftPot.lapw_native_potential_export import save_geometry_core
+            m, density, s, angular = case_geometry(work, case, config.get("field_fft"))
+            save_geometry_core(work,case,work/"potential_core.npz",s,density,m["fft_shape"],
+                               m["functional"],angular,m["ncon"],False, independent=True)
+        else:
+            prepare_native_potential_core(work, case, work / "potential_core.npz", prepare=False)
     if before != fingerprint_files(files):
         raise RuntimeError("parent inputs changed during preparation")
     missing_export = (
         any(not (work / ("response"+("_dn" if ch else "")+".meta")).is_file() for ch in policy.channels)
         if electronic_model == "dmft" else
-        not (work / (case + ".weight")).is_file()
+        not (work / (case + (".dftRho.json" if own_fields else ".weight"))).is_file()
     )
     if missing_export or not list(work.glob("native.ham.k*.bin")):
         raise RuntimeError("workers did not export native response data")
@@ -294,6 +338,8 @@ def prepare(config):
         scope="one central snapshot, no strained SCF loop",
         stress_applied=False,
     )
+    if band_solver == "dftKS" and not soc:
+        report["matrix_quadrature"] = "dftKS"
     if soc:
         report["soc_lo_matching"] = "LEGACY_COMPONENT_CUTOFF" if legacy_matching else "LINEAR"
     if (os.environ.get("EDMFT_RELAX_BLOCK") and electronic_model == "dmft"

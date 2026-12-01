@@ -58,15 +58,22 @@
  
  #ifdef Parallel
    call init_parallel_2
-@@ -342,6 +360,13 @@
+@@ -253,7 +271,7 @@
+          CALL OUTERR('LAPW2','Something wrong with case.in1 file')
+          stop 'case.in1 not present'
+       endif
+-      read(3,*) ei, LMAX2N
++      read(3,*) ei, LMAX2N, stress_lnsmax
+       if(LMAX2N.gt.LMAX2) then
+               if(myid.eq.0) write(21,'(":WARN    LMAX2 too small in lapw2 as compared to ", &
+               "lapw1. Recompile with larger LMAX2 in module.F. LMAX2N truncated ", &
+@@ -342,6 +360,11 @@
  !                                                                       
  !.....READ INPUT AND POTE                                               
        READ(5,1003)  MODUS,MODUS1,coord                                        
-+!  STRT/STRFT request final screened stress from the run driver.  LAPW2
-+!  itself still computes the native STR/STRF terms and valence charge in
-+!  every iteration; the driver adds the response only after convergence.
-+!  Keeping this mapping at input parsing makes all existing native branches
-+!  (including valence stress and force) see their established modes.
++!  Screened modes keep the ordinary valence charge and force/stress terms
++!  in LAPW2. The SCF driver schedules the corresponding response.
++      IF(MODUS.EQ.'FORT ') MODUS='FOR  '
 +      IF(MODUS.EQ.'STRT ') MODUS='STR  '
 +      IF(MODUS.EQ.'STRFT') MODUS='STRF '
  ! QDMFT !! read the mode, if MODUS==QDMFT reset it to TOT and set ifqdmft=.T.

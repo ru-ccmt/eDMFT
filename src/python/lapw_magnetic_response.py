@@ -10,7 +10,7 @@ implied. Common mu is checked at the snapshot boundary, never fitted per spin.
 """
 from types import SimpleNamespace
 import numpy as np
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from response_parallel import parallel_of
 from stress_response_adjoint import PairedOperator
 

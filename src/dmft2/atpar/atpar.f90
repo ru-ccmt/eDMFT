@@ -167,7 +167,7 @@ SUBROUTINE ATPARN(RRAD1,RADE1,RRAD2,RADE2,RADP1,RADPE1,RADP2,RADPE2, &
   bp1lo(1:nrad,1:nloat,0:lomax)=0.0d0
   plo(:,:)  = 0.d0
   dplo(:,:) = 0.d0
-  DO l=0,lomax 
+  DO l=0,min(lomax,lmax2) 
      DO jlo=1,ilo(l)
         if (.not.loor(jlo,l)) CYCLE
         DELE=2.0D-3
@@ -232,7 +232,7 @@ SUBROUTINE ATPARN(RRAD1,RADE1,RRAD2,RADE2,RADP1,RADPE1,RADP2,RADPE2, &
      dul_Rmt(1,l) = DP(l)
      dul_Rmt(2,l) = DPE(l)
   enddo
-  do l=0,lomax
+  do l=0,min(lomax,lmax2)
      DO jlo=1,ilo(l)
         ul_Rmt(2+jlo,l) = PLO(jlo,l)
         dul_Rmt(2+jlo,l) = DPLO(jlo,l)
@@ -246,7 +246,7 @@ SUBROUTINE ATPARN(RRAD1,RADE1,RRAD2,RADE2,RADP1,RADPE1,RADP2,RADPE2, &
      ri_mat(2,1,l)=0.0    ! <u|udot>
      ri_mat(2,2,l)=pei(l) ! <udot|udot>
   enddo
-  do l=0,lomax
+  do l=0,min(lomax,lmax2)
      DO jlo=1,ilo(l)
         ri_mat(1,2+jlo,l) = pi12lo(jlo,l)  ! <u | u_lo>
         ri_mat(2+jlo,1,l) = pi12lo(jlo,l)  ! <u_lo | u>
@@ -330,7 +330,7 @@ subroutine get_ilo(e_store,elo_store,jatom,mult,nat,lmax2,lomax,nloat, el,elo,lo
   ENDDO
 
   ilo(0:lmax2)=0 ! Which l has localized orbital?
-  DO l=0,lomax
+  DO l=0,min(lomax,lmax2)
      DO k=1,nloat
         loor(k,l) = .FALSE.
         rlo(k,l)  = .FALSE.

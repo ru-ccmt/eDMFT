@@ -39,6 +39,7 @@ import tempfile
 import time
 import uuid
 
+FIXED_INPUT_STRESS = {"STR", "STRF"}
 ALIASES = {"STRT": "STR", "STRFT": "STRF", "FORT": "FOR", "PRES": "TOT"}
 SOLVER_KEYS = {
     "backend",
@@ -76,7 +77,6 @@ SNAPSHOT_SUFFIXES = {
     ".in2",
     ".in2c",
     ".inc",
-    ".inm",
     ".klist",
     ".kgen",
     ".rotlm",
@@ -178,7 +178,7 @@ def request(case, definition="dmft2.def", config_path=None, disabled=False, *, f
         raise ValueError(f"unknown response settings: {sorted(unknown)}")
     if type(config.get("keep_temporary_files", False)) is not bool:
         raise ValueError("response keep_temporary_files must be true or false")
-    enabled = config.get("enabled", mode in ALIASES)
+    enabled = config.get("enabled", mode in ALIASES or mode in FIXED_INPUT_STRESS)
     if not isinstance(enabled, bool):
         raise ValueError("response enabled must be true or false")
     return {
@@ -381,7 +381,7 @@ def preflight(case, req, root, mpi):
         raise ValueError("charge_integration must be native or legacy_spline")
     defs = req["files"]
     so_input = Path(case + ".inso")
-    soc_analytic = (backend == "analytic" and req["mode"] in {"FOR", "FORT", "PRES", "STRT", "STRFT"}
+    soc_analytic = (backend == "analytic" and req["mode"] in {"FOR", "FORT", "PRES", "STR", "STRF", "STRT", "STRFT"}
                     and so_input.is_file() and so_input.stat().st_size > 0)
     pressure = req["mode"] == "PRES"
     if pressure and not soc_analytic:
@@ -467,8 +467,8 @@ def preflight(case, req, root, mpi):
             # number constraint throughout, including an off-neutral reference.
             raise ValueError("displaced STRFT force sources require matching central and derivative "
                              "ensembles; use analytic force sources for separate ensembles")
-    screened_spinor = req["mode"] in {"PRES", "STRT", "STRFT"} or (req["mode"] == "FORT" and not all_forces_fixed)
-    if soc_analytic and screened_spinor:
+    needs_spinor_response = req["mode"] in {"PRES", "STR", "STRF", "STRT", "STRFT"} or (req["mode"] == "FORT" and not all_forces_fixed)
+    if soc_analytic and needs_spinor_response:
         if req["mode"] == "STRFT" and not all_forces_fixed and force_source == "displaced":
             raise ValueError("combined SOC stress and forces require solver.force_source=analytic")
         reason = soc_operator_scope(case, defs)
@@ -584,6 +584,15 @@ def preflight(case, req, root, mpi):
             ),
             "library": "liblapw_response.so",
         }
+        if req["mode"] in FIXED_INPUT_STRESS and not spinor:
+            from dft_field_steps import _band_inputs
+            complex_bands = entries(Path("lapw1.def").read_text())[5].endswith(".in1c")
+            band_solver, reason = _band_inputs(case, complex_bands, None)
+            if reason:
+                raise ValueError(f"cannot select the scalar stress derivative: {reason}")
+            binary = "lapw1c" if complex_bands else "lapw1"
+            names["lapw1_worker"] = binary if band_solver == "dftKS" else binary + "_response"
+            solver = dict(solver, scalar_band_solver=band_solver)
         if direct_soc:
             # The native force already supplied its potential and electronic
             # moments. Neither potential nor core response is used here.
@@ -622,6 +631,7 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
     directly, avoiding recursive x_dmft/run_dmft response execution.
     """
     solver = preflight(case, req, root, mpi)
+    fixed_input = req["mode"] in FIXED_INPUT_STRESS and solver["backend"] == "analytic"
     from stress_response_summary import progress, summary_path
     journal = summary_path(case).resolve()
     if req["mode"] == "STRFT" and solver["physical_policy"]["magnetic"]:
@@ -635,14 +645,8 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
                   (shlex.join(command) if command else "serial"),
                   file=output, flush=True)
             progress(journal, label + " MPI: " + (shlex.join(command) if command else "serial"))
-    base = (
-        Path(req["config"].get("workspace_root", f"{case}.response_runs"))
-        .expanduser()
-        .resolve()
-    )
-    base.mkdir(parents=True, exist_ok=True)
-    work = base / run_id
-    work.mkdir()
+    from response_cleanup import prepare_workspace
+    work = prepare_workspace(case, Path.cwd(), req["config"], run_id)
     progress(journal, "Saving isolated central inputs in " + str(work))
     snapshot = work / "reference"
     snapshot.mkdir()
@@ -651,6 +655,13 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
     soc_forward = solver["backend"] == "native_soc_forward"
     spinor = solver.get("spinor", soc_forward)
     suffixes = SNAPSHOT_SUFFIXES | ({".inso", ".in0abp", ".scfso"} if spinor else set())
+    # The native mixer reads the canonical charge-input path. On a
+    # case-insensitive volume its directory entry can have a capital M.
+    # Stage it under the requested name, independently of atomic controls.
+    mixer_input = case + ".inm"
+    if Path(mixer_input).is_file():
+        shutil.copy2(mixer_input, snapshot / mixer_input)
+        fingerprints[mixer_input] = sha256(snapshot / mixer_input)
     for p in sorted(Path(".").iterdir()):
         if p.is_file() and (
             (p.name.startswith(case + ".") and p.suffix in suffixes)
@@ -677,7 +688,7 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
     ] + ([("lapwso.def", Path("lapwso.def"))] if spinor else []) + ([("dmft2dn.def", Path("dmft2dn.def"))] if solver["physical_policy"]["magnetic"] else []):
         (snapshot / name).write_text(local_definition(source.read_text()))
         fingerprints[name] = sha256(snapshot / name)
-    if spinor and (req["mode"] in {"STRT", "STRFT"} or not solver["all_forces_fixed"]):
+    if spinor and (req["mode"] in {"STR", "STRF", "STRT", "STRFT"} or not solver["all_forces_fixed"]):
         from lapw_soc_rank import parent_ranks
         from wstruct import Struct
         struct = Struct()
@@ -724,17 +735,23 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
         "lapw_screened_state",
         "lapw_geometry_response",
         "lapw_atomic_geometry",
-        "lapw_strain_charge",
+        "dftRho.lapw_strain_charge",
         "lapw_strain_functional",
         "lapw_response_kpool",
         "lapw_response_prepare",
         "lapw_total_stress_driver",
         "lapw_total_stress",
         "lapw_klein_functional",
-        "lapw_density_functional",
+        "dftPot.lapw_density_functional",
         "lapw_energy_response",
         "lapw_radial_energy_policy",
-        "lapw_native_potential_export",
+        "dftPot.lapw_native_potential_export",
+        "dftCore.dft_core_states",
+        "dftCore.lapw_core_io",
+        "dftCore.lapw_core_response",
+        "dftCore.lapw_core_energy",
+        "dftRho.lapw_dft_vector",
+        "lapw_field_io",
         "stress_response_publish",
         "stress_response_summary",
         "dmft2_step",
@@ -742,23 +759,23 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
         "frozen_sigma_screening",
         "wien_response_density",
         "lapw_charge_response",
-        "lapw_hartree_periodic",
-        "lapw_hartree_radial",
-        "lapw_density_response",
+        "dftPot.lapw_hartree_periodic",
+        "dftPot.lapw_hartree_radial",
+        "dftRho.lapw_density_response",
         "stress_response_adjoint",
         "force_response_modes",
         "lapw_atomic_force",
         "lapw_response_scratch",
         "lapw_augmentation_response",
-        "lapw_compact_response",
+        "dftRho.lapw_compact_response",
         "lapw_complement_response",
         "lapw_energy_readout",
         "lapw_nonspherical_response",
         "lapw_physical_potential",
         "lapw_potential_response",
         "lapw_spherical_response",
-        "lapw_strain_field",
-        "lapw_strain_potential",
+        "dftPot.lapw_strain_field",
+        "dftPot.lapw_strain_potential",
         "force_screened_diagnostic",
         "lapw_soc_force_reference",
         "lapw_soc_subspace", "lapw_soc_projector", "lapw_soc_response",
@@ -815,12 +832,14 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             "dmft2_definition": str(snapshot / "dmft2.def"),
             **{k: solver[k] for k in ("lapw0_worker", "lapw1_worker", "lcore_worker") if k in solver},
         }
+        if fixed_input and not spinor:
+            cfg["scalar_band_solver"] = solver["scalar_band_solver"]
         if solver["physical_policy"]["magnetic"]:
             cfg["dmft2dn_definition"] = str(snapshot/"dmft2dn.def")
         if req["mode"] in {"STR", "STRF", "STRT", "STRFT", "PRES"}:
             cfg["stress_ensemble"] = solver["stress_ensemble"]
             central_mu = "number search" if solver["physical_policy"]["fixed_number"] else "supplied EF.dat"
-            progress(journal, f"Central chemical potential: {central_mu}; screened derivative: "
+            progress(journal, f"Central chemical potential: {central_mu}; strain derivative: "
                               + cfg["stress_ensemble"])
         if spinor:
             if captured_soc is not None:
@@ -874,14 +893,16 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
                 commands[1] += ["--kpoint-cache-mb", str(solver["kpoint_cache_mb"])]
             if req["mode"] == "PRES":
                 commands[1].append("--pressure")
-            elif req["mode"] in {"STRT", "STRFT"}:
+            elif req["mode"] in {"STR", "STRF", "STRT", "STRFT"}:
                 commands[1].append("--stress")
                 if analytic_forces:
                     commands[1].append("--atomic-forces")
-            if req["mode"] != "PRES" and solver.get("force_atoms"):
+            if force_ready and solver.get("force_atoms"):
                 commands[1] += ["--force-atoms", *map(str, solver["force_atoms"])]
             if direct_soc:
                 commands[1].append("--soc-operator-only")
+        if fixed_input:
+            commands[1].append("--fixed-input-stress")
         mode_tol = solver.get("frequency_rtol")
         if spinor and solver.get("soc_frequency_rtol") is not None:
             mode_tol = solver["soc_frequency_rtol"]
@@ -907,6 +928,8 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
                            else "Preparing central LAPW0/LAPW1/DMFT2/LCORE exports")
             elif direct_soc:
                 message = "Computing the explicit frozen-radial SOC force"
+            elif fixed_input:
+                message = "Evaluating the ordinary stress at fixed input charge"
             elif req["mode"] == "FORT":
                 message = "Starting shared atomic-force adjoint"
             else:
@@ -944,7 +967,10 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             shutil.copy2(central_dir / "preparation.json", work / "preparation.json")
         if (
             report.get("converged") is not True
-            or (commands and not direct_soc and report.get("adjoint", {}).get("converged") is not True)
+            or (fixed_input and (report.get("stress_approximation") != "fixed-input"
+                                 or report.get("stress_ready") is not True))
+            or (commands and not direct_soc and not fixed_input
+                and report.get("adjoint", {}).get("converged") is not True)
             or (req["mode"] not in {"FOR", "FORT", "PRES"} and report.get("full_tensor_within_symmetry") is not True)
             or (req["mode"] == "PRES" and (
                 report.get("observable") != "screened hydrostatic SOC pressure"
@@ -953,7 +979,7 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             or report.get("diagnostic_only", False)
         ):
             raise RuntimeError(
-                "analytic response did not supply the requested converged adjoint/tensor"
+                f"analytic response did not supply a complete physical result for {req['mode']}"
             )
         force_path = None
         if force_ready:
@@ -983,6 +1009,11 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             force_path = work / "total_force" / "report.json"
             force_path.parent.mkdir()
             atomic_json(force_path, result)
+            if not fixed_by_symmetry and not analytic_forces:
+                # The optional displacement diagnostic also uses this adjoint,
+                # but its forces were assembled after the main report was written.
+                report["derived_force_sha256"] = sha256(force_path)
+                atomic_json(path, report)
             progress(journal, ("Explicit SOC force additions: " if direct_soc else "Screened atomic forces: ") + json.dumps(result["force_mRy_Bohr"]))
         # Only physical parent inputs are checked at SCF assembly. The isolated
         # preparation creates its own DEF files and updates its own EF.dat.
@@ -1005,7 +1036,9 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             "force_report": None if force_path is None else str(force_path),
             "force_report_sha256": None if force_path is None else sha256(force_path),
             "stress_applied": False,
-            "scope": ("hydrostatic SOC pressure in the response report" if req["mode"] == "PRES"
+            **({"stress_approximation": "fixed-input"} if fixed_input else {}),
+            "scope": ("fixed-input analytic stress; pending SCF assembly" if fixed_input
+                      else "hydrostatic SOC pressure in the response report" if req["mode"] == "PRES"
                       else "requested symmetry-preserving frozen-Sigma response; pending SCF assembly"),
         }
     cfg = solver | {
@@ -1124,6 +1157,8 @@ def execute(
             lock = open("." + case + ".dmft2-response.lock", "a+")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             locked = True
+            if req["mode"] in FIXED_INPUT_STRESS and solver_control.get("backend", "analytic") == "analytic":
+                status["stress_approximation"] = "fixed-input"
             begin(case, status)
         if due:
             settings = preflight(case, req, root, mpi)

@@ -3,11 +3,12 @@
 They are copied to the current directory from a source directory, which is the argument.
 """
 import sys
+from pathlib import Path
 import re, os, glob, shutil
 from os.path import getsize
 
 # DFT type quantities (w2k files)
-f0 = ['.struct','.in0','.clmsum','.clmsum_old','.inm','.inM','.clmup','.clmdn']
+f0 = ['.struct','.in0','.clmsum','.clmsum_old','.inm','.inMx','.clmup','.clmdn']
 f1 = ['.in1','.in1c','.klist','.inso','.in2c']
 f2 = ['.in2','.kgen']
 fc = ['.inc','.scf2','.incup','.incdn']
@@ -67,10 +68,17 @@ wc = [case+x for x in fc]
 
 if opt in ['-l', '-a']:
     for f in w0+w1+w2+wc:
-        fle = glob.glob(cpdr+'/'+f)
-        if fle:
-            print('Copying ... ', fle[0])
-            shutil.copy2(fle[0], '.')
+        source = Path(cpdr) / f
+        if f == case+'.inMx' and not source.exists():
+            # Older Linux cases have two distinct files. On a Mac the
+            # legacy spelling can open the charge mixer input a second time.
+            legacy = Path(cpdr) / (case+'.inM')
+            charge = Path(cpdr) / (case+'.inm')
+            if legacy.is_file() and not (charge.exists() and legacy.samefile(charge)):
+                source = legacy
+        if source.is_file():
+            print('Copying ... ', source, 'to', f)
+            shutil.copy2(source, f)
             
 
 d1_ = [case+x for x in d1]

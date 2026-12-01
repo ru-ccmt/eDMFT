@@ -6,10 +6,10 @@ import tempfile, unittest
 import numpy as np
 from lapw_total_stress import invariant_strains, stress_from_contractions
 from lapw_lattice import NativeLattice
-from lapw_strain_field import symmetric_strain_potential
-from lapw_hydrostatic_potential import hydrostatic_explicit_potential
+from dftPot.lapw_strain_field import symmetric_strain_potential
+from dftPot.lapw_hydrostatic_potential import hydrostatic_explicit_potential
 from lapw_potential_core_state import save_potential_core_state
-from lapw_xc_response import InterstitialXCResponse
+from dftPot.lapw_xc_response import InterstitialXCResponse
 from test_lapw_potential_core_state import inputs
 
 

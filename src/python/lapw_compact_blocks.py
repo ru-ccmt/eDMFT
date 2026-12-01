@@ -7,7 +7,7 @@ NOT use this factor of two. These helpers also accept ordinary square matrices.
 """
 
 import numpy as np
-from lapw_density_response import checked, herm
+from lapw_array_utils import checked, herm
 
 
 def checked_columns(value, size, name):

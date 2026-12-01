@@ -3,7 +3,7 @@
 import unittest
 import numpy as np
 from numpy.polynomial.legendre import leggauss
-from lapw_density_response import (
+from dftRho.lapw_density_response import (
     MuffinTinDensity,
     MuffinTinDensitySum,
     SpatialValenceDensity,

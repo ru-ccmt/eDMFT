@@ -9,7 +9,7 @@ Npw-by-Npw matrix is built inside a forward or reverse response action.
 import numpy as np
 from scipy.special import eval_legendre
 from lapw_response_scratch import StoredMatrix
-from lapw_density_response import checked, herm
+from lapw_array_utils import checked, herm
 from lapw_response_assembly import NativeBandProjection
 from lapw_compact_blocks import (
     checked_columns,

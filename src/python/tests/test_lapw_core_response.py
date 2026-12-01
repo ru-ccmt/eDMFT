@@ -3,7 +3,7 @@
 import numpy as np
 import unittest
 import functools
-from lapw_core_response import (
+from dftCore.lapw_core_response import (
     CorePotentialExtension,
     MatchedCoreState,
     AtomCoreResponse,

@@ -22,7 +22,7 @@
 +                             g2_angular_enabled,g2_trace_enabled, &
 +                             g2_diag_enabled,g2_mode_set, &
 +                             rmt_shape_enabled,rela_apply,rela_diag
-+    character(len=32)     :: stress_debug_env,g2_match_env,g2_diag_env, &
++    character(len=32)     :: stress_debug_env,g2_diag_env, &
 +                             g2_mode_env,rmt_shape_env
 +    character(len=32)     :: rela_mode_env
  !     real*8, intent(inout) :: in_stress(1:3,1:3)
@@ -81,7 +81,7 @@
      con_fac          = 147105.164057
  
      ! Enable detailed component output only for explicit diagnostics.
-@@ -45,6 +81,123 @@
+@@ -45,6 +81,109 @@
      stress_debug = stress_debug_status.eq.0 .and. &
                     len_trim(stress_debug_env).gt.0 .and. &
                     trim(stress_debug_env).ne.'0'
@@ -95,10 +95,7 @@
 +    g2_match_enabled = .false.
 +    g2_radial_enabled = .false.
 +    g2_angular_enabled = .false.
-+    ! TRACE is the validated production default.  It changes only the
-+    ! hydrostatic invariant; the unvalidated deviatoric G2 tensor remains
-+    ! excluded.  WIEN_STRESS_G2_MODE=NONE restores historical behavior.
-+    g2_trace_enabled = .true.
++    g2_trace_enabled = .false.
 +    g2_mode_env = ''
 +    call get_environment_variable('WIEN_STRESS_G2_MODE',g2_mode_env, &
 +                                  status=stress_debug_status)
@@ -119,7 +116,6 @@
 +          ! Only the hydrostatic invariant of the missing nonspherical
 +          ! Eq. (G2) terms is used.  The radial trace has an independent
 +          ! one-Gaunt check and the angular trace vanishes analytically.
-+          ! The unvalidated deviatoric tensor remains excluded.
 +          g2_trace_enabled = .true.
 +       case('AFFINE','affine','FULL','full')
 +          g2_trace_enabled = .false.
@@ -130,22 +126,12 @@
 +          g2_trace_enabled = .false.
 +       case default
 +          write(6,*) 'Unknown WIEN_STRESS_G2_MODE: ',trim(g2_mode_env)
-+          stop 'WIEN_STRESS_G2_MODE must be NONE, MATCH, RADIAL, ANGULAR, TRACE, or AFFINE'
++          stop 'WIEN_STRESS_G2_MODE must be NONE, MATCH, RADIAL, ANGULAR, TRACE, or FULL'
 +       end select
 +    else
-+       ! Compatibility with the first diagnostic implementation.  Despite
-+       ! its historical name, WIEN_STRESS_G2_MATCH enabled all three terms.
-+       g2_match_env = ''
-+       call get_environment_variable('WIEN_STRESS_G2_MATCH',g2_match_env, &
-+                                     status=stress_debug_status)
-+       if(stress_debug_status.eq.0 .and. &
-+          len_trim(g2_match_env).gt.0 .and. &
-+          trim(g2_match_env).ne.'0') then
-+          g2_trace_enabled = .false.
-+          g2_match_enabled = .true.
-+          g2_radial_enabled = .true.
-+          g2_angular_enabled = .true.
-+       endif
++       g2_match_enabled=.true.
++       g2_radial_enabled=.true.
++       g2_angular_enabled=.true.
 +    endif
 +    g2_diag_env = ''
 +    call get_environment_variable('WIEN_STRESS_G2_DIAG',g2_diag_env, &
@@ -205,7 +191,7 @@
              
      IF(LATTIC(1:1) .EQ. 'H') THEN
        BR4(1,1)=SQRT(3.d0)/2.d0                                              
-@@ -134,6 +287,51 @@
+@@ -134,6 +273,51 @@
         buf_prod2(:,:,i) = matmul(buf_prod1(:,:,i),sym_struct(:,:,i))
                
         val_corr_fn(:,:) = val_corr_fn(:,:) + buf_prod2(:,:,i)
@@ -257,7 +243,7 @@
         
         !=======for kinetic energy stress inside an atomic sphere             
  !      buf_prod1(:,:,i) = matmul(transpose(sym_struct(:,:,i)),kin_rmt(:,:) )
-@@ -141,6 +339,16 @@
+@@ -141,6 +325,16 @@
         buf_prod2(:,:,i) = matmul(buf_prod1(:,:,i),sym_struct(:,:,i))
                       
         kin_rmt_fn(:,:) = kin_rmt_fn(:,:) + buf_prod2(:,:,i)
@@ -274,7 +260,7 @@
         
         !=======kinetic energy stress in the interstitial region                
  !      buf_prod1(:,:,i) = matmul(transpose(sym_struct(:,:,i)),kin_int(:,:) )
-@@ -162,14 +370,41 @@
+@@ -162,14 +356,41 @@
           buf_prod2(:,:,i) = matmul(buf_prod1(:,:,i),sym_struct(:,:,i))
         
         rela_corr_fn(:,:) = rela_corr_fn(:,:) + buf_prod2(:,:,i)
@@ -316,7 +302,7 @@
          
  !         in_stress = buf_out / iord
          
-@@ -235,6 +470,45 @@
+@@ -235,6 +456,45 @@
        WRITE(21,*) '==============TOTAL STRESS FOR VALENCES ELECTRONS================='
        fin_val_str(:,:) = val_corr_fn(:,:)+kin_rmt_fn(:,:)+ &
                            kin_int_fn(:,:)+kin_rmt_apw_fn(:,:)      
@@ -362,7 +348,7 @@
        if(stress_debug) then
           do alpha = 1,3
              do beta = 1,3
-@@ -244,6 +518,56 @@
+@@ -244,6 +504,56 @@
                      kin_int_fn(alpha,beta)/vol, &
                      kin_rmt_apw_fn(alpha,beta)/vol, &
                      fin_val_str(alpha,beta)/vol
@@ -419,7 +405,7 @@
              enddo
           enddo
        endif
-@@ -274,6 +598,13 @@
+@@ -274,6 +584,13 @@
  112   FORMAT(3(3ES19.12,/))
  2225  FORMAT(':STR_VAL',i3.3,':',2x,3f20.12)
  2226  FORMAT(':DBG_STR_VAL:',2I3,5(1X,ES23.15))

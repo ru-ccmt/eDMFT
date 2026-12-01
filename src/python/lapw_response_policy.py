@@ -67,6 +67,19 @@ def literal_parameters(path):
     return out
 
 
+def inm_charge_policy(path):
+    """Return the compensating background and the charge-normalization switch."""
+    line = Path(path).read_text().splitlines()[0]
+    # WIEN MIXER reads an A5 method, then list-directed fields. A moving
+    # method can occupy all five columns, e.g. 'MSR1a0.0 NO'.
+    fields = line.split()[1:]
+    if len(fields) < 2 or fields[1].upper() not in ('YES', 'NO'):
+        fields = line.lstrip()[5:].split()
+    if len(fields) < 2 or fields[1].upper() not in ('YES', 'NO'):
+        raise ValueError(f'explicit INM YES/NO normalization required in {path}')
+    return float(fields[0]), fields[1].upper() == 'YES'
+
+
 def detect_policy(directory, case, *, control=None, override=None, electronic_model="dmft", native_soc=False):
     """Detect the second DMFT branch; it does not imply a spin-polarized KS map."""
     directory = Path(directory)
@@ -106,12 +119,9 @@ def detect_policy(directory, case, *, control=None, override=None, electronic_mo
         raise ValueError('Ferro=True requires the second DMFT channel')
     if electronic_model == 'dft' and (ferro or not fixed):
         raise ValueError('Mermin DFT response requires a nonmagnetic fixed-N ensemble')
-    fields = (directory/(case+'.inm')).read_text().splitlines()[0].split()
-    if len(fields) < 3 or fields[2].upper() not in ('YES', 'NO'):
-        raise ValueError('explicit INM YES/NO normalization required')
-    if float(fields[1]) != 0:
+    background, normalize = inm_charge_policy(directory/(case+'.inm'))
+    if background != 0:
         raise NotImplementedError('charged-background INM policy requires a separate response')
-    normalize = fields[2].upper() == 'YES'
     if 'magnetic' in override and override['magnetic'] != magnetic:
         raise ValueError('recorded spin policy disagrees with case.indmfldn')
     if 'normalization_enabled' in override and override['normalization_enabled'] != normalize:

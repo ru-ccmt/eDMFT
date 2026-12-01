@@ -5,8 +5,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
+import struct
 import numpy as np
-from lapw_valence_state import load_native_valence_state, _prepare_snapshot
+from lapw_valence_state import load_native_valence_state, _lapw2_density_lmax, _prepare_snapshot, scalar_angular_cutoffs
+from frozen_sigma_response import Metadata
 from lapw_potential_core_state import fingerprint_files
 from test_frozen_sigma_tangent import complex_model
 
@@ -35,6 +37,59 @@ class ValenceStateTests(unittest.TestCase):
         for name in names:
             (path / name).write_bytes(b"policy-test placeholder")
         return {name: path / name for name in names}
+
+    def test_scalar_cutoffs_use_active_input_within_vector_capacity(self):
+        headers = [np.zeros(13), np.zeros(13)]
+        with TemporaryDirectory() as d:
+            for suffix, dftks in [(".in1", False), (".in1c", True)]:
+                path = Path(d) / ("case" + suffix)
+                for requested, expected in [(6, 6), (8, 8), (10, 10), (12, 12), (20, 12), (0, 12), (-1, 12)]:
+                    with self.subTest(suffix=suffix, requested=requested):
+                        path.write_text(f"WFFIL\n 7.0 {requested} 4\n")
+                        self.assertEqual(scalar_angular_cutoffs(path, headers, dftks=dftks), (expected, 4))
+                path.write_text("WFFIL\n 7.0 20 6\n")
+                self.assertEqual(scalar_angular_cutoffs(path, [np.zeros(11)], dftks=dftks),
+                                 (10, 4 if dftks else 6))
+            with self.assertRaisesRegex(ValueError, "radial energy headers"):
+                scalar_angular_cutoffs(path, [np.zeros(13), np.zeros(9)], dftks=True)
+            path.write_text("WFFIL\n 7.0 6 0\n")
+            self.assertEqual(scalar_angular_cutoffs(path, headers, dftks=True), (6, 2))
+            with self.assertRaisesRegex(ValueError, "nonspherical"):
+                scalar_angular_cutoffs(path, headers, dftks=False)
+
+    def test_frozen_density_cutoff_metadata(self):
+        # Minimal scalar impurity, one orbital and frequency. All Fortran
+        # arrays are one element, including the two symmetrizer matrices.
+        with TemporaryDirectory() as d:
+            path = Path(d) / "response.meta"
+            for version, cutoff in [(2, 8), (3, 6), (3, 8), (3, 10), (3, 12)]:
+                with self.subTest(version=version, cutoff=cutoff):
+                    payload = (b"EDMRSP01" + struct.pack("<6i", version, 1, 1, 1, 1, 1)
+                               + struct.pack("<4d", 0.0, 0.1, 0.3, 1.0)
+                               + struct.pack("<5i", 1, 1, 1, 1, 1) + bytes(5 * 16))
+                    path.write_bytes(payload + (struct.pack("<i", cutoff) if version == 3 else b""))
+                    self.assertEqual(Metadata.read(path).density_lmax, cutoff)
+            path.write_bytes(payload)
+            with self.assertRaisesRegex(ValueError, "truncated metadata"):
+                Metadata.read(path)
+            path.write_bytes(payload + struct.pack("<i", -1))
+            with self.assertRaisesRegex(ValueError, "negative density angular cutoff"):
+                Metadata.read(path)
+            path.write_bytes(payload + struct.pack("<2i", 12, 42))
+            with self.assertRaisesRegex(ValueError, "trailing metadata"):
+                Metadata.read(path)
+
+    def test_external_lapw2_cap_from_native_diagnostic(self):
+        with TemporaryDirectory() as d:
+            scf2 = Path(d) / "case.scf2"
+            self.assertEqual(_lapw2_density_lmax(scf2, 12), 12)
+            scf2.write_text(":FER  : F E R M I - ENERGY= 0.12\n")
+            self.assertEqual(_lapw2_density_lmax(scf2, 6), 6)
+            scf2.write_text(":WARN    LMAX2 too small in lapw2 as compared to lapw1. "
+                            "Recompile with larger LMAX2 in module.F. LMAX2N truncated to 10\n")
+            self.assertEqual(_lapw2_density_lmax(scf2, 12), 10)
+            with self.assertRaisesRegex(ValueError, "inconsistent LAPW2"):
+                _lapw2_density_lmax(scf2, 6)
 
     def test_centered_monoclinic_vector_k_header(self):
         from lapw_native_snapshot import vector_k_from_matrix_header

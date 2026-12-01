@@ -25,10 +25,10 @@ import sys
 import numpy as np
 from lapw_valence_state import load_native_valence_state
 from lapw_potential_core_state import load_potential_core_state, fingerprint_files
-from lapw_native_potential_export import prepare_native_potential_core
+from dftPot.lapw_native_potential_export import prepare_native_potential_core
 from lapw_screened_state import NativeScreenedState
 from lapw_total_stress import PreparedTotalStress
-from lapw_strain_charge import PreparedChargeSourceContraction
+from dftRho.lapw_strain_charge import PreparedChargeSourceContraction
 from wien_response_density import Density
 
 
@@ -119,6 +119,7 @@ def run_prepared(
     basis_cache_mb=128.0,
     disk_matching=False,
     full_sources=False,
+    fixed_input=False,
     adjoint_only=False,
     atomic_forces=False,
     force_atoms=None,
@@ -155,6 +156,9 @@ def run_prepared(
     # response. Retain that interpretation for reproducible diagnostic replay.
     override = dict(preparation.get("response_policy", preparation.get("physical_policy", {})))
     electronic_model = preparation.get("electronic_model", "dmft")
+    if fixed_input and (atomic_forces or adjoint_only or full_sources
+                        or diagnostic_gap_cutoff is not None):
+        raise ValueError("fixed-input mode computes ordinary stress only; the density step supplies ordinary forces")
     if ensemble not in ("auto", "fixed-n", "fixed-mu"):
         raise ValueError("invalid electronic ensemble")
     if ensemble != "auto":
@@ -165,12 +169,17 @@ def run_prepared(
         for name in ["struct", "clmsum", "in0", "vsp", "inc"]
     }
     expected = parallel.root_call(lambda: fingerprint_files(files))
+    if fixed_input and electronic_model == 'dft' and 'ordinary_dft_fft' in preparation:
+        from dftRho.dft_ordinary_stress import run_ordinary
+        return run_ordinary(snapshot, case, output, library, parallel, progress,
+                            preparation['ordinary_dft_fft'], expected, policy,
+                            fixed_point_tolerance, start)
     if potential_core is None:
         potential_core = output / "potential_core.npz"
         parallel.root_call(
             lambda: prepare_native_potential_core(snapshot, case, potential_core, prepare=False)
         )
-    pc = load_potential_core_state(potential_core, expected_fingerprints=expected)
+    pc = load_potential_core_state(potential_core, expected_fingerprints=expected, parallel=parallel)
     import re
 
     unit5 = re.search(
@@ -186,7 +195,8 @@ def run_prepared(
     with ExitStack() as stack:
         branches = [stack.enter_context(load_native_valence_state(
             snapshot, case, complex_vectors=complex_vectors, energy_policy="fixed",
-            matrix_quadrature="wien2k24", library=library, parallel=parallel,
+            matrix_quadrature=preparation.get("matrix_quadrature", "wien2k24"),
+            library=library, parallel=parallel,
             cache_mb=cache_mb, basis_cache_mb=basis_cache_mb, disk_matching=disk_matching, spin_channel=channel,
             diagnostic_gap_cutoff=diagnostic_gap_cutoff,
             electronic_model=electronic_model,
@@ -221,55 +231,57 @@ def run_prepared(
             library=library,
             fixed_point_tolerance=fixed_point_tolerance,
             diagnostic=diagnostic_gap_cutoff is not None,
+            fixed_input_only=fixed_input,
             warning=lambda message: progress("WARNING: " + message),
             progress=lambda i, x: progress(
                 f"Prepared radial energy search {i+1}: atom {x['atom']+1}, l={x['l']}"
             ),
         )
         timings["prepare_functional_search_seconds"] = time.perf_counter() - t
-        # Profiling is development-only and default-off. It measures a warm
-        # action, not context construction or six repeated adjoint solves.
-        from stress_response_adjoint import PairedOperator, ScreenedResponse
-
-        operator = total.energy.jacobian
         action_times = []
-
-        def transpose(x):
-            before = time.perf_counter()
-            if os.environ.get("EDMFT_RESPONSE_PROFILE") and len(action_times) == 1:
-                import cProfile
-
-                profile = cProfile.Profile()
-                answer = profile.runcall(operator.rmatvec, x)
-                profile.dump_stats(
-                    str(
-                        output
-                        / (
-                            "adjoint_action.prof"
-                            if parallel.size == 1
-                            else f"adjoint_action.rank{parallel.rank}.prof"
-                        )
-                    )
-                )
-            else:
-                answer = operator.rmatvec(x)
-            action_times.append(time.perf_counter() - before)
-            return answer
-
-        timed_jacobian = PairedOperator(
-            operator.input_size,
-            operator.output_size,
-            operator.matvec,
-            transpose,
-            "timed total adjoint",
-        )
-        total.energy.screened = ScreenedResponse(
-            timed_jacobian, progress=progress if parallel.root else None
-        )
         solved = None
         frequency_stats = None
         readout = None
-        if not full_sources:
+        if not fixed_input:
+            # Profiling is development-only and default-off. It measures a warm
+            # action, not context construction or six repeated adjoint solves.
+            from stress_response_adjoint import PairedOperator, ScreenedResponse
+
+            operator = total.energy.jacobian
+
+            def transpose(x):
+                before = time.perf_counter()
+                if os.environ.get("EDMFT_RESPONSE_PROFILE") and len(action_times) == 1:
+                    import cProfile
+
+                    profile = cProfile.Profile()
+                    answer = profile.runcall(operator.rmatvec, x)
+                    profile.dump_stats(
+                        str(
+                            output
+                            / (
+                                "adjoint_action.prof"
+                                if parallel.size == 1
+                                else f"adjoint_action.rank{parallel.rank}.prof"
+                            )
+                        )
+                    )
+                else:
+                    answer = operator.rmatvec(x)
+                action_times.append(time.perf_counter() - before)
+                return answer
+
+            timed_jacobian = PairedOperator(
+                operator.input_size,
+                operator.output_size,
+                operator.matvec,
+                transpose,
+                "timed total adjoint",
+            )
+            total.energy.screened = ScreenedResponse(
+                timed_jacobian, progress=progress if parallel.root else None
+            )
+        if not full_sources and not fixed_input:
             t = time.perf_counter()
             progress("Solving one shared screened adjoint" if adjoint_only
                      else "Solving one screened adjoint for all strain directions")
@@ -284,7 +296,7 @@ def run_prepared(
                 total.energy.screened, total.energy.charge_gradient, branches,
                 parallel, cache_mb, frequency_rtol, progress, initial=initial)
             if seed is not None:
-                parallel.root_call(lambda: seed.save(os.environ["EDMFT_RELAX_BLOCK"], solved[0]))
+                parallel.root_call(lambda: seed.stage(os.environ["EDMFT_RELAX_BLOCK"], solved[0]))
             timings["adjoint_solve_seconds"] = time.perf_counter() - t
             progress("Adjoint converged; preparing shared source readout")
             t = time.perf_counter()
@@ -302,7 +314,7 @@ def run_prepared(
             t = time.perf_counter()
             atomic_report = atomic_force_report(total, readout, force_atoms, progress)
             timings["atomic_sources_seconds"] = time.perf_counter() - t
-        for i, e in enumerate([] if adjoint_only else total.strains):
+        for i, e in enumerate([] if adjoint_only or fixed_input else total.strains):
             progress(f"Preparing strain source {i+1}/{len(total.strains)}")
             t = time.perf_counter()
             x = total.prepare_source(e, readout=readout)
@@ -331,12 +343,17 @@ def run_prepared(
                     geometry=x.geometry,
                 )
             progress(f"Prepared strain source {i+1}/{len(total.strains)}")
-        if adjoint_only:
+        if fixed_input:
+            t = time.perf_counter()
+            report = total.fixed_input_stress(progress)
+            timings["fixed_input_sources_seconds"] = time.perf_counter() - t
+        elif adjoint_only:
             if solved is None or not solved[1].get("converged"):
                 raise RuntimeError("atomic-force adjoint did not converge")
             lam, solver_report = solved
             report = dict(
-                observable="complete native frozen-Sigma Klein tangent",
+                observable=("Mermin DFT atomic-force adjoint" if electronic_model == "dft"
+                            else "complete native frozen-Sigma Klein tangent"),
                 adjoint=solver_report,
                 central=state.metadata,
                 search_details=total.energy.details,
@@ -351,13 +368,14 @@ def run_prepared(
             progress("Combining explicit and induced derivatives into the complete tensor")
             sigma, lam, report = total.contract(sources, solved_adjoint=solved)
         timings["adjoint_action_seconds"] = action_times
-        parallel.root_call(
-            lambda: np.savez_compressed(
-                output / "adjoint.npz",
-                adjoint=lam,
-                charge_gradient=total.energy.charge_gradient,
+        if not fixed_input:
+            parallel.root_call(
+                lambda: np.savez_compressed(
+                    output / "adjoint.npz",
+                    adjoint=lam,
+                    charge_gradient=total.energy.charge_gradient,
+                )
             )
-        )
         if parallel.root_call(lambda: fingerprint_files(files)) != expected:
             raise RuntimeError("central snapshot changed during response")
         if parallel.fingerprints(v.fingerprint_paths) != v.fingerprints:
@@ -457,6 +475,8 @@ def main():
         action="store_true",
         help="diagnostic: retain local band-geometry arrays (large)",
     )
+    p.add_argument("--fixed-input-stress", action="store_true",
+                   help="ordinary DFT/eDMFT stress at fixed material density and IN1 EF; skip the adjoint")
     p.add_argument("--ensemble", choices=["auto", "fixed-n", "fixed-mu"], default="auto",
                    help="auto uses preparation provenance; override for legacy exports")
     p.add_argument("--diagnostic-gap-cutoff", type=float,
@@ -481,7 +501,7 @@ def main():
         parallel=parallel,
         cache_mb=a.cache_mb,
         basis_cache_mb=a.basis_cache_mb, disk_matching=a.disk_matching,
-        full_sources=a.full_sources,
+        full_sources=a.full_sources, fixed_input=a.fixed_input_stress,
         adjoint_only=a.adjoint_only,
         atomic_forces=a.atomic_forces,
         force_atoms=a.force_atoms,

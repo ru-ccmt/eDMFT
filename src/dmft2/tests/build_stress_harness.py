@@ -25,7 +25,7 @@ module dmft_stress
 real*8 :: stress_norm_response_sign=1d0
 end module
 module param
-integer,parameter :: lmax2n=8
+integer :: lmax2=8
 end module
 module defs
 complex*16,parameter :: zeroc=(0d0,0d0)

@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from response_parallel import ResponseParallel, SERIAL
 from stress_response_adjoint import PairedOperator
-from lapw_strain_charge import PreparedChargeSourceContraction
+from dftRho.lapw_strain_charge import PreparedChargeSourceContraction
 
 
 class ParallelTests(unittest.TestCase):
@@ -67,7 +67,7 @@ class ParallelTests(unittest.TestCase):
         # this test verifies that its contribution is added once, outside N.
         offset = rng.normal(size=5)
         with patch(
-            "lapw_strain_charge.material_source_from_raw", return_value=(offset, {})
+            "dftRho.lapw_strain_charge.material_source_from_raw", return_value=(offset, {})
         ):
             for unused in range(6):
                 b = rng.normal(size=7)

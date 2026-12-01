@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 from scipy.special import spherical_jn
 from lapw_scipy_compat import sph_harm_y
-from lapw_hartree_periodic import (
+from dftPot.lapw_hartree_periodic import (
     native_charge_weights,
     native_local_axes,
     NativeStarTable,

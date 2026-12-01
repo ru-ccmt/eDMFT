@@ -5,8 +5,8 @@ Every Fortran file is recognized by its complete SHA-256 digest. We assemble
 and verify the entire prospective result in a temporary directory before any
 WIENROOT file is changed. This also supports mixtures of the documented old
 releases/supplements: all paths must independently have a known provenance.
-Makefiles are deliberately not hash-pinned to a compiler installation. Only
-two object-list tokens are inserted, with all other bytes preserved.
+Makefiles are deliberately not hash-pinned to a compiler installation. Only the required
+object-list entries and module dependencies are added.
 """
 from __future__ import annotations
 
@@ -73,6 +73,20 @@ def verify_integrity():
 
 
 def add_object(data, rule):
+    """Install this component's object lists and Fortran module dependencies."""
+    data = insert_object(data, rule)
+    for extra in rule.get('extra_objects', []):
+        data = insert_object(data, dict(extra, path=rule['path']))
+    for line in rule.get('dependencies', []):
+        record = line.encode('ascii')
+        if record not in data.splitlines():
+            if data and not data.endswith(b'\n'):
+                data += b'\n'
+            data += record + b'\n'
+    return data
+
+
+def insert_object(data, rule):
     """Modify exactly one OBJS assignment, never compiler/library settings.
 
     A matching token in a comment or a dependency rule is insufficient. The
@@ -145,6 +159,8 @@ def prepare(root, registry, with_fftw=False):
     for rule in registry['makefiles']:
         path = root / safe_relative(rule['path'])
         before = read_regular(path)
+        if before is None and rule.get("optional"):
+            continue
         if before is None:
             raise BundleError(f"missing build file: {path}; use a full WIEN2k source tree")
         after = add_object(before, rule)
@@ -155,33 +171,37 @@ def prepare(root, registry, with_fftw=False):
 
 
 def prepare_driver(root, variants):
-    """Patch the active driver, or the script template in an unpacked source tree."""
-    relative = 'run_lapw'
-    active = root / relative
+    """Patch each installed driver and its distribution template when present."""
+    active = root / 'run_lapw'
     template = root / 'SRC/run_lapw'
-    if active.is_symlink():
-        if active.resolve() != template.resolve() or not template.is_file():
-            raise BundleError(f'unsupported run_lapw symlink: {active}')
-        relative = 'SRC/run_lapw'
-    elif not active.exists():
-        relative = 'SRC/run_lapw'
-    before = read_regular(root / relative)
-    if before is None:
+    if active.is_symlink() and (active.resolve() != template.resolve() or not template.is_file()):
+        raise BundleError(f'unsupported run_lapw symlink: {active}')
+    scripts = [p for p in (active, template) if p.is_file() and not p.is_symlink()]
+    if not scripts:
         raise BundleError('--with-run-lapw requires run_lapw or SRC/run_lapw')
-    digest = sha(before)
-    if any(digest == v['target_sha256'] for v in variants):
-        return []
-    for v in variants:
-        if digest == v['sha256']:
-            with tempfile.TemporaryDirectory(prefix='wien-driver-') as temp:
-                path = Path(temp) / 'run_lapw'
-                path.write_bytes(before)
-                apply_diff(path.parent, v['patch'])
-                after = path.read_bytes()
-            if sha(after) != v['target_sha256']:
-                raise BundleError(f'unexpected patched {relative} digest')
-            return [dict(path=relative, before=before, after=after, **{'from': [v['label']]})]
-    raise BundleError(f'unknown {relative} (sha256={digest}); preserve site edits and review the driver patch')
+    plan = []
+    for script in scripts:
+        relative = str(script.relative_to(root))
+        before = read_regular(script)
+        digest = sha(before)
+        if any(digest == v['target_sha256'] for v in variants):
+            continue
+        variant = next((v for v in variants if digest in (v['sha256'], v['pre_screened_sha256'])), None)
+        if variant is None:
+            raise BundleError(f'unknown {relative} (sha256={digest}); preserve site edits and review the driver patch')
+        with tempfile.TemporaryDirectory(prefix='wien-driver-') as temp:
+            path = Path(temp) / 'run_lapw'
+            path.write_bytes(before)
+            if digest == variant['sha256']:
+                apply_diff(path.parent, variant['patch'])
+            if sha(path.read_bytes()) != variant['pre_screened_sha256']:
+                raise BundleError(f'unexpected baseline for screened {relative}')
+            apply_diff(path.parent, variant['screened_patch'])
+            after = path.read_bytes()
+        if sha(after) != variant['target_sha256']:
+            raise BundleError(f'unexpected patched {relative} digest')
+        plan.append(dict(path=relative, before=before, after=after, **{'from': [variant['label']]}))
+    return plan
 
 
 def apply_diff(directory, relative):
@@ -303,15 +323,20 @@ def install(root, plan):
     return backup
 
 
-def build(root, with_fftw, with_lapw0_mpi=False):
+def build(root, with_fftw, with_lapw0_mpi=False, with_lapw2_mpi=False):
     # Serial make avoids upstream incomplete module dependencies; this is
     # independent of MPI execution of the resulting programs.
     steps = [('SRC_lapw0', []), ('SRC_lapw1', ['real']), ('SRC_lapw1', ['complex']),
              ('SRC_lcore', []), ('SRC_mixer', []), ('SRC_lapw2', ['real']), ('SRC_lapw2', ['complex'])]
     if with_lapw0_mpi:
         steps.insert(1, ('SRC_lapw0', ['para']))
+    if with_lapw2_mpi:
+        steps += [('SRC_lapw2', ['rp']), ('SRC_lapw2', ['cp'])]
     if with_fftw:
         steps += [('SRC_3ddens', []), ('SRC_hf', ['real']), ('SRC_hf', ['complex'])]
+    for component in ('SRC_mini', 'SRC_pairhess', 'SRC_IRelast'):
+        if (root/component/'Makefile').is_file():
+            steps.append((component, ['DESTDIR=./']))
     for component, targets in steps:
         subprocess.run(['make', '-j1', '-C', str(root / component), *targets], check=True)
 
@@ -328,6 +353,7 @@ def main():
     parser.add_argument('--with-debug', action='store_true', help='compatibility option; dormant diagnostics are included')
     parser.add_argument('--with-fftw-compat', action='store_true', help='also patch optional 3ddens/HF FFTW C interfaces')
     parser.add_argument('--with-lapw0-mpi', action='store_true', help='also build/install lapw0_mpi with the configured MPI compiler')
+    parser.add_argument('--with-lapw2-mpi', action='store_true', help='also build/install real and complex MPI LAPW2 with the site MPI settings')
     parser.add_argument('--build', action='store_true', help='build affected programs with existing site settings')
     parser.add_argument('--install', action='store_true', help='build and install executables into WIENROOT')
     parser.add_argument('--install-helpers', type=Path, metavar='DIR')
@@ -344,12 +370,23 @@ def main():
     for extra in [registry['response_workers'], *registry['run_lapw']]:
         if extra['patch'] not in checked:
             raise BundleError('driver or response-worker patch missing from integrity manifest')
+    for variant in registry['run_lapw']:
+        if variant['screened_patch'] not in checked:
+            raise BundleError('screened driver patch missing from integrity manifest')
     root = options.wienroot.expanduser().resolve()
     if not root.is_dir():
         raise BundleError(f'not a source directory: {root}')
     plan = prepare(root, registry, options.with_fftw_compat)
     if options.with_run_lapw:
         plan.extend(prepare_driver(root, registry['run_lapw']))
+    # Plan these edits after the optional run_lapw hook, so edits to a shared
+    # script form a single backed-up replacement.
+    from inmx_patch import add_to_plan
+    add_to_plan(root, plan, BUNDLE)
+    # The ordinary-lapw2 hook is site-local and applies equally to sequential
+    # and parallel x launches. Preserve administrator changes to the wrapper.
+    from lapw2_stress_hook import add_x_hook
+    add_x_hook(root, plan)
     if options.install_response_workers:
         exports = prepare_worker_sources(root, registry['response_workers'], plan)
     count = sum(options.with_fftw_compat or not x['optional'] for x in registry['sources'].values())
@@ -367,19 +404,28 @@ def main():
         if options.with_run_lapw and prepare_driver(root, registry['run_lapw']):
             raise BundleError('post-install driver verification failed')
         plan = []
-        print('Complete current source hashes and both object lists verified.')
+        add_to_plan(root, plan, BUNDLE)
+        if plan:
+            raise BundleError('post-install atomic-input verification failed')
+        print('Complete current source hashes and build rules verified.')
     if options.build or options.install:
         if plan:
             raise BundleError('use --apply before --build on older sources')
-        build(root, options.with_fftw_compat, options.with_lapw0_mpi)
+        build(root, options.with_fftw_compat, options.with_lapw0_mpi, options.with_lapw2_mpi)
     if options.install:
         binaries = [('SRC_lapw0', 'lapw0'), ('SRC_lapw1', 'lapw1'), ('SRC_lapw1', 'lapw1c'),
                     ('SRC_lcore', 'lcore'), ('SRC_mixer', 'mixer'),
                     ('SRC_lapw2', 'lapw2'), ('SRC_lapw2', 'lapw2c')]
+        if options.with_lapw2_mpi:
+            binaries += [('SRC_lapw2', 'lapw2_mpi'), ('SRC_lapw2', 'lapw2c_mpi')]
         if options.with_lapw0_mpi:
             binaries.append(('SRC_lapw0', 'lapw0_mpi'))
         if options.with_fftw_compat:
             binaries += [('SRC_3ddens', '3ddens'), ('SRC_hf', 'hf'), ('SRC_hf', 'hfc')]
+        for directory, filename in (('SRC_mini','mini'), ('SRC_pairhess','pairhess'),
+                                    ('SRC_pairhess','eigenhess'), ('SRC_IRelast','setupc')):
+            if (root/directory/filename).is_file():
+                binaries.append((directory, filename))
         for directory, filename in binaries:
             shutil.copy2(root / directory / filename, root / filename)
         print('Installed rebuilt executables.')

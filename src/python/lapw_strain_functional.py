@@ -15,7 +15,7 @@ from __future__ import annotations
 import numpy as np
 from response_parallel import parallel_of
 
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from lapw_projector_functional import projector_functional_gradient
 
 
@@ -71,7 +71,7 @@ class PreparedStrainFunctional:
     alive for the lifetime of this object. No new native process is launched.
     """
 
-    def __init__(self, state, *, component="lattice", gradients=None):
+    def __init__(self, state, *, component="lattice", gradients=None, fixed_input_only=False):
         if component not in {"projector", "direct", "lattice"}:
             raise ValueError("component must be projector, direct, or lattice")
         self.state = state
@@ -88,9 +88,10 @@ class PreparedStrainFunctional:
         if state.chain.basis.output_size != self.coordinates.size:
             raise ValueError("functional and basis coordinates differ")
         self.potential_gradient = state.chain.basis.rmatvec(self.joint_gradient)
-        self.charge_gradient = state.chain.potential.rmatvec(self.potential_gradient)
         self.potential_gradient.setflags(write=False)
-        self.charge_gradient.setflags(write=False)
+        if not fixed_input_only:
+            self.charge_gradient = state.chain.potential.rmatvec(self.potential_gradient)
+            self.charge_gradient.setflags(write=False)
 
     def _explicit(self, geometry, potentials):
         geometry = np.asarray(geometry)

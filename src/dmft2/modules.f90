@@ -2,12 +2,8 @@ MODULE param
   INTEGER,PARAMETER :: CHUNK= 1
   INTEGER,PARAMETER :: IBLOCK= 128     ! 256
   !c.....Optimize IBLOCK for your hardware (32-255)
-  INTEGER,PARAMETER :: LMAX2=    8     ! 10
-  ! Blaha's analytic-stress kernels distinguish the basis cutoff LMAX2
-  ! from the angular cutoff used in the stress contractions (LMAX2N).
-  ! dmft2 currently stores radial functions through LMAX2 only, therefore
-  ! the two cutoffs must coincide until a larger radial set is introduced.
-  INTEGER,PARAMETER :: LMAX2N=LMAX2
+  ! Inclusive wave cutoff, set from the active IN1 and vector radial records.
+  INTEGER           :: lmax2
   INTEGER,PARAMETER :: LOMAX=    3
   INTEGER,PARAMETER :: NCOM=   121
   ! for ncom parameter check format 1003 in l2main.frc
@@ -69,8 +65,7 @@ MODULE ams
 
 MODULE atspdt
   USE param
-  REAL*8                :: EL(0:LMAX2),P(0:LMAX2),DP(0:LMAX2),PE(0:LMAX2)
-  REAL*8                :: DPE(0:LMAX2),PEI(0:LMAX2)
+  REAL*8, ALLOCATABLE   :: EL(:),P(:),DP(:),PE(:),DPE(:),PEI(:)
   real*8, allocatable   :: e_store(:,:)
 END MODULE atspdt
 
@@ -230,9 +225,11 @@ END MODULE com
 
 MODULE lo
   USE param
-  LOGICAL    ::   loor(nloat,0:lomax),rlo(nloat,0:lomax),lapw(0:lmax2)
+  LOGICAL    ::   loor(nloat,0:lomax),rlo(nloat,0:lomax)
+  LOGICAL, ALLOCATABLE :: lapw(:)
   ! nlo #LO on this atom, nlov #LO up til now, nlon #LO left
-  INTEGER    ::   nlo=0,nlov=0,nlon=0,ilo(0:lmax2)
+  INTEGER    ::   nlo=0,nlov=0,nlon=0
+  INTEGER, ALLOCATABLE :: ilo(:)
   REAL*8     ::   alo(0:lomax,nloat),blo(0:lomax,nloat)
   REAL*8     ::   clo(0:lomax,nloat)
   REAL*8     ::   elo(0:lomax,nloat),plo(nloat,0:lomax)

@@ -157,15 +157,15 @@ subroutine val_rela_kinstrmt(nemin,nemax,jatom,alm,blm,clm, &
    ! channels explicitly; otherwise l>LOMAX reads beyond LOOR/ELO even when
    ! there is no local orbital in that channel.
    ilo=0; loor=.false.; rlo=.false.; elo=0.d0
-   ilo(0:lomax)=ilo_src(0:lomax)
-   loor(:,0:lomax)=loor_src(:,0:lomax)
-   rlo(:,0:lomax)=rlo_src(:,0:lomax)
-   elo(0:lomax,:)=elo_src(0:lomax,:)
+   ilo(0:min(lomax,lmax2))=ilo_src(0:min(lomax,lmax2))
+   loor(:,0:min(lomax,lmax2))=loor_src(:,0:min(lomax,lmax2))
+   rlo(:,0:min(lomax,lmax2))=rlo_src(:,0:min(lomax,lmax2))
+   elo(0:min(lomax,lmax2),:)=elo_src(0:min(lomax,lmax2),:)
    ! dftKS/dmft2 does not generate WIEN2k's second-derivative SDLO basis.
    ! Every cached local orbital is therefore an ordinary LO in this port.
    sdlo=.false.
 
-   lmax = lmax2n
+   lmax = lmax2
    nin  = (lmax+1)*(lmax+1)
    ! A Cartesian derivative of Y_lm contains l+1, so the output angular
    ! space needs one shell more than the input LAPW expansion.

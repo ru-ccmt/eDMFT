@@ -32,8 +32,8 @@ import shutil
 
 import numpy as np
 
-from lapw_density_functional import PreparedDensityFunctional
-from lapw_functional_cancellation import CoreEigenvalueFunctional
+from dftPot.lapw_density_functional import PreparedDensityFunctional
+from dftCore.lapw_core_energy import CoreEigenvalueFunctional
 from lapw_lattice import NativeLattice
 from lapw_potential_core_state import load_potential_core_state
 from wien_response_density import Density

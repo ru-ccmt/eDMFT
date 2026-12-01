@@ -14,7 +14,7 @@ the retained projector gradient and must not be applied again here.
 from __future__ import annotations
 import numpy as np
 from frozen_sigma_response import herm
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from lapw_complement_response import (
     ComplementMatrixCoordinates,
     ComplementPerturbationCoordinates,

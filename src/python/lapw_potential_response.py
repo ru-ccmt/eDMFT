@@ -12,7 +12,7 @@ KS eigenvectors and normalized window through the electronic response.
 """
 
 import numpy as np
-from lapw_density_response import checked, herm, stored_coefficients, star_members
+from dftRho.lapw_density_response import checked, herm, stored_coefficients, star_members
 from lapw_complement_response import (
     ComplementMatrixCoordinates,
     ComplementPerturbationCoordinates,

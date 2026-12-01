@@ -41,8 +41,8 @@ subroutine val_corr_integrals(REL,rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
        r1(i) = r0(jatom)*exp(dx*(i-1))
     ENDDO    
                           
-    DO l = 0, lmax2n
-       DO lp = 0, lmax2n
+    DO l = 0, lmax2
+       DO lp = 0, lmax2
           
           DO I = 1, Imax
              UAL(i) = rrad1(i,l)/r1(i) 
@@ -78,7 +78,7 @@ subroutine val_corr_integrals(REL,rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
     ENDDO
     
     
-    DO l = 0, lmax2n
+    DO l = 0, lmax2
        DO jlo = 1, ilo(l)
           IF(.NOT. loor(jlo,l)) CYCLE  
           
@@ -87,7 +87,7 @@ subroutine val_corr_integrals(REL,rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
           call rint13_stress(rel,rrad1(1,l),rrad2(1,l),a1lo(1,jlo,l),b1lo(1,jlo,l),TC,jatom)  
             jlaplo1_02(jlo,l)  = TC
             
-          DO lp = 0, lmax2n          
+          DO lp = 0, lmax2          
              DO I = 1, Imax
                 UAL(i) = rrad1(i,lp)/r1(i) 
                 UAS(i) = rrad2(i,lp)/r1(i)
@@ -117,10 +117,10 @@ subroutine val_corr_integrals(REL,rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
     ENDDO
     
     
-    DO lp = 0, lmax2n
+    DO lp = 0, lmax2
        DO jlop = 1, ilo(lp)
           IF(.NOT. loor(jlop,lp)) CYCLE
-          DO l = 0, lmax2n
+          DO l = 0, lmax2
              
              DO i = 1, imax
                 UCL(i) = a1lo(i,jlop,lp)/r1(i)                         !large comp of LO fun ul(e2)
@@ -200,7 +200,7 @@ subroutine kin_str_integrals(REL, rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
        r1(i) = r0(jatom)*exp(dx*(i-1))
     ENDDO
         
-    DO lp = 0, lmax2n
+    DO lp = 0, lmax2
        DO i = 1, imax          
           UAL(i) = rrad1(i,lp)/r1(i) 
           UAS(i) = rrad2(i,lp)/r1(i)
@@ -236,8 +236,8 @@ subroutine kin_str_integrals(REL, rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
     ENDDO    
     
     
-    DO l = 0, lmax2n        
-       DO lp = 0, lmax2n          
+    DO l = 0, lmax2        
+       DO lp = 0, lmax2          
           
           CALL rint13_stress(rel,rrad1(1,l),rrad2(1,l),uppl2(1,lp),upps2(1,lp),  TC1S00(l,lp),jatom) !integrand contains just product of two functions: r*r*u_llmd*ddu_llmdp; dd double derivative
           CALL rint13_stress(rel,rrad1(1,l),rrad2(1,l),udppl2(1,lp),udpps2(1,lp),TC1S01(l,lp),jatom)
@@ -308,7 +308,7 @@ subroutine kin_str_integrals(REL, rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
        ENDDO
     ENDDO  
     
-    DO l = 0, lmax2n
+    DO l = 0, lmax2
        DO jlo = 1, ilo(l)
           IF(.NOT. loor(jlo,l)) CYCLE
           DO i = 1, imax
@@ -316,7 +316,7 @@ subroutine kin_str_integrals(REL, rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
              UCS(i) = b1lo(i,jlo,l)/r1(i)                         !small comp of LO fun us(e2)
           ENDDO
           
-          DO lp = 0,lmax2n
+          DO lp = 0,lmax2
              DO i = 1, imax                                                        
                 UAL(i) = rrad1(i,lp)/r1(i) 
                 UAS(i) = rrad2(i,lp)/r1(i)
@@ -354,7 +354,7 @@ subroutine kin_str_integrals(REL, rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
     ENDDO
     
     
-    DO lp = 0, lmax2n
+    DO lp = 0, lmax2
        DO jlop = 1, ilo(lp)
           IF(.NOT. loor(jlop,lp)) CYCLE
           DO i = 1, imax
@@ -372,7 +372,7 @@ subroutine kin_str_integrals(REL, rrad1,rrad2,rade1,rade2,a1lo,b1lo,jatom,imax,d
              ddulos(i) = r1(i)*ddulos(i)
           ENDDO
           
-          DO l = 0, lmax2n
+          DO l = 0, lmax2
              DO i = 1, imax
                 UALP(i) = rrad1(i,l)/r1(i) 
                 UASP(i) = rrad2(i,l)/r1(i)

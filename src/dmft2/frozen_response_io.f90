@@ -58,6 +58,8 @@ END SUBROUTINE ReadFrozenResponseDensity
 SUBROUTINE ExportFrozenResponseMetadata(prefix,omega,weights,npomega, &
      sigma,sinf,nomega,maxsize,mu,temp,SOlapm,cfX,cix_orb,cixdim, &
      iSx,iorbital,nindo,norbitals,maxdim2)
+  USE param, ONLY: lmax2
+  USE iso_fortran_env, ONLY: int32
   USE dmfts,ONLY:maxdim,ncix,natom,lmaxp,Sigind
   USE com_mpi,ONLY:myrank,master
   IMPLICIT NONE
@@ -75,7 +77,7 @@ SUBROUTINE ExportFrozenResponseMetadata(prefix,omega,weights,npomega, &
   allocate(local(maxdim,maxdim,ncix),unit(maxdim,maxdim,ncix))
   open(newunit=u,file=trim(prefix)//'.meta',status='replace', &
        access='stream',form='unformatted')
-  write(u)'EDMRSP01',2,maxdim,ncix,maxdim2,norbitals,npomega
+  write(u)'EDMRSP01',3,maxdim,ncix,maxdim2,norbitals,npomega
   write(u)mu,temp,omega(:npomega),weights
   write(u)cixdim,cix_orb,nindo,iSx,Sigind,SOlapm
   call BuildLocalSigmaMatrix(local,sinf,Sigind,cixdim,maxdim,maxsize,ncix)
@@ -101,6 +103,7 @@ SUBROUTINE ExportFrozenResponseMetadata(prefix,omega,weights,npomega, &
         enddo
      enddo
   enddo
+  write(u) int(lmax2,int32)
   close(u)
   deallocate(local,unit)
   write(6,'(A,1X,A)')':FROZEN_RESPONSE_METADATA:',trim(prefix)//'.meta'

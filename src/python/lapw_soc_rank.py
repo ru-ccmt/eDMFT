@@ -9,7 +9,7 @@ import hashlib
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
-from lapw_dft_vector import _record, _header
+from dftRho.lapw_dft_vector import _record, _header
 
 
 def parent_lo_filter(scfso):

@@ -42,17 +42,17 @@ from lapw_augmentation_response import PreparedAugmentationChannel
 from lapw_spherical_response import PreparedSphericalBand, prepare_wronskian_band
 from lapw_nonspherical_response import PreparedNonspherical
 from lapw_projector_response import PreparedProjector5
-from lapw_compact_response import (
+from dftRho.lapw_compact_response import (
     CompactSphericalPotentialBands,
     CompactSpatialValenceDensity,
 )
-from lapw_density_response import (
+from dftRho.lapw_density_response import (
     MuffinTinDensitySum,
     SpatialValenceDensity,
     InterstitialDensity,
     FourierStars,
 )
-from lapw_basis_density_response import BasisDensityResponse
+from dftRho.lapw_basis_density_response import BasisDensityResponse
 from lapw_complement_response import (
     LAPWComplementBasis,
     EmptyComplementResponse,
@@ -152,7 +152,7 @@ def _radial_fields(path, structure):
     return out
 
 
-def _snapshot_inputs(case, source, complex_vectors, spin_channel="", *, dft=False):
+def _snapshot_inputs(case, source, complex_vectors, spin_channel="", *, dft=False, vector_path=None):
     s = Struct()
     s.ReadStruct(str(source / (case + ".struct")))
     s = native_structure(s)
@@ -167,7 +167,7 @@ def _snapshot_inputs(case, source, complex_vectors, spin_channel="", *, dft=Fals
     vns = _radial_fields(source / (case + ".vns"), s)
     header = []
     lo = []
-    with FortranFile(source / (case + ".vector")) as handle:
+    with FortranFile(vector_path if vector_path is not None else source / (case + ".vector")) as handle:
         for a in range(s.nat):
             header.append(handle.read_record("f8"))
             lo.append(handle.read_record("f8").reshape(-1, 4).T)
@@ -217,7 +217,9 @@ def load_native_valence_state(
 
     matrix_quadrature explicitly identifies the native H/O assembler:
     "wien2k24" selects default LAPW1 CHARGE; "atparn" selects the historical
-    rule. Projector and density reconstruction always follows dmft2 ATPARN.
+    fifth-order/RINT13 rule. The internal dftKS band solver instead uses its
+    fourth-order OUTWINC and RINT13. The DFT density uses the band radial
+    functions, while the eDMFT projector and density use dmft2 ATPARN.
     The input filenames alone do not identify a native quadrature policy.
 
     complex_vectors is explicit, because the native VNS phase convention must
@@ -232,8 +234,8 @@ def load_native_valence_state(
     if electronic_model == "dft" and spin_channel:
         raise NotImplementedError("initial DFT response requires unpolarized KS potential")
     response_name = "response" + ("_dn" if spin_channel else "")
-    if matrix_quadrature not in ("atparn", "wien2k24"):
-        raise ValueError("explicit matrix_quadrature=atparn or wien2k24 is required")
+    if matrix_quadrature not in ("atparn", "wien2k24", "dftKS"):
+        raise ValueError("explicit matrix_quadrature=atparn, wien2k24 or dftKS is required")
     if fft_grid not in ("fast", "minimal"):
         raise ValueError("fft_grid must be fast or minimal")
     if energy_policy != "fixed":
@@ -255,7 +257,10 @@ def load_native_valence_state(
     if electronic_model == "dmft":
         names += [case + ".indmfl" + spin_channel, "projectorw.dat", response_name + ".meta"]
     else:
-        names += [case + (".in2c" if complex_vectors else ".in2"), case + ".weight"]
+        ledger = ".weight" if (directory/(case+".weight")).is_file() else ".dftRho.json"
+        names += [case + (".in2c" if complex_vectors else ".in2"), case + ledger]
+        if ledger == ".weight" and matrix_quadrature == "wien2k24" and (directory / (case + ".scf2")).is_file():
+            names.append(case + ".scf2")
     paths = {name: directory / name for name in names}
     patterns = ["native.k????????.bin", "native.ham.k????????.bin"]
     if electronic_model == "dmft":
@@ -270,10 +275,8 @@ def load_native_valence_state(
     mixer_policy = None
     mixer_path = directory / (case + ".inm")
     if mixer_path.is_file():
-        fields = mixer_path.read_text().splitlines()[0].split()
-        if len(fields) < 3 or fields[2].upper() not in ("YES", "NO"):
-            raise ValueError("explicit YES/NO charge-normalization policy required in INM")
-        mixer_policy = fields[2].upper() == "YES"
+        from lapw_response_policy import inm_charge_policy
+        _, mixer_policy = inm_charge_policy(mixer_path)
         paths[mixer_path.name] = mixer_path
     fingerprints = parallel.fingerprints(paths)
     if expected_fingerprints is not None and fingerprints != expected_fingerprints:
@@ -333,8 +336,8 @@ def _prepare_snapshot(
     mat = _snapshot_inputs(case, central, complex_vectors, spin_channel, dft=dft)
     s = mat.s
     if dft:
-        from lapw_dft_vector import load_vectors
-        from lapw_dft_fermi import (
+        from dftRho.lapw_dft_vector import load_vectors
+        from dftRho.lapw_dft_fermi import (
             DFTFermiModel, DFTComplementResponse, native_fermi_parameters,
         )
 
@@ -423,7 +426,40 @@ def _prepare_snapshot(
         disk_matching=disk_matching, spin_channel=spin_channel, dft=dft)
 
 
-def prepare_radial_contexts(mat, ltop, matrix_quadrature, stack, library):
+def scalar_angular_cutoffs(in1, headers, *, dftks):
+    """Active LAPW1 wave and nonspherical cutoffs, both inclusive.
+
+    LAPW1 and dftKS write a radial energy for every compiled wave channel,
+    including channels omitted from the Hamiltonian by IN1.
+    """
+    sizes = {len(row) for row in headers}
+    if len(sizes) != 1 or 0 in sizes:
+        raise ValueError("inconsistent or empty vector radial energy headers")
+    capacity = sizes.pop() - 1
+    requested, nonspherical = map(int, in1.read_text().splitlines()[1].split()[1:3])
+    wave = min(requested, capacity) if requested > 0 else capacity
+    if dftks:
+        # ReadFirstPart_of_in1 defaults zero to 2 and limits L to NSLMAX-1.
+        nonspherical = min(nonspherical or 2, 4)
+    if not 0 < nonspherical <= wave:
+        raise ValueError(f"{in1}: invalid nonspherical L={nonspherical} for wave L={wave}")
+    return wave, nonspherical
+
+
+def _lapw2_density_lmax(scf2, wave_lmax):
+    """WIEN2k LAPW2 reports its own compiled limit when it truncates IN1."""
+    if not scf2.is_file():
+        return wave_lmax
+    limits = re.findall(r"^:WARN[^\n]*LMAX2N truncated to\s+(\d+)", scf2.read_text(), re.M)
+    if not limits:
+        return wave_lmax
+    limit = int(limits[-1])
+    if not 0 < limit <= wave_lmax:
+        raise ValueError(f"{scf2}: inconsistent LAPW2 density L={limit} for wave L={wave_lmax}")
+    return limit
+
+
+def prepare_radial_contexts(mat, ltop, matrix_quadrature, stack, library, *, density_lmax=0):
     """Prepare atom/l radial maps, common to every k point in this snapshot.
 
     The owning stack must outlive all band representations that borrow the maps.
@@ -431,10 +467,13 @@ def prepare_radial_contexts(mat, ltop, matrix_quadrature, stack, library):
     """
     s = mat.s
     ctx, matrix_ctx = {}, {}
+    radial_lmax = max(ltop, density_lmax)
+    if any(len(row) <= radial_lmax for row in mat.header):
+        raise ValueError(f"vector radial energies do not cover L={radial_lmax}")
     for a in range(s.nat):
         n = s.jrj[a]
         ctx[a] = {}
-        for l in range(ltop + 1):
+        for l in range(radial_lmax + 1):
             e = mat.header[a][l]
             lapw = bool(e < 150)
             e = e if lapw else e - 200
@@ -454,10 +493,12 @@ def prepare_radial_contexts(mat, ltop, matrix_quadrature, stack, library):
                     library=library,
                 )
             )
-        matrix_ctx[a] = ctx[a]
-        if matrix_quadrature != "atparn":
+        if matrix_quadrature == "atparn":
+            matrix_ctx[a] = {l: ctx[a][l] for l in range(ltop + 1)}
+        else:
             matrix_ctx[a] = {}
-            for l, c in ctx[a].items():
+            for l in range(ltop + 1):
+                c = ctx[a][l]
                 matrix_ctx[a][l] = stack.enter_context(
                     NativeRadialContext(
                         mat.v[a][0, 0],
@@ -509,25 +550,11 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
     sphere = []
     nonsphere = []
     project = []
-    ltop, lns = map(
-        int,
-        (central / (case + (".in1c" if mat.complex else ".in1")))
-        .read_text()
-        .splitlines()[1]
-        .split()[1:3],
-    )
-    if ltop < 8 or not 0 <= lns <= ltop:
-        raise NotImplementedError(
-            "native density adapter needs LMAX>=8 and LNSMAX<=LMAX"
-        )
-    # LAPW1 can retain angular channels above l=8 (FeSe uses l=10), but the
-    # native dmft2 density still uses the compile-time LMAX2=8 in modules.f90.
-    # Reconstructing its output from all LAPW1 channels adds high-l products
-    # which dmft2 never wrote to clmval. The discrepancy is most visible in
-    # the outer radial samples of high-l nonspherical density harmonics and
-    # invalidates the strict native charge-map closure needed by the adjoint.
-    # DFT's native LAPW2 path has its own angular cutoff and retains ltop.
-    density_limit = ltop if dft else 8
+    in1 = central / (case + (".in1c" if mat.complex else ".in1"))
+    ltop, lns = scalar_angular_cutoffs(in1, mat.header, dftks=matrix_quadrature in ("dftKS", "lapwso"))
+    density_limit = ltop if dft else model.meta.density_lmax
+    if dft and matrix_quadrature == "wien2k24" and (central / (case + ".weight")).is_file():
+        density_limit = _lapw2_density_lmax(central / (case + ".scf2"), ltop)
     first = np.r_[0, np.cumsum(s.mult)[:-1]]
     site_atom = np.repeat(np.arange(s.nat), s.mult)
     axes, locations = native_site_frames(s)
@@ -542,7 +569,9 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
     density_matching = {}
     density_complement = {}
     if radial_contexts is None:
-        radial_contexts = prepare_radial_contexts(mat, ltop, matrix_quadrature, stack, library)
+        radial_contexts = prepare_radial_contexts(
+            mat, ltop, matrix_quadrature, stack, library, density_lmax=density_limit
+        )
     ctx, matrix_ctx = radial_contexts
     density_ctx = matrix_ctx if dft else ctx
     volume = NativeLattice.from_structure(s).volume
@@ -572,6 +601,25 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
                             * spherical_jn(l, qn[:npw] * rc.rmt, derivative=True),
                         ]
                     )
+                    if l <= lns or (not geometry_only and l <= density_limit):
+                        ch = PreparedAugmentationChannel(
+                            l, rc.rmt, volume, loc, qn, phase, c, npw, groups,
+                            matching_values=matching,
+                        )
+                        channels[l] = ch
+                        if not geometry_only and l <= density_limit:
+                            z[l] = ch.value(
+                                rc.primitive[-1], rc.lo_coefficients, lapw=rc.lapw
+                            ).reshape(-1, nb)
+                        if l <= lns:
+                            mc = matrix_ctx[a][l]
+                            zks[l] = ch.value(
+                                mc.primitive[-1], mc.lo_coefficients, lapw=mc.lapw
+                            ).reshape(-1, nb)
+                    if l > ltop:
+                        # A legacy fixed-cutoff DMFT density can use extra vector
+                        # channels that did not contribute to the scalar H/O.
+                        continue
                     ch = PreparedAugmentationChannel(
                         l,
                         rc.rmt,
@@ -611,28 +659,6 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
                     if scratch is not None:
                         spherical_band.store_matching(scratch)
                     sphere.append((a, l, k, spherical_band))
-                    if l <= (lns if geometry_only else density_limit):
-                        ch = PreparedAugmentationChannel(
-                            l,
-                            rc.rmt,
-                            volume,
-                            loc,
-                            qn,
-                            phase,
-                            c,
-                            npw,
-                            groups,
-                            matching_values=matching,
-                        )
-                        channels[l] = ch
-                        if not geometry_only:
-                            z[l] = ch.value(
-                                rc.primitive[-1], rc.lo_coefficients, lapw=rc.lapw
-                            ).reshape(-1, nb)
-                        mc = matrix_ctx[a][l]
-                        zks[l] = ch.value(
-                            mc.primitive[-1], mc.lo_coefficients, lapw=mc.lapw
-                        ).reshape(-1, nb)
                 if not geometry_only:
                     dz = np.concatenate([z[l] for l in range(density_limit + 1)])
                     # In scratch mode a retained-column slice must not pin the
@@ -647,7 +673,7 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
                     retained_z.setflags(write=False)
                     dens.append((k, retained_z, 1 / s.mult[a]))
                     density_matching[a].append(
-                        {l: _retained_channel(ch, nret) for l, ch in channels.items()}
+                        {l: _retained_channel(channels[l], nret) for l in range(density_limit + 1)}
                     )
                     density_complement.setdefault(a, []).append(complement_z)
                 if scratch is not None:
@@ -758,9 +784,12 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
     complement = None
     if not scalar_spin_frame:
         if dft:
-            from lapw_dft_fermi import DFTComplementResponse
+            from dftRho.lapw_dft_fermi import DFTComplementResponse
         cls = DFTComplementResponse if dft else EmptyComplementResponse
         complement = cls(model, [b.solver for b in bases], [r[nret:] for r in raw])
+    projector_ctx = density_ctx
+    if density_limit > ltop:
+        projector_ctx = {a: {l: density_ctx[a][l] for l in bank} for a, bank in matrix_ctx.items()}
     bands = CompactSphericalPotentialBands(
         matrix_ctx,
         sphere,
@@ -769,7 +798,9 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
         [b.solver.nq for b in bases],
         model.raw.shape,
         energy_policy="fixed",
-        projector_contexts=ctx,
+        # The radial energy derivatives of the density must use the same
+        # radial functions as the central density. Pure DFT has no projectors.
+        projector_contexts=projector_ctx,
     )
     allg = [r.labels[:, : r.nbasis - r.nlo].T for r in records]
     direct = compact_spatial = None

@@ -7,12 +7,36 @@ l/l' pairs are kept, so the transpose never guesses a factor of two.
 
 import numpy as np
 from lapw_augmentation_response import RadialAngularLayout
-from lapw_density_response import checked, herm, stored_coefficients
+from lapw_array_utils import checked, herm, stored_coefficients
 from lapw_compact_blocks import (
     checked_columns,
     hermitian_columns,
     right_multiply_columns,
 )
+
+
+def nonspherical_radial_pairs(layout, left, right, metric, potential):
+    """Integrate all ordered radial pairs coupled by the potential harmonics."""
+    out = {}
+    for (l, lp), g in layout.gaunt.items():
+        if np.max(abs(g), initial=0) < 5e-14:
+            out[l, lp] = np.zeros(
+                (
+                    layout.counts[l],
+                    layout.counts[lp],
+                    len(layout.harmonics),
+                )
+            )
+        else:
+            out[l, lp] = np.einsum(
+                "rci,rc,rcj,rq->ijq",
+                left[l],
+                metric,
+                right[lp],
+                potential,
+                optimize=True,
+            )
+    return out
 
 
 class PreparedNonspherical:
@@ -72,26 +96,7 @@ class PreparedNonspherical:
             raise ValueError("no nonspherical site/k entries")
 
     def _integrate(self, left, right, potential):
-        out = {}
-        for (l, lp), g in self.layout.gaunt.items():
-            if np.max(abs(g), initial=0) < 5e-14:
-                out[l, lp] = np.zeros(
-                    (
-                        self.layout.counts[l],
-                        self.layout.counts[lp],
-                        len(self.layout.harmonics),
-                    )
-                )
-            else:
-                out[l, lp] = np.einsum(
-                    "rci,rc,rcj,rq->ijq",
-                    left[l],
-                    self.metric,
-                    right[lp],
-                    potential,
-                    optimize=True,
-                )
-        return out
+        return nonspherical_radial_pairs(self.layout, left, right, self.metric, potential)
 
     def value(self):
         return [herm(z.conj().T @ kz) for z, ch, lo, lapw, kz in self.entries]

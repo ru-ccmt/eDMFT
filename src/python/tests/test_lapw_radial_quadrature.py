@@ -7,8 +7,8 @@ from test_lapw_radial_native import inputs
 from test_lapw_potential_assembly import fixture
 from lapw_radial_native import NativeRadialContext
 from lapw_spherical_response import PreparedSphericalBand
-from lapw_density_response import herm
-from lapw_hartree_periodic import native_charge_weights
+from dftRho.lapw_density_response import herm
+from dftPot.lapw_hartree_periodic import native_charge_weights
 
 
 class QuadratureTests(unittest.TestCase):
@@ -43,6 +43,22 @@ class QuadratureTests(unittest.TestCase):
                     0,
                     atol=3e-15,
                 )
+
+    def test_dftks_radial_convention(self):
+        # Both dftKS/OUTWINC and LAPWSO use the fourth-order propagator
+        # with RINT13. ATPARN shares the radial metric but uses fifth order.
+        v, kw, _ = inputs(nlo=2, rel=True)
+        with ExitStack() as stack:
+            def context(policy):
+                return stack.enter_context(NativeRadialContext(v, quadrature=policy, **kw))
+
+            ks, so, atparn = map(context, ("dftKS", "lapwso", "atparn"))
+            np.testing.assert_array_equal(ks.primitive, so.primitive)
+            np.testing.assert_array_equal(ks.overlap_metric, atparn.overlap_metric)
+            self.assertGreater(np.linalg.norm(ks.primitive - atparn.primitive), 1e-7)
+            dv = np.linspace(-0.03, 0.05, len(v))
+            for x, y in zip(ks.action(dv), so.action(dv)):
+                np.testing.assert_array_equal(x, y)
 
     def test_native_quadrature_derivative_reverse_and_gauge(self):
         rng = np.random.default_rng(756)

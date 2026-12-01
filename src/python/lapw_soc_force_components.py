@@ -19,7 +19,7 @@ from force_response_modes import internal_modes
 from lapw_potential_core_state import load_potential_core_state
 from lapw_soc_response import SOCGeometry, SOCBandHamiltonian
 from lapw_soc_subspace import spinor_coefficients
-from lapw_strain_field import diagonal_strain_potential
+from dftPot.lapw_strain_field import diagonal_strain_potential
 from lapw_valence_state import _radial_fields
 from soc_scalar_window import scalar_vectors
 from soc_translation_force import read

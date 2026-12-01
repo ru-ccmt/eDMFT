@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from response_parallel import parallel_of
 import numpy as np
 from lapw_complement_response import complement_electronic_operator
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from lapw_response_chain import ChargeResponseChain
 
 

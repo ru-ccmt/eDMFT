@@ -16,8 +16,8 @@ def real_pair(a, b):
     return float(np.vdot(a, b).real)
 
 
-def harmonics(ell, q_local):
-    """Condon--Shortley Y_lm in native Cartesian recurrence, m=-l,...,l."""
+def _positive_orders(ell, q_local):
+    """Yield m=0,...,l for successive degrees of the native Cartesian recurrence."""
     q = np.asarray(q_local, float)
     if q.ndim != 2 or q.shape[1] != 3 or not np.all(np.isfinite(q)):
         raise ValueError("invalid local reciprocal vectors")
@@ -33,6 +33,7 @@ def harmonics(ell, q_local):
                            out=np.zeros(len(q), complex), where=length > 0)
     previous = np.full((1, len(q)), 1/np.sqrt(4*np.pi), complex)
     older = None
+    yield previous
     for degree in range(1, ell + 1):
         current = np.empty((degree + 1, len(q)), complex)
         current[degree] = -np.sqrt((2*degree+1)/(2*degree))*transverse*previous[-1]
@@ -43,11 +44,28 @@ def harmonics(ell, q_local):
             b = np.sqrt((2*degree+1)*((degree-1)**2-m*m)/((2*degree-3)*denominator))
             current[m] = a*cosine*previous[m] - b*older[m]
         older, previous = previous, current
-    result = np.empty((2*ell + 1, len(q)), complex)
+        yield current
+
+
+def _complete_orders(previous):
+    ell = len(previous) - 1
+    result = np.empty((2*ell + 1, previous.shape[1]), complex)
     result[ell:] = previous
     for m in range(1, ell + 1):
         result[ell-m] = (-1)**m*previous[m].conj()
     return result
+
+
+def harmonics(ell, q_local):
+    """Condon--Shortley Y_lm in native Cartesian recurrence, m=-l,...,l."""
+    return next(successive_harmonics(ell, q_local, first_degree=ell))
+
+
+def successive_harmonics(ell, q_local, *, first_degree=0):
+    """Yield complete Y_lm blocks from first_degree through ell in one recurrence."""
+    for degree, orders in enumerate(_positive_orders(ell, q_local)):
+        if degree >= first_degree:
+            yield _complete_orders(orders)
 
 
 def hydrostatic_matching_tangent(channel, q_squared_fj):

@@ -20,9 +20,9 @@ import time
 import warnings
 import numpy as np
 from scipy.linalg import null_space
-from lapw_density_response import checked
-from lapw_strain_field import diagonal_strain_potential
-from lapw_strain_charge import (
+from lapw_array_utils import checked
+from dftPot.lapw_strain_field import diagonal_strain_potential
+from dftRho.lapw_strain_charge import (
     hydrostatic_charge_source,
     PreparedChargeSourceContraction,
     native_spatial_geometry_source,
@@ -142,6 +142,7 @@ class PreparedTotalStress:
         fixed_point_tolerance=1e-3,
         progress=None,
         diagnostic=False,
+        fixed_input_only=False,
         warning=None,
     ):
         branches = getattr(state.valence, "branches", [state.valence])
@@ -201,10 +202,14 @@ class PreparedTotalStress:
                     )
         self.sigma_symmetry_error = max(errors, default=0.0)
         self.state, self.directory, self.case = state, directory, case
-        self.functional = PreparedKleinFunctional(state)
+        self.functional = PreparedKleinFunctional(state, fixed_input_only=fixed_input_only)
         response_type = (DFTReferenceEnergyResponse
                          if getattr(state.valence.model, "electronic_model", "dmft") == "dft"
                          else SearchedEnergyResponse)
+        response_options = {}
+        if fixed_input_only:
+            response_type = SearchedEnergyResponse
+            response_options["fixed_input_only"] = True
         self.energy = response_type(
             state,
             self.functional,
@@ -213,6 +218,54 @@ class PreparedTotalStress:
             complex_vectors=complex_vectors,
             library=library,
             progress=progress,
+            **response_options,
+        )
+
+    def fixed_input_stress(self, progress):
+        """Differentiate at fixed material density, local Sigma and literal IN1 EF.
+
+        The potential, core and searched radial energies respond to the
+        explicit strain. The same normalized-window covector contracts both
+        the band geometry and the basis response to the potential in STRT.
+        No induced-charge source or adjoint is needed for this partial.
+        """
+        state = self.state
+        partial = np.empty(len(self.strains))
+        searched = np.empty_like(partial)
+        pieces = {}
+        for i, strain in enumerate(self.strains):
+            progress(f"Evaluating fixed-input strain derivative {i+1}/{len(self.strains)}")
+            # Stream one full band/complement direction at a time, so a
+            # six-component low-symmetry stress has the same working storage
+            # as a hydrostatic stress.
+            geometry, _ = native_band_geometry_source(state.valence, self.directory, self.case, strain)
+            v, fields = diagonal_strain_potential(state.potential_core, strain)
+            density = self.functional.density.explicit(strain, potential_parts=fields)[0]
+            frozen, terms = self.functional.explicit(geometry[:, None], v[:, None], strain[None],
+                                                     density_explicit=[density])
+            searched[i] = self.energy.explicit_addition(v[:, None])[0]
+            partial[i] = frozen[0] + searched[i]
+            for term, values in terms.items():
+                pieces.setdefault(term, []).append(values[0])
+            del geometry, fields
+        tensor = stress_from_contractions(self.strains, partial, state.potential_core.hartree.volume)
+        gpa = tensor * RY_BOHR3_TO_GPA
+        dft = getattr(state.valence.model, "electronic_model", "dmft") == "dft"
+        functional = "Mermin DFT" if dft else "Frozen-Sigma Klein"
+        return dict(
+            observable=f"{functional} stress at fixed material input density and fixed IN1 reference EF",
+            stress_approximation="fixed-input",
+            charge_transport="MT radial and interstitial Fourier density transported by (V/V0)^(1/3)",
+            derivatives_Ry=partial.tolist(), explicit_Ry=partial.tolist(),
+            strains=self.strains.tolist(), stress_Ry_Bohr3=tensor.tolist(), stress_GPa=gpa.tolist(),
+            mean_tensile_stress_GPa=float(np.trace(gpa)/3),
+            compression_pressure_GPa=float(-np.trace(gpa)/3),
+            fixed_energy_explicit_parts=pieces, searched_energy_Ry=searched.tolist(), search_details=self.energy.details,
+            stress_ready=not self.diagnostic_only, stress_applied=False, full_tensor_within_symmetry=True,
+            diagnostic_only=self.diagnostic_only, central=state.metadata, charge_fixed_point=self.charge_fixed_point,
+            window_gap_treatment=self.window_gap_treatment,
+            sigma_symmetry_relative_error=self.sigma_symmetry_error,
+            tensor_is_symmetry_projection=self.sigma_symmetry_error > 1e-10,
         )
 
     def prepare_source(self, strain, *, readout=None):
@@ -306,6 +359,9 @@ class PreparedTotalStress:
         report = dict(
             observable=("complete native Mermin DFT tangent" if dft
                         else "complete native frozen-Sigma Klein tangent"),
+            fixed_input_stress_Ry_Bohr3=stress_from_contractions(
+                self.strains, explicit, self.state.potential_core.hartree.volume
+            ).tolist(),
             stress_Ry_Bohr3=sigma.tolist(),
             stress_GPa=(sigma * RY_BOHR3_TO_GPA).tolist(),
             mean_tensile_stress_GPa=float(np.trace(sigma) * RY_BOHR3_TO_GPA / 3),

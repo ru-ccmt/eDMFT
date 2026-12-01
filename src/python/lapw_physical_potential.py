@@ -13,7 +13,7 @@ and publishes no stress correction.
 
 import numpy as np
 
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from stress_response_adjoint import PairedOperator
 
 

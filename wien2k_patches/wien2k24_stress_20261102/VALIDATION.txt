@@ -40,3 +40,50 @@ seven covered source directories, their Makefiles, and run_lapw or SRC/run_lapw:
 The regression suite uses Python 3.8+ and patch. The actual worker compilation
 additionally requires a full configured build tree and working Fortran and
 library settings. See README.md for the installation commands.
+
+30 November 2026, ordinary valence forces
+On identical scalar eigenvectors the largest absolute Cartesian FVA difference
+between dftRho and the corrected LAPW2 (mRy/Bohr) was 8.05e-9 in monoclinic
+Ta2NiSe5 (91 k points), 3.68e-8 in FeSe, 2.64e-8 in alpha-V2O3, 1.08e-8 in
+beta-V2O3 and 4.94e-10 in MnTe. The original LAPW2 sources gave 0.070356,
+0.011899, 0.009409, 0.012644 and 0.000695 respectively. These are one-step
+ordinary force comparisons with TEMPS = 0.005 Ry.
+A complex LAPW2c SrVO3 run gave a maximum FVA difference of 2.65e-9
+mRy/Bohr after correction (originally 6.34e-4). On the six-point Ta2NiSe5
+test the missing term for Se site 4 along local y was +0.0651033326031
+mRy/Bohr. Centered differences of the mixed nonspherical energy with only
+that coefficient leg displaced gave +0.0651033325837 at h=1e-4 Bohr and
++0.0651033326026 at h=1e-5 Bohr.
+
+30 November 2026, full ordinary LAPW2 G2 tensor
+A 110-k-point scalar-relativistic alpha-V2O3 state was evaluated with identical
+occupations and vectors. At l=8 the largest native versus zero-self-energy
+DMFT2 discrepancies over all nine entries of the spherical matching, radial
+and angular terms were 2.47e-6, 7.40e-6 and 5.12e-8 GPa. The corresponding
+nonspherical differences were 2.73e-7, 9.13e-7 and 8.36e-9 GPa. Independent
+complex phases for every band left the physical contractions invariant. At
+the case's requested l=10, native sigma_xx and sigma_zz were 19.225239 and
+13.997472 GPa. The DMFT2 comparison gave 19.224713 and 13.996945 GPa.
+The residual in the ordinary tensor comes primarily from the muffin-tin G1.
+The l=10 native replay used the shorter historical .nsh records.
+
+Native LAPW2 MPI stress, 30 November 2026
+In alpha-V2O3, splitting atoms or plane-wave coefficients over two ranks
+reproduced all nine serial valence stress components at the SCF precision.
+A combined four-rank split and the complex-vector path also passed.
+In monoclinic Ta2NiSe5 the xy valence contribution was 0.000111786525
+Ry/Bohr^3 (1.644437 GPa) on one and four ranks.
+TRACE gave 1.626818 GPa on both layouts. The four-rank STRF forces agreed
+with serial to 1.1e-12 mRy/Bohr, including a separate empty vector-slice
+stress regression. Tests used Apple arm64 and Open MPI.
+
+1 December 2026, RUPC source port
+On the laptop, the full-options source check matched all 40 required and
+two optional FFTW targets. Applying the bundle to source components unpacked
+from the WIEN2k 24.1 distribution and verifying again required zero further
+changes, including the response-worker source preflight. The review patch
+for the build rules reproduces the installer's LAPW0/LAPW2 Makefiles from the
+distribution, including the optional LAPW2 Makefile.orig.
+On RUPC, the source-only preflight against the private WIEN2k installation
+recognized 25 pending path changes with the screened driver and FFTW options.
+This preflight does not build binaries or test a material calculation.

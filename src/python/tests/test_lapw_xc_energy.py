@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 import tempfile
 import numpy as np
-from lapw_xc_response import unpolarized_xc, MuffinTinXCResponse, InterstitialXCResponse
+from dftPot.lapw_xc_response import unpolarized_xc, MuffinTinXCResponse, InterstitialXCResponse
 from lapw_functional_cancellation import PreparedXCEnergy
 from lapw_potential_core_state import save_potential_core_state
 from test_lapw_potential_core_state import inputs

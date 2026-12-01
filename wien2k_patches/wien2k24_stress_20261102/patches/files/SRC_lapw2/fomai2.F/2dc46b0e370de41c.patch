@@ -1,0 +1,37 @@
+--- a/SRC_lapw2/fomai2.F
++++ b/SRC_lapw2/fomai2.F
+@@ -1,5 +1,6 @@
+       SUBROUTINE FOMAI2(jatom,nr,lmmax,fvdrho)                           
+ !                                                                       
++      use native_g2, only: read_atom_vns
+       use param
+       use defs
+       use struk; USE xa
+@@ -21,26 +22,7 @@
+ !
+       ja=jatom
+       nr=jri(ja)
+-      do
+-!     loop over potential
+-         read(19,'(15x,i3)') idummy 
+-         read(19,'(15x,i3//)') lmp
+-         DO ilm=1,lmp
+-!     read potential, (lm=(0,0) already read
+-!     normalize potential with vlm=V(l,m)*r*r
+-!     lm=(0,) normalized differently originally 
+-!     attention: vr(ir) is in hartree !!!!!!!!!!!
+-            read(19,'(15x,i3,5x,i2/)') llp,mp
+-#ifdef Extended
+-            read(19,'(3x,4D27.20)') ( vlm1(ir,ilm+1), ir=1,jri(idummy))
+-#else
+-            read(19,'(3x,4e19.12)') ( vlm1(ir,ilm+1), ir=1,jri(idummy))
+-#endif
+-            read(19,'(/)')
+-         enddo
+-         read(19,'(///)')
+-         if (idummy.eq.jatom) exit
+-      enddo
++      call read_atom_vns(jatom,vlm1)
+       DO ir=1,nr
+          vlm1(ir,1)=vr(ir)*sqrt(4.d0*pi)*2.d0/r(ir)
+       enddo

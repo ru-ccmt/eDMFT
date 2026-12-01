@@ -14,7 +14,7 @@ import struct
 import numpy as np
 from scipy.linalg import cholesky, eigh, qr, solve_triangular
 
-from lapw_dft_vector import _record, _header
+from dftRho.lapw_dft_vector import _record, _header
 from lapw_native_snapshot import read_basis_matrix, vector_k_from_matrix_header
 from soc_translation_force import _gauge
 from wstruct import Struct

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 from frozen_sigma_response import FrozenSigmaResponse, Metadata
-from lapw_dft_vector import load_vectors
+from dftRho.lapw_dft_vector import load_vectors
 from response_parallel import SERIAL
 from test_frozen_sigma_response import model
 

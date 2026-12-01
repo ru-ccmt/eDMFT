@@ -417,7 +417,7 @@ CONTAINS
     overal=-1  ! W2k uses non-standard convention for Ylm's, namely Ylm's from classical mechanics instead of more standard
                ! quantum convention, which has extra (-1)^m . As Kurki-Sunio uses standard quantum definition of Ylm's, there is an extra minus sign in xy components.
     
-    llmax=iabs(lm(1,lmmax-1))
+    llmax=maxval(abs(lm(1,0:lmmax-1)))
     allocate( cs(2,0:llmax), ds(2,0:llmax) )
     do l=0,llmax
        cs(1,l) = 0.5

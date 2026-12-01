@@ -8,12 +8,65 @@
     },
     {
       "anchor": "val_kinstrmt.o",
+      "dependencies": [
+        "native_g2.o: modules.o",
+        "fomai2.o l2main.o val_corr_stress.o: native_g2.o",
+        "val_rela_kinstrmt.o: modules.o",
+        "val_rela_kinstrmt.o: W2kinit.o"
+      ],
+      "extra_objects": [
+        {
+          "anchor": "c_alpha_m.o",
+          "object": "native_g2.o",
+          "variable": "OBJS"
+        },
+        {
+          "anchor": "essl.o",
+          "object": "native_g2.o",
+          "variable": "RC_OBJS"
+        },
+        {
+          "anchor": "native_g2.o",
+          "object": "val_corr_stress.o",
+          "variable": "RC_OBJS"
+        }
+      ],
       "object": "val_rela_kinstrmt.o",
       "path": "SRC_lapw2/Makefile",
       "variable": "OBJS"
+    },
+    {
+      "anchor": "val_kinstrmt.o",
+      "dependencies": [
+        "native_g2.o: modules.o",
+        "fomai2.o l2main.o val_corr_stress.o: native_g2.o",
+        "val_rela_kinstrmt.o: modules.o",
+        "val_rela_kinstrmt.o: W2kinit.o"
+      ],
+      "extra_objects": [
+        {
+          "anchor": "c_alpha_m.o",
+          "object": "native_g2.o",
+          "variable": "OBJS"
+        },
+        {
+          "anchor": "essl.o",
+          "object": "native_g2.o",
+          "variable": "RC_OBJS"
+        },
+        {
+          "anchor": "native_g2.o",
+          "object": "val_corr_stress.o",
+          "variable": "RC_OBJS"
+        }
+      ],
+      "object": "val_rela_kinstrmt.o",
+      "optional": true,
+      "path": "SRC_lapw2/Makefile.orig",
+      "variable": "OBJS"
     }
   ],
-  "release": "20261121",
+  "release": "20261130",
   "response_workers": {
     "patch": "patches/build/response-workers.patch",
     "sources": {
@@ -35,14 +88,34 @@
     {
       "label": "WIEN2k 24.1",
       "patch": "supplements/run_lapw_dft_response.patch",
+      "pre_screened_sha256": "6b8480be19de8fe96961504f32f8586901936f9e3ec050990ca314f625f96bde",
+      "screened_patch": "supplements/native_screen/6b8480be19de8fe9.patch",
       "sha256": "3cf9c872565e0f679d7bc997da17507ddbbef8b47a53a5f709e655680e574eef",
-      "target_sha256": "6b8480be19de8fe96961504f32f8586901936f9e3ec050990ca314f625f96bde"
+      "target_sha256": "d0b66fbf002998c3ad461b5423404e0791de0e282496bf5e56ff612d0da9f36b"
     },
     {
       "label": "previous private run_lapw",
       "patch": "patches/files/run_lapw/9cec5504fc88720f.patch",
+      "pre_screened_sha256": "1c74eb966ed03a0399a56910f41c0e66508c38ffb4764dbf43d330e3d13fc184",
+      "screened_patch": "supplements/native_screen/1c74eb966ed03a03.patch",
       "sha256": "9cec5504fc88720f7cd15d9a6cd98ce47e6272fb1d1e5b564101801390be8acf",
-      "target_sha256": "1c74eb966ed03a0399a56910f41c0e66508c38ffb4764dbf43d330e3d13fc184"
+      "target_sha256": "0d5f3b1ada33b202dfc6e105eb8d7709d1d2f090e9df98606534e21492756cdf"
+    },
+    {
+      "label": "WIEN2k 24.1 with inMx",
+      "patch": "supplements/inmx/c76bc29b13017ae1.patch",
+      "pre_screened_sha256": "ef6bd1af3cf893f8538d8a1b7c29f253956014fcfe376e766275f11f1ba14d11",
+      "screened_patch": "supplements/native_screen/ef6bd1af3cf893f8.patch",
+      "sha256": "c76bc29b13017ae13cbc5e4c47d03f1adb1c5e8ac47a4b2aaca515550e03e7fc",
+      "target_sha256": "ec4e2a74c33a7f10e03d90ff158d057b51f8f0a0ecd37b48afdbb8eb3c04f93c"
+    },
+    {
+      "label": "previous private run_lapw with inMx",
+      "patch": "supplements/inmx/2c960f69325f118e.patch",
+      "pre_screened_sha256": "7d49b65b0d90e3057b1ad7bcd3fde87699c994509311e1fa744afe0afe023d1b",
+      "screened_patch": "supplements/native_screen/7d49b65b0d90e305.patch",
+      "sha256": "2c960f69325f118e1bd71d669a388236cf5ac98b4a8456ccf9f084c0135c07b8",
+      "target_sha256": "cadd996206112764a2ec5b9c8aa196fe155567ebe154388f1fb3dcfb883c004d"
     }
   ],
   "schema": 1,
@@ -509,6 +582,34 @@
         }
       ]
     },
+    "SRC_lapw2/fomai1.f": {
+      "optional": false,
+      "target_sha256": "1eb2207102d1d14f5355614803a733dbab9de0168eda4f96dd0764da59782612",
+      "variants": [
+        {
+          "labels": [
+            "pristine",
+            "previous stress bundles"
+          ],
+          "patch": "patches/files/SRC_lapw2/fomai1.f/e8505e9e66e44663.patch",
+          "sha256": "e8505e9e66e44663faa7e57e7d23c46891925e342b229dc52ab88c89f5d47ad1"
+        }
+      ]
+    },
+    "SRC_lapw2/fomai2.F": {
+      "optional": false,
+      "target_sha256": "7f34744d970a84880027df81b2550fcc74c405842cf5b63d0655f74bc3a9f28b",
+      "variants": [
+        {
+          "labels": [
+            "pristine",
+            "previous stress bundles"
+          ],
+          "patch": "patches/files/SRC_lapw2/fomai2.F/2dc46b0e370de41c.patch",
+          "sha256": "2dc46b0e370de41cc879f55dd2e9b412ba1aa05470de189b781e3349d3063866"
+        }
+      ]
+    },
     "SRC_lapw2/kin_str_integrals.F": {
       "optional": false,
       "target_sha256": "01dad803312e4f9be614e7aca8c04f61fa699df36e281b10280531bc62bacfaa",
@@ -529,7 +630,7 @@
     },
     "SRC_lapw2/l2main.F": {
       "optional": false,
-      "target_sha256": "dd840caef5b65c4d568e5ea69597f8da3531d5bcf37b1167936426d00dc334fb",
+      "target_sha256": "eb6c81ac0f0f4296749523a49385477c411f52540970f973c928882f2a8567b6",
       "variants": [
         {
           "labels": [
@@ -539,12 +640,26 @@
           ],
           "patch": "patches/files/SRC_lapw2/l2main.F/4029a4239cf47e54.patch",
           "sha256": "4029a4239cf47e54eed854a3372ce7928fcbde56075deb92fad5203631c9f85e"
+        },
+        {
+          "labels": [
+            "pre-full-g2"
+          ],
+          "patch": "patches/files/SRC_lapw2/l2main.F/dd840caef5b65c4d.patch",
+          "sha256": "dd840caef5b65c4d568e5ea69597f8da3531d5bcf37b1167936426d00dc334fb"
+        },
+        {
+          "labels": [
+            "full-g2-before-mpi"
+          ],
+          "patch": "patches/files/SRC_lapw2/l2main.F/d46cb452e13d18f7.patch",
+          "sha256": "d46cb452e13d18f754f3db5205430a78c7f64322da62305df4b48c16163c6b55"
         }
       ]
     },
     "SRC_lapw2/lapw2.F": {
       "optional": false,
-      "target_sha256": "726e565f8701192ca6906f0178f4512019f714ee2e3acbe4d422e13220c52e2c",
+      "target_sha256": "11d02de401b4cd7bfc58549060dba721eb9153dc009cb3185d8961c4231184bb",
       "variants": [
         {
           "labels": [
@@ -563,6 +678,48 @@
           ],
           "patch": "patches/files/SRC_lapw2/lapw2.F/c88688d59ea7a1b7.patch",
           "sha256": "c88688d59ea7a1b7583c0350088dbf287e343a29d620fe80da19ddd7fae66614"
+        },
+        {
+          "labels": [
+            "pre-full-g2"
+          ],
+          "patch": "patches/files/SRC_lapw2/lapw2.F/726e565f8701192c.patch",
+          "sha256": "726e565f8701192ca6906f0178f4512019f714ee2e3acbe4d422e13220c52e2c"
+        },
+        {
+          "labels": [
+            "screened-stress-before-FORT"
+          ],
+          "patch": "patches/files/SRC_lapw2/lapw2.F/e11d91c57347318b.patch",
+          "sha256": "e11d91c57347318b4a3ec09852d3c1ee71ab037770915b940d51f66984e29fff"
+        }
+      ]
+    },
+    "SRC_lapw2/modules.F": {
+      "optional": false,
+      "target_sha256": "4632e11484bd45548e4eb6b2e4e5faaca64f0265f1a736244cc87b6006ec7e76",
+      "variants": [
+        {
+          "labels": [
+            "pristine",
+            "previous stress bundles"
+          ],
+          "patch": "patches/files/SRC_lapw2/modules.F/3262ac15a847280f.patch",
+          "sha256": "3262ac15a847280fffcab20a8624de7d521cfa6d8ba30df48bf8ace74167e36f"
+        }
+      ]
+    },
+    "SRC_lapw2/native_g2.F": {
+      "optional": false,
+      "target_sha256": "7ee2d197e9d99f2fa6b59e6b0fd421dabfd68ab6415bed2a82ff78ef1ab945ca",
+      "variants": [
+        {
+          "labels": [
+            "pristine",
+            "previous stress bundles"
+          ],
+          "patch": "patches/files/SRC_lapw2/native_g2.F/create.patch",
+          "sha256": null
         }
       ]
     },
@@ -583,7 +740,7 @@
     },
     "SRC_lapw2/symmetrization_stress.f": {
       "optional": false,
-      "target_sha256": "ac42a65b07275315a6b760e4108bea46ff2295482c0486b263705523397bdb5f",
+      "target_sha256": "566d1877d7aac2145b2b4b6122d901ec85d9c68cc55322a27539ee5fe3e5d2d8",
       "variants": [
         {
           "labels": [
@@ -599,12 +756,19 @@
           ],
           "patch": "patches/files/SRC_lapw2/symmetrization_stress.f/f77917541efd9d59.patch",
           "sha256": "f77917541efd9d59e2a6b1d7a16b5724ab2ea253e015cd701fa9e2f7466f0434"
+        },
+        {
+          "labels": [
+            "pre-full-g2"
+          ],
+          "patch": "patches/files/SRC_lapw2/symmetrization_stress.f/ac42a65b07275315.patch",
+          "sha256": "ac42a65b07275315a6b760e4108bea46ff2295482c0486b263705523397bdb5f"
         }
       ]
     },
     "SRC_lapw2/val_corr_integrals.F": {
       "optional": false,
-      "target_sha256": "66f0a9659892d2d602707c4eeb110af97cd7a25af9020628b74c087e35f42503",
+      "target_sha256": "d549e90e515d06340ea62713eeddd8dc835a07f079674bafe217a10c3ddd5cd1",
       "variants": [
         {
           "labels": [
@@ -614,12 +778,19 @@
           ],
           "patch": "patches/files/SRC_lapw2/val_corr_integrals.F/a6ae854bfb6356f9.patch",
           "sha256": "a6ae854bfb6356f99918c1c6abace87575cd997d477baefc7d5e8c9d84b6ab74"
+        },
+        {
+          "labels": [
+            "pre-full-g2"
+          ],
+          "patch": "patches/files/SRC_lapw2/val_corr_integrals.F/66f0a9659892d2d6.patch",
+          "sha256": "66f0a9659892d2d602707c4eeb110af97cd7a25af9020628b74c087e35f42503"
         }
       ]
     },
     "SRC_lapw2/val_corr_stress.F": {
       "optional": false,
-      "target_sha256": "1f5064f917dc479c7e7e243d2baa12f704dc7a7e7858e1023c3989cbe7127688",
+      "target_sha256": "5052e8687474bb3abd7809f59f31c9240e45d320621309f32db4e87ca099c17a",
       "variants": [
         {
           "labels": [
@@ -637,12 +808,26 @@
           ],
           "patch": "patches/files/SRC_lapw2/val_corr_stress.F/8c0a45f7db6f05b3.patch",
           "sha256": "8c0a45f7db6f05b3fec920ff1c26e6690698d01469917371c308768a064a838f"
+        },
+        {
+          "labels": [
+            "pre-full-g2"
+          ],
+          "patch": "patches/files/SRC_lapw2/val_corr_stress.F/1f5064f917dc479c.patch",
+          "sha256": "1f5064f917dc479c7e7e243d2baa12f704dc7a7e7858e1023c3989cbe7127688"
+        },
+        {
+          "labels": [
+            "full-g2-before-mpi"
+          ],
+          "patch": "patches/files/SRC_lapw2/val_corr_stress.F/2faa5d46b87420fc.patch",
+          "sha256": "2faa5d46b87420fcf818c14c8f9c86a73f4a541822bb8f266cb8483bf39d0ae1"
         }
       ]
     },
     "SRC_lapw2/val_kin_interstitial.F": {
       "optional": false,
-      "target_sha256": "9cd573584b755fab618f8ffc8b0a1701dccc4188a0d4c97baf44431e3428d95b",
+      "target_sha256": "59e766c89316c51a8b694e0f5f6e0956950ddcda229d32746c47b9e457239bca",
       "variants": [
         {
           "labels": [
@@ -652,6 +837,13 @@
           ],
           "patch": "patches/files/SRC_lapw2/val_kin_interstitial.F/c1b7e352065051ed.patch",
           "sha256": "c1b7e352065051edbd3512159f6dbb25853f86432127095ba21b42883db51af7"
+        },
+        {
+          "labels": [
+            "full-g2-before-mpi"
+          ],
+          "patch": "patches/files/SRC_lapw2/val_kin_interstitial.F/9cd573584b755fab.patch",
+          "sha256": "9cd573584b755fab618f8ffc8b0a1701dccc4188a0d4c97baf44431e3428d95b"
         }
       ]
     },
@@ -687,7 +879,7 @@
     },
     "SRC_lapw2/val_rela_kinstrmt.F": {
       "optional": false,
-      "target_sha256": "b77330c1e5ef772e71b6d84bf2cf14eeab3bb237287ca22adf3256338ba14c36",
+      "target_sha256": "bb27797229c3a6ff0890d88eb0806b8e39cd5fa11d4eb61ff1f5a3bd45d9760e",
       "variants": [
         {
           "labels": [
@@ -704,6 +896,13 @@
           ],
           "patch": "patches/files/SRC_lapw2/val_rela_kinstrmt.F/02eb6c1734c93f68.patch",
           "sha256": "02eb6c1734c93f6836dc50c58baa6ac265eaa094df4a8101d4c4ef012758db78"
+        },
+        {
+          "labels": [
+            "pre-full-g2"
+          ],
+          "patch": "patches/files/SRC_lapw2/val_rela_kinstrmt.F/b77330c1e5ef772e.patch",
+          "sha256": "b77330c1e5ef772e71b6d84bf2cf14eeab3bb237287ca22adf3256338ba14c36"
         }
       ]
     },

@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The vanadium K pre-edge from an eDMFT impurity calculation</title>
+<style>
+body { margin: 2em auto; max-width: 54em; padding: 0 1.1em 3em; color: #201c1a; line-height: 1.5; font-family: Georgia, serif; background: white }
+h1 { color: #900; line-height: 1.18; border-bottom: 4px solid #ecbf37; padding-bottom: .35em }
+h2 { color: #800; margin-top: 1.8em; line-height: 1.25 }
+a { color: #77300c } code, pre { font-family: ui-monospace, monospace; font-size: .93em }
+pre { padding: .7em 1em; background: #fff8dc; border-left: 3px solid #dbab27; overflow-x: auto }
+table { border-collapse: collapse; width: 100% } th, td { text-align: left; vertical-align: top; padding: .35em .6em; border-bottom: 1px solid #ddd }
+figure { margin: 1.2em 0 } img { width: 100%; max-width: 42em; height: auto } figcaption { max-width: 44em }
+.eq { padding: .45em 0; font-size: 1.12em; overflow-x: auto }
+</style>
+</head>
+<body>
+<main>
+<h1>The vanadium K pre-edge from an eDMFT impurity calculation</h1>
+<p>Which part of the V K pre-edge changes when a second electron moves from the
+<i>e</i><sub>g</sub><sup>π</sup> doublet into the <i>a</i><sub>1g</sub> singlet?
+A powder-averaged quadrupole excitation adds a 3<i>d</i> electron to vanadium.
+In a <i>d</i><sup>2</sup> ion this produces a <i>d</i><sup>3</sup> final state.
+Hund exchange lowers the spin quartet, associated with feature A. Spin doublets
+contribute to feature B. The energy separation probes the multiplet energies.
+The intensities also depend on how frequently the impurity occupies each initial
+state and which transitions it allows.
+<a href="https://doi.org/10.1103/PhysRevLett.104.047401">Rodolakis et al., Fig. 1 (2010)</a>.</p>
+
+<h2>1. Reproduce a spectrum in two commands</h2>
+<p>Download the <a href="full_s_example.tar.xz">matched FullS example</a> into a working directory.
+After a normal eDMFT installation use the commands below. If running from the source checkout,
+substitute <code>~/projects/eDMFT/src/python/v_preedge.py</code> for the installed script.
+The script uses Python 3.10 or later, NumPy and SciPy. The optional figure uses Matplotlib.</p>
+<pre>tar -xf full_s_example.tar.xz
+python "$DMFT_ROOT/v_preedge.py" example --require-fulls --plot --out preedge</pre>
+<p>Open <code>preedge/spectrum.pdf</code>. The black curve includes electron addition to all five
+3<i>d</i> orbitals. The colored curves select addition to the three <i>t</i><sub>2g</sub> orbitals
+and resolve the final spin. Addition to the other two orbitals accounts for the remaining black intensity.</p>
+<figure><img src="full_spectrum.png" width="896" height="672" alt="Total quadrupole spectrum and t2g-resolved quartet and doublet intensities for the FullS example">
+<figcaption>Worked example for a five-orbital Anderson impurity with a simple two-level bath.
+The histogram came from CTQMC. The bath was chosen for this exercise. Use a converged V₂O₃ bath for a material prediction.</figcaption></figure>
+<table><thead><tr><th>Output from the archived example</th><th>Value</th></tr></thead><tbody>
+<tr><td>Probability of two impurity electrons, <i>P</i>(<i>d</i><sup>2</sup>)</td><td>0.968304</td></tr>
+<tr><td>Integrated intensity per <i>d</i><sup>2</sup> ion</td><td>8.000000</td></tr>
+<tr><td>Separation of the two <i>t</i><sub>2g</sub> spin-component maxima</td><td>1.680 eV</td></tr>
+<tr><td>Quartet/doublet component height ratio</td><td>0.7215</td></tr>
+<tr><td>Separation and height ratio of the nearby maxima of the black curve</td><td>1.340 eV and 0.7314</td></tr>
+</tbody></table>
+<p>The last two measurements answer different questions. Overlapping contributions move the maxima of
+the black curve. Neither number is automatically the experimental fitted A/B ratio.</p>
+
+<h2>2. Prepare a full Slater calculation for V₂O₃</h2>
+<p>Start with a separate copy of your five-orbital V case and its converged charge and bath.
+Use a paramagnetic local basis with five spatial orbitals, diagonal hybridization channels and no spin–orbit coupling.
+In the example the first two rows of the local basis span <i>e</i><sub>g</sub><sup>π</sup> and the third row is
+<i>a</i><sub>1g</sub>. Confirm the ordering in your <code>imp.0/Trans.dat</code>.
+These orbital names refer to your chosen local axes.</p>
+<p>In <code>params.dat</code>, retain the case's interaction strength, Hund exchange, temperature,
+double counting and Monte Carlo measurement settings. Set the following values, placing the last assignment
+after the existing <code>iparams0</code> definition. Apply the same choice to each inequivalent V impurity you study.</p>
+<pre>runIMP = True
+UpdateAtom = 1
+iparams0["CoulombF"] = ["'FullS'", "# complete Slater interaction"]</pre>
+<p><code>atom_d.py</code> distinguishes the two similar keywords.
+<code>FullS</code> retains the full set of Slater matrix elements. For the five-orbital shell,
+<code>Full</code> retains the direct, exchange and pair-hopping index patterns.
+A histogram from an Ising solve describes a third Hamiltonian. Changing the keyword only
+in postprocessing cannot produce the probabilities of a new interaction.</p>
+<pre>run_dmft.py
+head -1 imp.0/info_atom_d.dat
+head -3 imp.0/actqmc.cix</pre>
+<p>The first command runs the usual charge and impurity iterations. Check that the atom generator recorded
+<code>CoulombF='FullS'</code>. The four integers on the first data line of the CIX count sites, superstates,
+baths and largest block size. The worked example has <code>1 36 10 100</code>. Matrix CTQMC is selected by
+the solver for a multistate block. For a production spectrum, converge the charge and impurity and check that
+the histogram and spectral features agree across successive measurements within Monte Carlo uncertainty.
+When switching interaction or basis, initialize the matrix solver from compatible inputs in the copied case.</p>
+
+<h2>3. Save one completed impurity measurement</h2>
+<p>Once the driver has finished, save the following files together. A subsequent atomic diagonalization can
+change the eigenstate ordering, even at nearly unchanged orbital occupations. In a FullS CIX the short
+determinant comment on a block identifies one component. The complete creation matrices are stored farther
+down the file.</p>
+<pre>mkdir -p preedge_snapshot/imp.0
+cp imp.0/{actqmc.cix,Probability.dat,info_atom_d.dat,Gf.out,Trans.dat} preedge_snapshot/imp.0/
+python "$DMFT_ROOT/v_preedge.py" preedge_snapshot --require-fulls \
+    --t2g 1 2 3 --fwhm 0.6 --plot --out preedge_V</pre>
+<p>The three one-based indices in <code>--t2g</code> identify the doublet first and the singlet last.
+Select another impurity with <code>--imp imp.1</code>. For an optional lattice occupation check give
+<code>--dmft1 case.outputdmf1 --site 1</code> with the corresponding correlated block number.
+This check uses the one-electron density matrix. Different many-electron mixtures can have the same
+one-electron occupations. The initial weights for the spectrum therefore come from <code>Probability.dat</code>.</p>
+<p>For an archived measurement specify its CIX and generator log explicitly. For example, if you saved
+both using the iteration suffix <code>.42.3</code>, run</p>
+<pre>python "$DMFT_ROOT/v_preedge.py" . --require-fulls \
+    --cix imp.0/actqmc.cix.42.3 --atom-log imp.0/info_atom_d.dat.42.3 \
+    --prob imp.0/Probability.dat.42.3 --gf imp.0/Gf.out.42.3 --out preedge_42_3</pre>
+<p>The driver can archive iteration-tagged histograms without archiving the corresponding CIX.
+Save the CIX at measurement time when planning an iteration-by-iteration comparison.</p>
+
+<h2>4. Follow one transition through the calculation</h2>
+<p>Let <i>pᵢ</i> be the measured probability of the atomic eigenstate <i>i</i>.
+Each row in <code>Probability.dat</code> identifies a superstate (counting from 1), an eigenstate
+inside it (counting from 0), and its probability. Set
+<i>P</i>₂ = ∑<sub><i>i</i>∈<i>d</i>²</sub> <i>pᵢ</i>.
+For an initial state <i>i</i> in <i>d</i>², a final state <i>f</i> in <i>d</i>³, and a spin orbital <i>a</i>,
+the line energy and intensity per <i>d</i>² ion are</p>
+<div class="eq">ℏω<sub>fi</sub> = (E<sub>f</sub> − E<sub>3,min</sub>) − (E<sub>i</sub> − E<sub>2,min</sub>),<br>
+W<sub>fia</sub> = (p<sub>i</sub>/P₂) |⟨f|d<sup>†</sup><sub>a</sub>|i⟩|².</div>
+<p>The incidence-direction and polarization average over the quadrupole transition gives equal weights
+to the five spatial orbitals, up to a common radial factor. Sum over the ten spin orbitals and broaden
+each line with a unit-area Gaussian. The CIX supplies both energies and matrix elements in the same
+basis as the histogram. Common core binding, monopole core-hole and chemical-potential shifts cancel
+from these relative line energies within the selected charge sectors.</p>
+<p>The area follows independently from the fermion anticommutator.
+For each <i>d</i>² state, ∑<sub>fa</sub>|⟨f|d<sup>†</sup><sub>a</sub>|i⟩|²
+= ∑<sub>a</sub>(1 − ⟨n<sub>a</sub>⟩<sub>i</sub>) = 10 − 2 = 8.
+The script checks this identity for every initial state. Multiply a conditional spectrum by
+<i>P</i>₂ if comparing the contribution of this sector per impurity across phases. Additional
+initial charge sectors would require their own transitions and relative core-hole energies.</p>
+<p>This is an atomic final-state model with the diagonal populations measured in the bath-coupled impurity.
+Explicit ligand screening and charge-transfer final states, 4<i>p</i> dipole admixture, polarization
+dependence, core–valence exchange and the fluorescence detection process are outside its scope.</p>
+
+<h2>5. Read the output and compare A and B</h2>
+<table><thead><tr><th>File or columns</th><th>Use</th></tr></thead><tbody>
+<tr><td><code>lines.dat</code></td><td>Unbroadened line energies, quartet flag, <i>t</i><sub>2g</sub> addition weight and the three initial-configuration contributions.</td></tr>
+<tr><td><code>spectrum.dat</code></td><td>Relative energy (eV), total and spin-resolved spectra, then spin-resolved <i>t</i><sub>2g</sub> addition. The header names each column.</td></tr>
+<tr><td><code>from_pi_pi</code>, <code>from_pi_a1g</code>, <code>from_other</code></td><td>For a mixed initial eigenstate the line is apportioned according to its squared determinant amplitudes. These are initial-state character weights. Their sum recovers the total intensity. Two electrons in the same orbital enter <code>other</code>.</td></tr>
+<tr><td><code>fit.dat</code> (optional)</td><td>Center, Gaussian full width at half maximum, and height for each of five components, with a fit acceptance flag.</td></tr>
+</tbody></table>
+<p>For an experimental-style comparison, use the <em>total</em> spectrum. In Fig. 10, Rodolakis and
+co-workers subtract the dipolar tail and fit five Gaussians. Their A/B observable is the ratio of the
+maxima of the first two fitted Gaussians. The physical spin decomposition is useful for assigning the
+features. An integrated quartet/doublet weight or a raw peak ratio measures something different.
+<a href="https://doi.org/10.1103/PhysRevB.84.245113">Rodolakis et al., Figs. 9 and 10 (2011)</a>.</p>
+<p>Inspect the spectrum first. Optionally pass <code>--fit-centers A B C1 C2 C3</code> and
+<code>--fit-range E_min E_max</code>, replacing the symbols by energies in eV on the calculated
+axis. The fit uses ordered centers. A bound hit, an ill-conditioned fit, or a large residual flags
+the decomposition as uncertain. The small example has only four prominent total-spectrum maxima,
+so it is a useful case where imposing five well-resolved peaks would overinterpret the result.
+For a phase or Hund-exchange comparison use the same resolution, orbital assignment and fitting
+prescription. Repeat the extraction on independent histograms to estimate the statistical uncertainty.</p>
+
+<details><summary>Reproduce the tutorial impurity solve or check an older archive</summary>
+<p>The archive includes the solver inputs <code>Trans.dat</code>, <code>actqmc.cix</code>,
+<code>Delta.inp</code>, and <code>PARAMS</code>. The example uses <i>U</i> = 10 eV, <i>J</i> = 0.8 eV,
+β = 8 eV⁻¹ and μ<sub>QMC</sub> = 14 eV. Each spatial channel has a symmetric bath with poles at ±1 eV,
+with squared hybridization 0.125 eV² per pole. These choices give substantial <i>d</i>² weight in a
+short run. To repeat the CTQMC solve on one rank while preserving the supplied reference histogram, run
+from the directory containing <code>example</code>:</p>
+<pre>mkdir -p repeat/imp.0
+cp example/imp.0/{Trans.dat,actqmc.cix,Delta.inp,PARAMS,info_atom_d.dat} repeat/imp.0/
+(cd repeat/imp.0 &amp;&amp; "$DMFT_ROOT/ctqmc" PARAMS)
+python "$DMFT_ROOT/v_preedge.py" repeat --require-fulls --out repeat_preedge</pre>
+<p>With an archived <code>Full</code> run, omit <code>--require-fulls</code> to analyze that Hamiltonian's
+own atomic multiplets. For legacy <code>Ising</code> data the script can fit the Slater integrals to the
+CIX determinant energies and diagonalize a new atomic Hamiltonian. The measured determinant mixture
+is projected into the new energy eigenspaces. This is an approximation to a FullS impurity calculation.
+The Ising reconstruction also reads <code>Trans.dat</code> and the appropriate
+<code>case.outputdmf1</code>. Run <code>v_preedge.py --help</code> for its level options.</p>
+</details>
+</main>
+</body>
+</html>

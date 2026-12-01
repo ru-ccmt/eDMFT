@@ -1,7 +1,7 @@
 SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
   USE adaptive_matsubara, ONLY: read_mesh_header,prepare_coarse_check,release_mesh, &
        low_count,fit_rows,tail_moment=>moment,weight_difference,check_sum
-  USE com_mpi, ONLY: Reduce_Density_sum
+  USE com_mpi, ONLY: Reduce_Density_sum, abort_dmft2
   USE defs,  ONLY: PI, ZERO
   USE stress_g2_matrices, ONLY: prepare_g2_matrices,release_g2_matrices
   USE param, ONLY: IBLOCK, LMAX2, LOMAX, NCOM, NLOAT, NRAD, NMAT, NUME, NSYM, NKPT, fh_vec, numkpt, filename_V_nsh, filename_V_vns, filename_V_sph, nwave, iff1, iff2, iff3, kmax!, NGAU
@@ -74,6 +74,7 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
        fini_stress_radial_fd,radial_fd_rho_hsph,radial_fd_rho_hnsp, &
        radial_fd_rhoe_overlap,radial_fd_by_pass
   IMPLICIT NONE
+  integer :: ios
   real*8 :: global_tail_check(3)
 
   CHARACTER*5, intent(in)  :: coord
@@ -321,8 +322,14 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
      rewind(itape) 
   endif
   DO i=1,nat
-     READ(itape) e_store(0:lmax2,i)
-     READ(itape) elo_store(0:lomax,1:nloat,i)
+     READ(itape,iostat=ios) e_store(0:lmax2,i)
+     if (ios/=0) call abort_dmft2('Vector energy header is shorter than the active IN1 wave cutoff or is unreadable.')
+     READ(itape,iostat=ios) elo_store(0:lomax,1:nloat,i)
+     if (ios/=0) call abort_dmft2('Cannot read local orbital energies from the vector header.')
+     if (lmax2<lomax) then
+        if (any(elo_store(lmax2+1:lomax,:,i)<995.d0)) &
+             call abort_dmft2('Vector has local orbitals above the IN1 wave cutoff.')
+     endif
   enddo
   if (vector_para) then
      close(itape)
@@ -2074,7 +2081,7 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
            CALL read_V_vns(Vlm(:,0:lmmax-1),jatom,nrad,imax,lmmax)
            CALL read_V_vsp(Vr(1:imax),jatom,imax)                  
            Vlm(1:imax,0) = Vr(1:imax)/R(1:imax)*(sqrt(4.d0*pi)) ! No need for conversion back to Rydbergs
-           fvdrho(:,jatom) = Force4_mine(w_rholm(:,1:lmmax,jatom),Vlm(:,0:lmmax-1),R,lmmax,lm(:,1:lmmax),imax,dx(jatom),nrad,lmax2,lmmax)
+           fvdrho(:,jatom) = Force4_mine(w_rholm(:,1:lmmax,jatom),Vlm(:,0:lmmax-1),R,lmmax,lm(:,1:lmmax),imax,dx(jatom),nrad,maxval(abs(lm(1,1:lmmax))),lmmax)
 
            allocate( rh1_tmp(nrad,ncom), rh2_tmp(nrad,ncom) )
            rh1_tmp(:,:)=0.d0
@@ -2083,7 +2090,7 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
               rh1_tmp(1:imax,ilm1) = Vlm(1:imax,ilm1-1)*R(1:imax)**2
               rh2_tmp(1:imax,ilm1) = w_rholm(1:imax,ilm1,jatom)/R(1:imax)**2
            enddo
-           fdvrho(:,jatom) = Force4_mine(rh1_tmp,rh2_tmp,R,lmmax,lm(:,1:lmmax),imax,dx(jatom),nrad,lmax2,lmmax)
+           fdvrho(:,jatom) = Force4_mine(rh1_tmp,rh2_tmp,R,lmmax,lm(:,1:lmmax),imax,dx(jatom),nrad,maxval(abs(lm(1,1:lmmax))),lmmax)
            deallocate( rh1_tmp, rh2_tmp )
         end if
         if (Qforce2 .and. Qforce) then

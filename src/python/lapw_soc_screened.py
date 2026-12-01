@@ -19,9 +19,9 @@ import numpy as np
 from force_response_modes import internal_modes
 from lapw_atomic_force import atomic_charge_integral_derivative
 from lapw_atomic_geometry import atomic_geometry_readouts
-from lapw_density_functional import PreparedDensityFunctional
-from lapw_dft_vector import _record, _header
-from lapw_functional_cancellation import CoreEigenvalueFunctional
+from dftPot.lapw_density_functional import PreparedDensityFunctional
+from dftRho.lapw_dft_vector import _record, _header
+from dftCore.lapw_core_energy import CoreEigenvalueFunctional
 from lapw_potential_core_state import fingerprint_files, load_potential_core_state
 from lapw_radial_energy_policy import searched_energy_derivatives
 from lapw_soc_electronic import prepare_electronic, operator_readout
@@ -30,9 +30,9 @@ from lapw_soc_response import SOCGeometry, SOCBandHamiltonian
 from lapw_soc_subspace import spinor_coefficients
 from lapw_soc_valence import SOCValenceAtK, native_band_geometry_source, native_spatial_geometry_source
 from lapw_frequency_modes import prepare_frequency_modes
-from lapw_strain_field import diagonal_strain_potential
-from lapw_strain_potential import masked_potential_strain_source
-from lapw_valence_state import _snapshot_inputs, prepare_radial_contexts
+from dftPot.lapw_strain_field import diagonal_strain_potential
+from dftPot.lapw_strain_potential import masked_potential_strain_source
+from lapw_valence_state import _snapshot_inputs, prepare_radial_contexts, scalar_angular_cutoffs
 from response_parallel import SERIAL
 from soc_scalar_window import matrices
 from stress_response_adjoint import PairedOperator, ScreenedResponse, ResponseConvergenceError
@@ -125,6 +125,7 @@ class SOCScreenedForce:
         kpoint_cache_mb=None,
         fixed_number=True,
         operator_only=False,
+        fixed_input_stress=False,
         progress=lambda message: None,
     ):
         d = self.directory = Path(directory)
@@ -135,7 +136,12 @@ class SOCScreenedForce:
         self.cached_points = {}
         stack.callback(self.cached_points.clear)
         self.cache_bytes = self.cache_scratch = 0
-        self.cache_limit, self.scratch_limit = (0, 0) if operator_only else point_cache_limits(parallel, kpoint_cache_mb)
+        # Fixed-input stress contracts all strain directions during its single
+        # k sweep. Retaining prepared k points only helps the repeated adjoint.
+        if operator_only or fixed_input_stress:
+            self.cache_limit, self.scratch_limit = 0, 0
+        else:
+            self.cache_limit, self.scratch_limit = point_cache_limits(parallel, kpoint_cache_mb)
         self.admit_points = self.cache_limit > 0
         self.pc = None if operator_only else load_potential_core_state(potential_core)
         from dmft2_step import entries
@@ -178,8 +184,10 @@ class SOCScreenedForce:
         # Keeping several k points must not multiply the live Fortran radial
         # handles. Both quadratures depend only on this geometry and potential.
         in1 = d / (case + (".in1c" if self.mat.complex else ".in1"))
-        ltop = int(in1.read_text().splitlines()[1].split()[1])
-        self.radial_contexts = prepare_radial_contexts(self.mat, ltop, "lapwso", stack, library)
+        ltop, _ = scalar_angular_cutoffs(in1, self.mat.header, dftks=True)
+        self.radial_contexts = prepare_radial_contexts(
+            self.mat, ltop, "lapwso", stack, library, density_lmax=self.model.meta.density_lmax
+        )
         self.vector = d / (case + ".vector")
         self.offsets = parallel.root_call(
             lambda: scalar_inventory(self.vector, self.mat.s.nat)
@@ -228,7 +236,9 @@ class SOCScreenedForce:
         self.progress(
             f"Central SOC charge-map relative residual {self.charge_residual:.6g}"
         )
-        if self.charge_residual > 1e-5:
+        if not np.isfinite(self.charge_residual):
+            raise ValueError("nonfinite central SOC charge-map residual")
+        if self.charge_residual > 1e-5 and not fixed_input_stress:
             raise ValueError(
                 f"central SOC charge is unconverged (relative residual {self.charge_residual:.6g})"
             )
@@ -317,9 +327,42 @@ class SOCScreenedForce:
                 yield j, item
                 del item
 
-    def central_closure(self):
+    def _fixed_input_strains(self, strains):
+        """Contract spinor band and projector covectors at fixed material charge.
+
+        At each k, the forward action includes radial-energy searches, the
+        scalar-to-spinor rotation and the normalized DMFT window projector.
+        No occupation-density tangent or charge Jacobian is required.
+        """
+        potentials, rows = [], []
+        for e in strains:
+            v, fields = diagonal_strain_potential(self.pc, e)
+            den, parts = self.den.explicit(e, potential_parts=fields)
+            potentials.append(v)
+            rows.append(dict(density_explicit_Ry=den, density_transport_Ry=parts["transport"],
+                             core_explicit_Ry=float(self.core.potential_gradient @ v)))
+        local_bands = np.zeros(len(strains))
+
+        def contract(j, point):
+            for i, (v, e) in enumerate(zip(potentials, strains)):
+                hydro = np.array_equal(e, np.eye(3))
+                dh, du, _ = point.action(v, include_charge=False, hydrostatic=hydro,
+                                         strain=None if hydro else e)
+                local_bands[i] += (np.vdot(self.hbar[j], dh).real
+                                   + np.vdot(self.ubar[j], du).real)
+
+        self.progress(f"Contracting {len(strains)} fixed-input spinor strain directions")
+        closure = self.central_closure(consume=contract)
+        for row, bands in zip(rows, self.parallel.sum(local_bands)):
+            row["bands_Ry"] = float(bands)
+            row["fixed_input_derivative_Ry"] = row["density_explicit_Ry"] + row["core_explicit_Ry"] + bands
+        return closure, rows
+
+    def central_closure(self, *, consume=None):
         n = np.zeros(self.n)
-        for _, item in self.points():
+        for j, item in self.points():
+            if consume is not None:
+                consume(j, item)
             n += item.val.spatial.value()
             spaces = (item.problem.scalar, item.problem.spin)
             self.singular += [s.singular_pairs for s in spaces]
@@ -507,7 +550,7 @@ class SOCScreenedForce:
     def _strain_fields(self, e):
         """Geometry-dependent fields in the native fixed charge coordinates."""
         from lapw_charge_response import native_mixer_inversion
-        from lapw_strain_charge import charge_integration_geometry
+        from dftRho.lapw_strain_charge import charge_integration_geometry
         pc = self.pc
         potential, fields = diagonal_strain_potential(pc, e, transport_rate=0)
         density, parts = self.den.geometry(e, potential_parts=fields)
@@ -597,6 +640,8 @@ class SOCScreenedForce:
         fixed_v = self.potential_readout(geometry_file=fixed_file, **geometry_options)
         c = self.den.density_gradient + K.rmatvec(fixed_v + self.core.potential_gradient)
 
+        self.charge_gradient = c
+
         def forward(y):
             v = K.matvec(y)
             z, _ = self.valence_direction(v, None)
@@ -682,22 +727,37 @@ class SOCScreenedForce:
                           f"(scaled target {report['threshold'] / scale:.6e})")
             if not report["converged"]:
                 raise ResponseConvergenceError(report)
+        else:
+            # With no compressed k points, solve(None) already checked the
+            # true residual using the full operator. No extra action is needed.
+            report["full_frequency_check"] = True
         report.update(full_frequency_fallback=retry, full_frequency_checks=checks,
                       actions=sum(a["actions"] for a in attempts) + checks,
                       seconds=time.monotonic() - started)
         if retry:
             report["mode_attempt"] = attempts[0]
         if seed is not None:
-            self.parallel.root_call(lambda: seed.save(os.environ["EDMFT_RELAX_BLOCK"], solution))
+            self.parallel.root_call(lambda: seed.stage(os.environ["EDMFT_RELAX_BLOCK"], solution))
         return solution, report, mode_info, fixed_v, response_v
 
     def run(self, atoms, *, rtol=1e-8, max_cycles=20, fixed_charge_only=False, pressure=False,
-            frequency_rtol=None, tensor=False, atomic_forces=False):
+            frequency_rtol=None, tensor=False, atomic_forces=False, fixed_input_stress=False):
         if frequency_rtol is None:
             frequency_rtol = min(1e-6, 0.01 * np.sqrt(rtol))
         if not np.isfinite(frequency_rtol) or frequency_rtol < 0 or frequency_rtol >= 1:
             raise ValueError("SOC frequency factor tolerance must be in [0,1)")
-        closure = self.central_closure()
+        if fixed_input_stress and (not tensor or atomic_forces or pressure or fixed_charge_only):
+            raise ValueError("fixed-input SOC stress requires the ordinary tensor path")
+        strains = []
+        if pressure or tensor:
+            from lapw_total_stress import invariant_strains
+            strains = invariant_strains(self.mat.s) if tensor else np.eye(3)[None, :, :]
+            if not np.isclose(self.geo.volume, self.pc.hartree.volume, rtol=1e-10, atol=0):
+                raise ValueError("LAPWSO and LAPW0 primitive volumes disagree")
+        if fixed_input_stress:
+            closure, fixed_rows = self._fixed_input_strains(strains)
+        else:
+            closure = self.central_closure()
         self.progress(f"Central spinor valence charge relative error {closure:.6g}")
         cache = dict(
             retained=int(self.parallel.sum(len(self.cached_points))),
@@ -731,16 +791,34 @@ class SOCScreenedForce:
                 for v in self.parallel.reduce(self.minimum_gaps, "min")
             ],
         )
-        strains = []
         if pressure or tensor:
-            from lapw_total_stress import invariant_strains
-            strains = invariant_strains(self.mat.s) if tensor else np.eye(3)[None, :, :]
-            if not np.isclose(self.geo.volume, self.pc.hartree.volume, rtol=1e-10, atol=0):
-                raise ValueError("LAPWSO and LAPW0 primitive volumes disagree")
             info.update(primitive_volume_Bohr3=float(self.geo.volume),
                         ensemble="fixed_N" if self.fixed_number else "fixed_mu")
             if not atomic_forces:
                 del info["selected_atoms"], info["components"]
+        if tensor:
+            from lapw_total_stress import stress_from_contractions
+            from stress_response_adjoint import RY_BOHR3_TO_GPA
+            info["central"] = dict(kpoints=cache["total"], retained_bands=self.model.eps.shape[1],
+                                   fixed_number=self.fixed_number, dmft_spin_channels=1,
+                                   normalization_enabled=self.norm.enabled, common_mu_Ry=self.model.meta.mu,
+                                   mpi_ranks=self.parallel.size, central_valence_relative_error=closure)
+            info["charge_fixed_point"] = dict(warning_threshold=1e-5, within_threshold=bool(self.charge_residual <= 1e-5),
+                                              relative_residual=self.charge_residual)
+        if fixed_input_stress:
+            values = np.asarray([row["fixed_input_derivative_Ry"] for row in fixed_rows])
+            tensor_ry = stress_from_contractions(strains, values, self.geo.volume)
+            gpa = tensor_ry * RY_BOHR3_TO_GPA
+            mean = float(np.trace(gpa)/3)
+            info["timings"] = dict(total_seconds=self.parallel.reduce(time.monotonic()-self.start_time, "max"))
+            return dict(info, converged=True, observable="fixed-material-density SOC Klein stress",
+                        stress_approximation="fixed-input", stress_Ry_Bohr3=tensor_ry.tolist(), stress_GPa=gpa.tolist(),
+                        mean_tensile_stress_GPa=mean, compression_pressure_GPa=-mean,
+                        strains=strains.tolist(), derivatives_Ry=values.tolist(), explicit_Ry=values.tolist(),
+                        strain_explicit_contributions=fixed_rows, full_tensor_within_symmetry=True,
+                        stress_ready=True, diagnostic_only=False, stress_applied=False,
+                        scope="nonmagnetic SOC at fixed material charge, local Sigma, IN1 EF and correlated axes")
+
         # For the hydrostatic-only case one forward source needs no covector
         # files. Multiple strains and joint stress/force readouts amortize
         # the exact transpose and geometry sweep over all the directions.
@@ -781,19 +859,18 @@ class SOCScreenedForce:
             elif not pressure:
                 forces = np.zeros((self.mat.s.nat, 3))
         if tensor:
-            from lapw_total_stress import stress_from_contractions
-            from stress_response_adjoint import RY_BOHR3_TO_GPA
-
+            from wien_response_operators import hydrostatic_transport_source
             explicit = np.array([p["fixed_charge_derivative_Ry"] for p in partials])
             if not share_strain:
                 induced = np.array([solution @ source for source in strain_sources])
             values = explicit + induced
             sigma = stress_from_contractions(strains, values, self.geo.volume)
-            info["central"] = dict(kpoints=cache["total"], retained_bands=self.model.eps.shape[1],
-                                   fixed_number=self.fixed_number, dmft_spin_channels=1,
-                                   normalization_enabled=self.norm.enabled, common_mu_Ry=self.model.meta.mu,
-                                   mpi_ranks=self.parallel.size, central_valence_relative_error=closure)
-            info["charge_fixed_point"] = dict(warning_threshold=1e-5, within_threshold=True)
+            # The screened split is expressed at fixed native coefficients.
+            # Ordinary stress holds material charge fixed, adding c . tau
+            # to the explicit derivative for affine volume transport.
+            tau = hydrostatic_transport_source(self.pc.input_density).vector()
+            ordinary = explicit + np.trace(strains, axis1=1, axis2=2)/3 * (self.charge_gradient @ tau)
+            info["fixed_input_stress_Ry_Bohr3"] = stress_from_contractions(strains, ordinary, self.geo.volume).tolist()
             info["timings"] = dict(adjoint_solve_seconds=report["seconds"],
                                    total_seconds=self.parallel.reduce(time.monotonic() - self.start_time, "max"))
             if atomic_forces:
@@ -858,6 +935,8 @@ def main():
         action="store_true",
         help="evaluate only the frozen-radial operator term for ordinary FOR",
     )
+    diagnostic.add_argument("--fixed-input-stress", action="store_true",
+                            help="ordinary SOC stress at fixed material charge and IN1 EF; skip screening")
     a.add_argument("--mpi", action="store_true")
     a.add_argument("--cache-mb", type=float, default=128.0)
     a.add_argument("--kpoint-cache-mb", type=float, default=None,
@@ -866,6 +945,8 @@ def main():
                    help="relative error in each Matsubara factor; zero uses full frequencies")
     a.add_argument("--rtol", type=float, default=1e-8)
     args = a.parse_args()
+    if args.fixed_input_stress and (not args.stress or args.atomic_forces or args.force_atoms):
+        a.error("--fixed-input-stress requires --stress and uses the native ordinary forces")
     if args.atomic_forces and not args.stress:
         a.error("--atomic-forces accompanies --stress")
     if args.stress and (args.soc_operator_only or args.fixed_charge_only):
@@ -909,7 +990,7 @@ def main():
             kpoint_cache_mb=args.kpoint_cache_mb,
             parallel=par,
             fixed_number=details.get("response_policy", details["physical_policy"])["fixed_number"],
-            operator_only=args.soc_operator_only,
+            operator_only=args.soc_operator_only, fixed_input_stress=args.fixed_input_stress,
             progress=progress,
         )
         report = (
@@ -920,7 +1001,7 @@ def main():
                 rtol=args.rtol,
                 fixed_charge_only=args.fixed_charge_only,
                 pressure=args.pressure, frequency_rtol=args.frequency_rtol,
-                tensor=args.stress, atomic_forces=args.atomic_forces,
+                tensor=args.stress, atomic_forces=args.atomic_forces, fixed_input_stress=args.fixed_input_stress,
             )
         )
         if par.root:

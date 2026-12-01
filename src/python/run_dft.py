@@ -1,31 +1,47 @@
 #!/usr/bin/env python
 # @Copyright 2007 Kristjan Haule
-import sys, subprocess
-import shlex, tempfile
+import sys
+import shlex
+from contextlib import contextmanager, ExitStack
+from tempfile import TemporaryDirectory
+from dft_runlog import failure_case, log_launch, log_timestamp, report_failure, run_command
 from pathlib import Path
 import re, os, glob, shutil, socket, time
 from os.path import getsize
 import numpy
 import copy
 import glob
-from datetime import date,datetime
-from utils import shellcmd
 
-def Step(cmd, fday):
-    dt = datetime.now().strftime("%B %d  %H:%M:%S %Y")
-    with open(':log', 'a') as logs:
-        logs.write(dt+' '+cmd+'\n')
-    #print(cmd)
-    print('>%-10s' % cmd.split()[1],  '( '+dt+' )', file=fday)
-    fday.flush()
-    #subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
-    (out, err, retit) = shellcmd(cmd)
-    print(out.decode('UTF-8'), file=sys.stdout, end='')
-    print(err.decode('UTF-8'), file=sys.stderr, end='')
-    if retit!=0:
-        sys.exit(1)
-    
-def Diff(case, fday):
+def dayfile_cycle(fday, cycle, cell_step=None):
+    context = f"    cell step {cell_step}" if cell_step is not None else ""
+    print(f"\n    cycle {cycle}     ({log_timestamp()}){context}\n", file=fday, flush=True)
+
+
+def Step(cmd, fday, *, record_launch=True, temporary_input=None):
+    args = shlex.split(cmd)
+    launcher = Path(args[0]).name
+    # Native x records its own invocation. Direct executables (including
+    # MIXER with a private definition during relaxation) need a driver entry.
+    if record_launch and launcher not in ('x', 'x_lapw'):
+        log_launch(launcher, args[1:])
+    # In the dayfile show the calculation step and its flags in columns.
+    # The full date is in the cycle heading. The time here marks the launch.
+    if launcher in ('x', 'x_lapw', 'x_dmft.py') or args[0] == sys.executable:
+        name, flags = Path(args[1]).name, args[2:]
+    else:
+        name, flags = launcher, args[1:]
+    # Only abbreviate an input created by this driver. Keep the actual argv
+    # for execution and the launch log, including any user-supplied paths.
+    display_flags = ' '.join(
+        '<temp>/' + shlex.quote(Path(arg).name) if arg == temporary_input else shlex.quote(arg)
+        for arg in flags
+    )
+    print(f">   {name:<8}  {display_flags:<24}  ({time.strftime('%H:%M:%S')})",
+          file=fday, flush=True)
+    run_command(args, parent_reports=launcher == 'x_dmft.py')
+
+
+def Diff(case, fday, cycle=None):
     with open(case+'.scf', 'r') as fs:
         dat = fs.readlines()
 
@@ -49,168 +65,12 @@ def Diff(case, fday):
     # Equal printed SCF energies are a valid zero change at output precision.
     # Keep it zero: the caller also requires the charge residual to converge.
     # Insufficient energy history is handled by the fallback above.
-    print(':ENERGY convergence: '+str(dene))
-    print(':CHARGE convergence: '+str(drho))
-    print(':ENERGY convergence: '+str(dene),file=fday)
-    print(':CHARGE convergence: '+str(drho),file=fday)
-    fday.flush()
+    for stream in (sys.stdout, fday):
+        if cycle is not None:
+            print(f'in cycle {cycle}', file=stream)
+        print(':ENERGY convergence: '+str(dene), file=stream)
+        print(':CHARGE convergence: '+str(drho), file=stream, flush=True)
     return (drho, dene)
-
-def CheckError(step):
-    if os.path.exists(step+'.error') and os.path.getsize(step+'.error')>0 :
-        message = open(step+'.error','r').readlines()
-        print(message)
-        return True
-    else:
-        return False
-
-def spinor_scf(up_file, down_file):
-    """Trace the charge and vector observables written by nonmagnetic LAPW2."""
-    # Ordinal atom labels and field widths are part of the WIEN SCF interface.
-    # Band energies, entropy and occupations refer to a *single* common SOC
-    # spectrum. Keep those records once. Match local quantities by atom tag.
-    rows = up_file.read_text().splitlines(keepends=True)
-    local_tag = re.compile(r'^:(CHA(?:\d{3}|  )|QTL\d{3}|EP[LH]\d{3}|VZZ\d{3}|F(?:VA|SU)\d{3}|STR_VAL\d{3}):')
-    down = {}
-    for line in down_file.read_text().splitlines(keepends=True):
-        tag = local_tag.match(line)
-        if tag:
-            if tag[1] in down:
-                raise ValueError(f'Duplicate LAPW2 record {tag[1]} in {down_file}')
-            down[tag[1]] = line
-    if 'CHA  ' not in down:
-        raise ValueError(f'Missing total valence charge in {down_file}')
-    for i, line in enumerate(rows):
-        match = local_tag.match(line)
-        if not match:
-            continue
-        key = match[1]
-        other = down.pop(key)
-        if line == other:
-            continue
-        prefix = match[0]
-        if key.startswith('CHA') or (key.startswith('VZZ') and '=' in line):
-            # The first '=' precedes the charge. Preserve RMT and atom labels.
-            left, field = line.split('=', 1)
-            a = re.match(r'(\s*[-+\d.]+)(.*)', field.rstrip('\n'))
-            b = float(other.split('=', 1)[1].split()[0])
-            v = (float(a[1]) + b) / 2
-            prec = len(a[1].split('.')[1])
-            rows[i] = f'{left}={v:{len(a[1])}.{prec}f}{a[2]}\n'
-            continue
-        fields = line[len(prefix):].split()
-        fields_dn = other[len(prefix):].split()
-        if key.startswith(('FVA', 'FSU')):
-            if fields[0] != fields_dn[0]:
-                raise ValueError(f'Inconsistent LAPW2 atom labels for {key}')
-            force = (numpy.array(fields[2:], float) + numpy.array(fields_dn[2:], float)) / 2
-            # Average the Cartesian components first: |(Fu+Fd)/2| can be zero
-            # even if both one-component force magnitudes are large.
-            rows[i] = prefix + f'{fields[0]:>9}' + ''.join(
-                f'{v:20.12f}' for v in (numpy.linalg.norm(force), *force)) + '\n'
-            continue
-        a, b = numpy.array(fields, float), numpy.array(fields_dn, float)
-        avg = (a + b) / 2
-        if key.startswith(('EPL', 'EPH')):
-            # LAPW1 can use the partial-charge energy centers. Combine their
-            # first moments, then divide by the combined partial charge.
-            q = a[::2] + b[::2]
-            e = numpy.divide(a[::2]*a[1::2] + b[::2]*b[1::2], q,
-                             out=avg[1::2].copy(), where=q != 0)
-            body = '  '.join(f'{w:8.4f}{v:8.4f}' for w, v in zip(q/2, e))
-        elif key.startswith('QTL'):
-            body = ''.join(f'{v:7.4f}' for v in avg)
-        elif key.startswith('VZZ'):
-            body = ' '*8 + ''.join(f'{v:12.5f}' for v in avg[:-1]) + f'{avg[-1]:12.3f}'
-        else:  # STR_VAL: Cartesian components of one tensor row
-            body = '  ' + ''.join(f'{v:20.12f}' for v in avg)
-        rows[i] = prefix + body + '\n'
-    if down:
-        raise ValueError(f'Unpaired lower-spinor SCF records: {sorted(down)}')
-    return ''.join(rows)
-
-
-def stage_soc_in1(in1, merged_scf, work):
-    """Stage the WIEN2k global linearization-energy update for the next mixer.
-
-    The two direct lapw2c calls bypass the postprocessing in x lapw2.
-    Both spinors share one Fermi level. Use that level once, after the spin
-    trace, and leave every radial, cutoff and band-selection record intact.
-    """
-    header, newline, basis = in1.read_bytes().partition(b'\n')
-    if not newline:
-        raise ValueError(f'Incomplete LAPW1 input in {in1}')
-    # Older WIEN inputs may omit EF entirely. LAPW1 then uses 0.5 Ry.
-    field = re.search(rb'\bEF\s*=\s*([^\s,]+)', header)
-    old = float(field[1].replace(b'D', b'E').replace(b'd', b'e')) if field else 0.5
-    records = [row for row in merged_scf.read_text().splitlines() if row.startswith(':FER  :')]
-    if len(records) != 1 or '=' not in records[0]:
-        raise ValueError(f'Expected one common :FER record in {merged_scf}')
-    raw = records[0].split('=', 1)[1].split()[0]
-    # Keep the x lapw2 fallback for a native output field full of asterisks.
-    ef = 1.5 if raw == '**************' else float(raw.replace('D', 'E').replace('d', 'e'))
-    if not numpy.isfinite([old, ef]).all():
-        raise ValueError(f'Non-finite linearization reference in {in1} or {merged_scf}')
-
-    # Normal x lapw2 step: mix two thirds of the change, bounded by 0.6 Ry.
-    # MIXER reads the three numbers in order: proposed, previous, raw EF.
-    mixed = old + numpy.clip((ef - old) * (2.0 / 3.0), -0.6, 0.6)
-    values = f'  EF={mixed:.13f} Old {old:.13f} {ef:.13f}'.encode('ascii')
-    updated = work / in1.name
-    updated.write_bytes(header[:5] + values + b'  (WFFIL, WFPRI, ENFIL, SUPWF)\n' + basis)
-    shutil.copymode(in1, updated)
-    return updated
-
-
-def complex_soc_lapw2(case, wienroot, dmftroot, fday):
-    """Use both components of the same nonmagnetic, complex SOC eigensystem."""
-    # In a complex cell the two spinor components at a representative k
-    # need not have the same spatial density or force. LAPW2 takes one vector
-    # file per invocation. Its nonmagnetic convention gives each pass the
-    # full scalar degeneracy, hence the spin trace is the arithmetic mean.
-    # Both passes must keep the *same* occupation, scalar potential, and
-    # nonmagnetic normso convention (selecting -dn changes those inputs).
-    Step(shlex.join([str(Path(wienroot)/'x'), 'lapw2', '-d', '-c', '-so', '-f', case]), fday)
-    lines = Path('lapw2.def').read_text().splitlines(keepends=True)
-    with tempfile.TemporaryDirectory(prefix='soc2_', dir='.') as stage:
-        work = Path(stage)
-        scf_files = []
-        for suffix in ('', 'dn'):
-            scf_file = work / (case + '.scf2' + suffix)
-            scf_files.append(scf_file)
-            names = {8: work / (case + '.clmval' + suffix), 21: scf_file}
-            definition = work / ('lapw2' + suffix + '.def')
-            updated = []
-            for line in lines:
-                unit, filename, rest = line.split("'", 2)
-                number = int(unit.strip().rstrip(','))
-                if number in (10, 30):
-                    filename += suffix
-                    if not Path(filename).is_file() or Path(filename).stat().st_size == 0:
-                        raise FileNotFoundError(f'Missing SOC input {filename}')
-                elif number in names:
-                    filename = str(names[number])
-                elif number == 6 and suffix:
-                    filename += suffix  # keep the two detailed LAPW2 logs
-                updated.append(f"{unit}'{filename}'{rest}")
-            definition.write_text(''.join(updated))
-            Step(shlex.join([str(Path(wienroot)/'lapw2c'), str(definition)]), fday)
-            if CheckError(str(definition.with_suffix(''))):
-                raise RuntimeError(f'LAPW2 failed for {definition.stem}')
-        merged = work / 'spin_trace.scf2'
-        merged.write_text(spinor_scf(*scf_files))
-        (work / (case + '.struct')).symlink_to(Path(case + '.struct').resolve())
-        subprocess.run([str(Path(dmftroot)/'combineud'), case], cwd=work, check=True)
-        charge = work / (case + '.clmval_aver')
-        if not charge.stat().st_size:
-            raise RuntimeError('Empty SOC spin-traced valence charge')
-        # Publish only after both native runs and the charge/SCF merges succeed.
-        in1 = Path(case + '.in1c')
-        updated_in1 = stage_soc_in1(in1, merged, work)
-        charge.replace(case + '.clmval')
-        merged.replace(case + '.scf2')
-        updated_in1.replace(in1)
-
 
 def scf(case, wopt, outfile='.scf'):
     def SearchScf(ist,KEY,dat):
@@ -349,9 +209,21 @@ def scf(case, wopt, outfile='.scf'):
     for i in scfs:
         if os.path.exists(case+'.scf'+i):
             dat += '\n------- '+case+'.scf'+i+' --------\n'
-            dat += open(case+'.scf'+i,'r').readlines()
+            with open(case+'.scf'+i) as contribution:
+                if wopt.get('field_backend') == 'edmft' and i in ('c', 'cup', 'cdn'):
+                    # Stock NREL LCORE can emit its core kinetic stress even in
+                    # TOT/FOR mode. The independent response assembles the full
+                    # tensor separately, including this core term. Supplying the
+                    # core alone makes stock MIXER publish a spurious pressure.
+                    dat.extend(line for line in contribution if not line.startswith(':STR_CORE'))
+                else:
+                    dat.extend(contribution)
 
     with open(case+outfile, 'a') as fs:
+        if wopt.get('force_only'):
+            # A lone component (e.g. from LCORE) makes native MIXER
+            # report a partial stress in a calculation requesting forces.
+            dat = [line for line in dat if not line.startswith(':STR_')]
         fs.writelines(dat)
 
 def scfm(case):
@@ -370,39 +242,58 @@ def scf1(case):
         if os.path.exists(name) and os.path.getsize(name)>0:
             shutil.copy2(name, name+'_old')		#save last cycle
 
-def check_native(step):
-    if CheckError(step):
-        raise RuntimeError(f"{step} reported an error; see {step}.error")
-
-
 def electronic_step(case, wopt, rw, rt, fday):
-    cc = ' -c' if wopt['cmplx'] else ''
-    so = bool(wopt['so'])
-    Step(rw+'/x lapw0 -f '+case, fday)
-    check_native('lapw0')
-    Step(rt+'/x_dmft.py lapw1', fday)
-    check_native('lapw1')
-    if so:
-        Step(rt+'/x_dmft.py lapwso', fday)
-        check_native('lapwso')
-        if cc:
-            complex_soc_lapw2(case, rw, rt, fday)
-        else:
-            Step(rw+'/x lapw2 -so -f '+case, fday)
-    else:
-        Step(rw+'/x lapw2'+cc+' -f '+case, fday)
-    if not (so and cc):
-        check_native('lapw2')
-    Step(rw+'/x lcore -f '+case, fday)
-    check_native('lcore')
+    own = wopt.get('field_backend') == 'edmft'
+    native = str(Path(rw)/'x')
+    launcher = str(Path(rt)/'x_dmft.py') if own else native
+    complex_flag = ['-c'] if wopt['cmplx'] else []
+    spin_orbit = bool(wopt['so'])
+    if own and (spin_orbit or wopt['updn']):
+        raise ValueError('the eDMFT DFT backend requires nonmagnetic scalar bands; use --w2k for native WIEN2k')
+    backend_flag = ['--edmft'] if own else []
+    fft = wopt.get('field_fft')
+    fft_args = ['--field-fft', *map(str, fft)] if own and fft else []
 
-    scf(case, wopt)
+    def run(args, *, record_launch=True):
+        Step(shlex.join(args), fday, record_launch=record_launch)
+
+    def step(command, name, *args):
+        # Both x and x_dmft.py record the DFT steps they launch.
+        run([command, name, '-f', case, *args], record_launch=False)
+
+    step(launcher, 'lapw0', *backend_flag, *fft_args)
+    step(launcher, 'lapw1', *backend_flag, *complex_flag)
+    if spin_orbit:
+        step(launcher, 'lapwso', *backend_flag, *complex_flag)
+    if spin_orbit and complex_flag:
+        from dftRho.dft_soc_lapw2 import complex_soc_lapw2
+        complex_soc_lapw2(case, rw, rt, run)
+    else:
+        so_flags = ['-so'] if spin_orbit else []
+        step(launcher, 'lapw2', *backend_flag, *complex_flag, *so_flags)
+    step(native, 'lcore')
+
+    scf(case, dict(wopt, force_only=active_mode(case, wopt) == 'FORT'))
     scf1(case)
 
 
-def mixer_step(case, rw, fday):
-    Step(rw+'/x mixer -f '+case, fday)
-    check_native('mixer')
+def active_mode(case, wopt):
+    in2 = Path(case + '.in2' + wopt['cmplx'])
+    return in2.read_text().split()[0].upper() if in2.is_file() else ''
+
+
+def moving_mixer(case):
+    inm = Path(case+'.inm')
+    return inm.is_file() and inm.read_text().lstrip()[:5].strip().upper() in ('MSR1A', 'MSR2A', 'MSECA')
+
+
+def mixer_step(case, rw, fday, field_backend='wien2k'):
+    atomic_mixing = moving_mixer(case)
+    if field_backend == 'edmft' and atomic_mixing:
+        from dft_mixer import stock_atomic_mixer
+        stock_atomic_mixer(case, Path(rw), lambda args: Step(shlex.join(map(str, args)), fday))
+    else:
+        Step(shlex.join([rw+'/x', 'mixer', '-f', case]), fday)
     scfm(case)
 
 
@@ -428,17 +319,22 @@ def relax_dft(case, wopt, rt, rw, controls, fday):
     if wopt['so'] or any(p.is_file() and p.stat().st_size for p in spin_inputs):
         raise ValueError("screened DFT cell relaxation currently requires a scalar, spin-unpolarized calculation")
     in2 = Path(case + '.in2' + wopt['cmplx'])
-    from lapw_dft_fermi import native_temperature
+    from dftRho.lapw_dft_fermi import native_temperature
     native_temperature(in2)  # Fail before moving atoms or changing the density.
     params = dict(relax.DEFAULTS, relax=True, cc=controls.cc,
                   relax_pressure=controls.pressure or 0.0)
     if controls.cell_steps is not None:
         params['relax_max_steps'] = controls.cell_steps
+    for name in ('relax_force_tol', 'relax_stress_tol', 'relax_max_strain'):
+        value = getattr(controls, name)
+        if value is not None:
+            params[name] = value
     relax.options(params)
     scf_file = Path(case + '.scf')
     struct = Path(case + '.struct')
 
     def measure(step, opts):
+        predictor = relax.read_json(step.parent/'predictor.json')
         force_tol = opts['relax_force_tol']
         mode = None
         previous_energy = None
@@ -447,29 +343,39 @@ def relax_dft(case, wopt, rt, rw, controls, fday):
         charge_ready = False
         small_forces = 0
         for it in range(1, controls.Nitt + 1):
+            dayfile_cycle(fday, it, cell_step=step.name)
             # STRFT needs a fresh LAPW2 valence stress and the matching pre-MIXER
             # density. A converged FOR cycle alone cannot supply this snapshot.
             relax.set_mode(case + '.in0', 'STR' if final else 'TOT')
             relax.set_mode(in2, 'STRFT' if final else 'FOR')
             before = relax.digest(struct)
+            in1 = Path(case + '.in1' + wopt['cmplx'])
+            original = in1.read_bytes() if final and wopt.get('field_backend') == 'edmft' else None
             s = relax.structure(struct)
             offset = scf_file.stat().st_size if scf_file.exists() else 0
             electronic_step(case, wopt, rw, rt, fday)
             with scf_file.open('rb') as stream:
                 stream.seek(offset)
                 force = relax.native_forces(stream.read().decode(), s)
+            ordinary = force.copy()
+            delta, refresh = relax.previous_force_correction(predictor, s, opts)
+            if delta is not None:
+                force += delta
+                with scf_file.open('a') as stream:
+                    stream.write(relax.correction_rows(delta, s))
             peak = float(max(numpy.linalg.norm(force, axis=1)))
             # Charge changes can move the force across the threshold. Keep the
             # atoms held until the new charge converges before deciding to move
             # them again; toggling on every crossing discards useful Broyden history.
             small_forces = small_forces + 1 if peak <= force_tol else 0
             hold = (mode == 'MSR1' and not release) or (charge_ready and small_forces >= 2) or peak == 0
+            hold = hold or refresh
             desired = 'MSR1' if hold else 'MSR1a'
             if desired != mode:
                 relax.reset_mixer_history(case, step.parent, f'{step.name} starting {desired}')
                 relax.set_mode(case + '.inm', desired)
                 mode = desired
-            mixer_step(case, rw, fday)
+            mixer_step(case, rw, fday, wopt.get('field_backend', 'wien2k'))
             drho, energy = mixer_observables(case)
             energy_ready = previous_energy is not None and abs(energy - previous_energy) <= controls.ec
             previous_energy = energy
@@ -477,43 +383,89 @@ def relax_dft(case, wopt, rt, rw, controls, fday):
             held = mode == 'MSR1'
             if held and before != relax.digest(struct):
                 raise RuntimeError("MIXER changed the geometry during a fixed-position measurement")
+            force_label = 'FOR+scrn' if delta is not None else 'FOR'
             relax.log(step.parent, f"{step.name}.{it:03d} {mode:<5} "
                       f"{'(posi.-held)' if held else '(int.-relax)'} "
-                      f"{'STRFT' if final else 'FOR':<8} {peak:9.5f} mRy/Bohr, "
+                      f"{force_label:<8} {peak:9.5f} mRy/Bohr, "
                       f"rho {drho:9.2e} (<={relax.compact_number(controls.cc)},{'yes' if met else 'no'})")
             charge_ready = met
             electronic_ready = met and energy_ready
             release = held and electronic_ready and peak > force_tol
-            ready = held and electronic_ready and peak <= force_tol
+            ready = held and electronic_ready and (peak <= force_tol or refresh)
             if final and ready:
                 break
             final = ready
         else:
             raise RuntimeError(f"{step.name} reached -N before internal positions and charge converged")
 
-        relax.log(step.parent, f"{step.name} solving screened DFT stress at fixed positions")
-        result = execute(case, root=Path(rt).resolve(), wien_root=Path(rw).resolve())
+        relax.log(step.parent, f"{step.name} solving screened DFT forces and stress at fixed positions")
+        with measured_band_input(in1, original) as saved_input:
+            result = execute(case, root=Path(rt).resolve(), wien_root=Path(rw).resolve(),
+                             field_backend=wopt.get('field_backend', 'wien2k'), band_input=saved_input,
+                             report_copy=step/'stress_report.json')
         if before != relax.digest(struct):
             raise RuntimeError("geometry changed during the DFT stress measurement")
-        # The response report remains readable after removing the large, isolated
-        # central LAPW matrix exports. Failed solves retain their diagnostics.
+        # Each geometry owns its compact report. The next measurement can
+        # safely reuse the case-wide DFT workspace.
         saved = step / 'measured.struct'
         shutil.copyfile(struct, saved)
         report = Path(result['report'])
+        measured = numpy.asarray(result['screened_force_mRy_Bohr'])
+        if measured.shape != ordinary.shape or not numpy.isfinite(measured).all():
+            raise ValueError("invalid screened DFT force measurement")
         relax.atomic_json(step / 'measurement.json', dict(
-            structure=str(saved), stress_GPa=result['screened_GPa'], force_mRy_Bohr=force.tolist(),
-            force_source='native WIEN2k', charge_distance=drho, charge_converged=met,
+            structure=str(saved), stress_GPa=result['screened_GPa'], force_mRy_Bohr=measured.tolist(),
+            correction=(measured-ordinary).tolist(), ordinary_force=ordinary.tolist(),
+            force_source='screened DFT', charge_distance=drho, charge_converged=met,
             report=str(report), report_sha256=relax.digest(report), reference_id=result['reference_id']))
-        work = Path(result['workspace'])
-        shutil.rmtree(work/'central')
-        shutil.rmtree(work/'reference')
 
-    relax.run(case, params, dft_measure=measure)
+    relax.run(case, params, dft_measure=measure, dft_backend=wopt.get('field_backend', 'wien2k'))
 
 
-if __name__ == '__main__':
+@contextmanager
+def temporary_measurement_mode(path, mode):
+    """Override the first WIEN input field; keep the other fields and any shared input private."""
+    from structure_relaxation import atomic_write
+
+    path = Path(path)
+    original = path.read_bytes()
+    first_field = re.compile(rb"([ \t]*)([^ \t\r\n]+)([ \t]*)")
+    header = first_field.match(original)
+    if not header:
+        raise ValueError(f"missing mode on the first line of {path}")
+    token = mode.encode()
+    if header[2] == token:
+        yield
+        return
+
+    # Preserve the starting column of the next field whenever the new token fits.
+    start, end = header.start(2), header.end()
+    width = max(end - start, len(token) + bool(header[3]))
+    field = token.ljust(width)
+    active = original[:start] + field + original[end:]
+    with TemporaryDirectory(dir=path.parent, prefix='.dft-input-') as folder:
+        saved = Path(folder) / 'original'
+        shutil.copy2(path, saved, follow_symlinks=False)
+        atomic_write(path, active)  # Replace the local entry, even for a shared-input symlink.
+        try:
+            yield
+        finally:
+            if path.is_file() and not path.is_symlink():
+                current = path.read_bytes()
+                if current == active:
+                    saved.replace(path)
+                else:
+                    # A user may edit XC or another line while SCF is running.
+                    # Undo only our field. Keep a newly chosen mode as supplied.
+                    now = first_field.match(current)
+                    if now and now[2] == token:
+                        restored = original[start:end] if now[2] + now[3] == field else header[2] + now[3]
+                        atomic_write(path, current[:now.start(2)] + restored + current[now.end():])
+
+
+def parse_options():
     usage = """%prog [ options ]
-    Converge a WIEN2k DFT calculation using the eDMFT LAPW1 driver.
+    Converge a DFT calculation with the eDMFT scalar LAPW implementation (default) or native WIEN2k (--w2k).
     With --relax, optimize the internal coordinates and cell at the requested pressure.
     """
     import optparse
@@ -522,56 +474,90 @@ if __name__ == '__main__':
     parser.add_option('-c', '--cc',     dest='cc', type='float', default=None, help="charge tolerance (SCF 1e-3, relaxation 1e-6)")
     parser.add_option('-e', '--ec',     dest='ec', type='float', default=1e-4, help="energy convergence criteria")
     parser.add_option('--relax', action='store_true', default=False,
-                      help="relax internal coordinates and cell with native DFT forces and screened DFT stress")
+                      help="relax the internal coordinates and cell")
+    parser.add_option('--relmax', dest='relax_max_strain', type='float', metavar='STRAIN',
+                      help="maximum absolute principal log strain per cell step with --relax (default 0.01)")
+    parser.add_option('--ftol', dest='relax_force_tol', type='float', metavar='FORCE',
+                      help="maximum screened force norm per atom for --relax (mRy/Bohr, default 0.5)")
+    parser.add_option('--stol', dest='relax_stress_tol', type='float', metavar='GPa',
+                      help="maximum absolute principal stress residual for --relax (GPa, default 0.02)")
     parser.add_option('--pressure', type='float', default=None, metavar='GPa',
                       help="external pressure for --relax (positive compression, default 0 GPa)")
     parser.add_option('--cell-steps', type='int', default=None, metavar='N',
                       help='maximum cell measurements in one relaxation invocation (default 20)')
-    # Next, parse the arguments
-    (options, args) = parser.parse_args()
-    
-    if args or (not options.relax and (options.pressure is not None or options.cell_steps is not None)):
-        parser.error("use --relax with --pressure or --cell-steps and run in the WIEN case directory")
+    parser.set_defaults(field_backend='edmft')
+    parser.add_option('--edmft', action='store_const', dest='field_backend', const='edmft',
+                      help="use eDMFT potential, bands, density, forces and response with stock WIEN2k")
+    parser.add_option('--w2k', action='store_const', dest='field_backend', const='wien2k',
+                      help='use native WIEN2k for DFT')
+    parser.add_option('--field-backend', type='choice', choices=('wien2k','edmft'),
+                      help='select the DFT backend (default: edmft)')
+    parser.add_option('--field-fft', type='int', nargs=3, metavar='NX NY NZ',
+                      help='dftPot global FFT shape; default from case.in0 and charge stars')
+    modes = {'FOR': 'ordinary forces', 'FORT': 'screened forces',
+             'STR': 'fixed-input stress', 'STRT': 'screened stress',
+             'STRF': 'fixed-input stress and ordinary forces', 'STRFT': 'screened stress and forces'}
+    for mode, description in modes.items():
+        parser.add_option('--' + mode.lower(), dest='measurement_modes', action='append_const', const=mode,
+                          help=description + ' for this run')
+    options, args = parser.parse_args()
+
+    requested = set(options.measurement_modes or [])
+    if len(requested) > 1:
+        parser.error('choose one measurement flag; use --strf or --strft for forces and stress together')
+    options.measurement = next(iter(requested), None)
+    if options.measurement and options.relax:
+        parser.error('--relax selects its own force and stress modes; use measurement flags for a separate run')
+    if args and options.relax:
+        parser.error("--relax takes no value. Use --relax --relmax STRAIN to set the cell-step limit.")
+    if args:
+        parser.error("unexpected positional arguments; run in the WIEN case directory")
+    if not options.relax and any(value is not None for value in (
+            options.pressure, options.cell_steps, options.relax_force_tol, options.relax_stress_tol, options.relax_max_strain)):
+        parser.error("--pressure, --cell-steps, --ftol, --stol and --relmax require --relax")
+    for flag, value in (('--relmax', options.relax_max_strain), ('--ftol', options.relax_force_tol),
+                        ('--stol', options.relax_stress_tol)):
+        if value is not None and not (numpy.isfinite(value) and value > 0):
+            parser.error(f"{flag} requires a finite, positive value")
+    if options.field_fft and (options.field_backend != 'edmft' or min(options.field_fft) < 1):
+        parser.error('--field-fft requires positive dimensions and --field-backend edmft')
     if options.cc is None:
         options.cc = 1e-6 if options.relax else 1e-3
     if options.Nitt < 1 or not all(numpy.isfinite(x) and x > 0 for x in (options.cc, options.ec)):
         parser.error("iteration count and tolerances must be positive")
 
+    return options
+
+
+def select_case(relax):
+    cases = [os.path.splitext(name)[0] for name in glob.glob('*.struct')]
+    cases = [case for case in cases if Path(case + '.clmsum').is_file()]
+    if not cases:
+        raise ValueError('no .struct with a matching .clmsum for the DFT run')
+    if relax and len(cases) > 1:
+        raise ValueError('multiple cases with a matching clmsum; use a separate case directory')
+    return cases[-1]
+
+
+def run_case(case, options, fday):
     wopt={'cmplx':'', 'so':'', 'm_extn':'', 'updn':''}  
     # cmplx : no-inversion, 
     # so    : spin-orbit coupling present
     # m_extn: dmft is spin polarized
     # updn  : core-is-spin-polarized
     
+    wopt.update(field_backend=options.field_backend, field_fft=options.field_fft)
     rt = os.environ['WIEN_DMFT_ROOT']
     rw = os.environ['WIENROOT']
-    
-    MPI = ''
-    if os.path.exists('mpi_prefix.dat'):
-        MPI = open('mpi_prefix.dat', 'r').readline().strip()
-    
-    #fh_info = open('dft_info.out', 'w')
-
-    #sys.stdout = fh_info
-    #fh_info = sys.stdout
-    
-    case=''
-    for name in glob.glob('*.struct'):
-        case0 = os.path.splitext(name)[0]
-        #print(('case0='+case0))
-        if (os.path.isfile(case0+'.clmsum')):
-            if case and options.relax:
-                parser.error('multiple cases with a matching clmsum; use a separate case directory')
-            case = case0
-            #print(('case='+case))
-    if not case:
-        print('Could not find case, hence exiting')
-        sys.exit(1)
-    
+    # Sites can keep stock and patched installations side by side. Every child
+    # (including the stock x script) must see the same selected WIENROOT.
+    if options.field_backend == 'edmft':
+        local_stock = Path(rt)/'wien2k_stock'
+        rw = os.environ.get('WIENROOT_STOCK') or (str(local_stock.resolve()) if local_stock.is_dir() else rw)
+        os.environ['WIENROOT'] = rw
     # Info file
-    fday = open(case+'.dayfile', 'w')
     print('Calculating '+case+' in '+os.getcwd()+'\n'+'on '+socket.gethostname()+' with PID '+str(os.getpid()), file=fday)
-    print('\n\n', file=fday)
+    print(f'DFT backend: {options.field_backend}   WIENROOT: {rw}', file=fday)
     
     cc, so = '', False
     # Checking noncentrosymmetric
@@ -587,12 +573,52 @@ if __name__ == '__main__':
 
     if options.relax:
         relax_dft(case, wopt, rt, rw, options, fday)
-        sys.exit(0)
+        return
 
-    for i in range(options.Nitt):
+    with ExitStack() as inputs:
+        if options.measurement:
+            mode = options.measurement
+            potential = 'STR' if mode.startswith('STR') else 'TOT'
+            in2 = case + '.in2' + wopt['cmplx']
+            inputs.enter_context(temporary_measurement_mode(case + '.in0', potential))
+            inputs.enter_context(temporary_measurement_mode(in2, mode))
+            print(f'Measurement: {case}.in0={potential}, {in2}={mode} (this run)', file=fday, flush=True)
+        active = active_mode(case, wopt)
+        if active in ('FORT', 'STRT', 'STRFT') and moving_mixer(case):
+            if options.field_backend == 'wien2k':
+                # The native SCF loop owns the pre-MIXER force and the atomic
+                # stopping criterion. Its -NI preserves the requested mixer.
+                command = [rw+'/run_lapw', '-f', case, '-NI', '-cc', f'{options.cc:.12f}',
+                           '-ec', f'{options.ec:.12f}', '-i', str(options.Nitt)]
+                Step(shlex.join(command), fday)
+                return
+            raise ValueError('use run_dft.py --edmft --relax for screened forces with a moving mixer')
+        fixed_geometry_scf(case, options, fday, wopt, rw, rt)
+
+
+@contextmanager
+def measured_band_input(in1, original):
+    """Keep the exact IN1 from the band step if the live reference EF changed."""
+    if original is None or in1.read_bytes() == original:
+        yield None
+        return
+    with TemporaryDirectory() as tmp:
+        saved = Path(tmp)/in1.name
+        saved.write_bytes(original)
+        yield saved
+
+
+def fixed_geometry_scf(case, options, fday, wopt, rw, rt):
+    for cycle in range(1, options.Nitt + 1):
+        dayfile_cycle(fday, cycle)
+        mode = active_mode(case, wopt)
+        own = options.field_backend == 'edmft'
+        final_modes = ('STR', 'STRF', 'FORT', 'STRT', 'STRFT') if own else ('FORT', 'STRT', 'STRFT')
+        in1 = Path(case + '.in1' + wopt['cmplx'])
+        original = in1.read_bytes() if own and mode in final_modes and in1.is_file() else None
         electronic_step(case, wopt, rw, rt, fday)
-        mixer_step(case, rw, fday)
-        drho,dene = Diff(case, fday)
+        mixer_step(case, rw, fday, options.field_backend)
+        drho,dene = Diff(case, fday, cycle)
         succi = (drho<options.cc and dene<options.ec)
         if succi:
             # MIXER has just saved the density used by this last LAPW cycle as
@@ -600,8 +626,26 @@ if __name__ == '__main__':
             # an isolated snapshot, so its stress is paired with this cycle's
             # LAPW1 vectors and LAPW2 valence stress.  Never pay for the
             # screened response during unconverged charge iterations.
-            in2 = case + '.in2' + wopt['cmplx']
-            if open(in2).readline().split()[0].upper() in ('STRT', 'STRFT'):
-                Step(sys.executable+' '+rt+'/dft_stress_step.py --case '+case, fday)
+            if mode in final_modes:
+                command = [sys.executable, rt+'/dft_stress_step.py', '--case', case,
+                           '--field-backend', options.field_backend, '--summary']
+                with measured_band_input(in1, original) as saved:
+                    if saved is not None:
+                        command.extend(['--band-input', str(saved)])
+                        Step(shlex.join(command), fday, temporary_input=str(saved))
+                    else:
+                        Step(shlex.join(command), fday)
             break
-        
+    else:
+        raise RuntimeError(f'{case} reached -N {options.Nitt} before charge and energy converged')
+
+
+if __name__ == '__main__':
+    case = None
+    try:
+        options = parse_options()
+        case = select_case(options.relax)
+        with open(case + '.dayfile', 'w') as fday:
+            run_case(case, options, fday)
+    except (Exception, SystemExit, KeyboardInterrupt) as error:
+        sys.exit(report_failure('run_dft.py', case or failure_case(), error))

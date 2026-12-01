@@ -1,0 +1,25 @@
+#!/bin/sh
+# Keep WIEN2k's full CLI for native jobs. An explicit --edmft selects the
+# independent DFT driver; it parses and validates its own options.
+set -eu
+for arg do
+    if [ "$arg" = "--edmft" ]; then
+        # Translate the three native SCF options with different driver spellings.
+        for opt do
+            shift
+            case "$opt" in
+                -i) opt=-N ;;
+                -cc) opt=-c ;;
+                -ec) opt=-e ;;
+            esac
+            set -- "$@" "$opt"
+        done
+        exec "${WIEN_DMFT_ROOT:?Set WIEN_DMFT_ROOT to the eDMFT bin directory}/run_dft.py" "$@"
+    fi
+done
+native="${WIENROOT:?Set WIENROOT to the WIEN2k directory}/run_lapw"
+if [ "$native" -ef "$0" ]; then
+    echo 'Set WIENROOT to the WIEN2k installation, distinct from WIEN_DMFT_ROOT.' >&2
+    exit 2
+fi
+exec "$native" "$@"

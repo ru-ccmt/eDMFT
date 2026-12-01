@@ -585,3 +585,97 @@
  
     deallocate(nmap,outmap,hmap,dmap,nmap2,outmap2,hmap2, &
                rmesh,vry,dvry)
+@@ -772,7 +779,7 @@
+ 
+ 
+ subroutine rela_pulay_d_corr(nemin,nemax,jatom,alm,blm,clm, &
+-                             capd0lm,capd1lm,buf_corr)
++                             capd0lm,capd1lm,capdclm,buf_corr)
+    ! Exact scalar-relativistic replacement of the matching-coefficient
+    ! (D) part of the spherical incomplete-basis correction.
+    !
+@@ -800,8 +807,8 @@
+    !                    +l(l+1)f_i f_j/r^2]+(V-eps)f_i f_j }
+    !        - R^2 f_i(R) A_eps(R) f_j'(R).
+    !
+-   ! CAPD0/1 are the already validated derivatives of the APW matching
+-   ! coefficients.  Only their bra-side contraction belongs to this first
++   ! CAPD contains derivatives of the APW and local-orbital matching
++   ! coefficients. Only their bra-side contraction belongs to this first
+    ! Pulay line; radial-coordinate and angular Pulay responses are separate
+    ! terms and are deliberately not mixed into this diagnostic.
+ 
+@@ -812,7 +819,7 @@
+    use xa, only: e
+    use radial_functions, only: vr,rrad1,rade1,radp1,radpe1
+    use lo, only: ilo,loor,elo,a1lo,ap1lo
+-   use stress_kb, only: jlaplo1_02,jlaplo1_12
++   use stress_kb, only: jlaplo1_02,jlaplo1_12,g2_overlap
+    implicit none
+ 
+    integer, intent(in) :: nemin,nemax,jatom
+@@ -821,11 +828,12 @@
+                              clm((lmax2+1)*(lmax2+1),nume,nloat)
+    complex*16, intent(in) :: capd0lm(3,3,(lmax2+1)*(lmax2+1),nume), &
+                              capd1lm(3,3,(lmax2+1)*(lmax2+1),nume)
++   complex*16, intent(in) :: capdclm(3,3,(min(lmax2n,lomax)+1)**2,nume,nloat)
+    complex*16, intent(out) :: buf_corr(3,3,nume)
+ 
+    integer :: imax,l,m,lm,num,alpha,beta,jlo,ich,nchan,ir,ibra,jket
+    real*8 :: c_atomic,me,r,vpot,aeps,eps,llp1,sumf,boundary
+-   complex*16 :: exact_value,old_value,ket_coeff
++   complex*16 :: exact_value,old_value,ket(2+nloat),hket(2+nloat)
+    real*8, allocatable :: rmesh(:),funct(:)
+    real*8, allocatable :: f(:,:,:),df(:,:,:),fmat(:,:)
+ 
+@@ -836,7 +844,7 @@
+    nchan=nloat+2
+    allocate(rmesh(imax),funct(imax))
+    allocate(f(imax,0:lmax2n,nchan),df(imax,0:lmax2n,nchan))
+-   allocate(fmat(2,nchan))
++   allocate(fmat(nchan,nchan))
+    do ir=1,imax
+       rmesh(ir)=r0(jatom)*exp(dx(jatom)*dble(ir-1))
+    enddo
+@@ -864,7 +872,10 @@
+       do l=0,lmax2n
+          llp1=dble(l*(l+1))
+          fmat=0.d0
+-         do ibra=1,2
++         do ibra=1,2+ilo(l)
++            if(ibra>2) then
++               if(.not.loor(ibra-2,l)) cycle
++            endif
+             do jket=1,nchan
+                ! Channels beyond the actual LO count for this l remain
+                ! identically zero and are harmless, but skip them to avoid
+@@ -893,6 +904,17 @@
+ 
+          do m=-l,l
+             lm=l*(l+1)+m+1
++            ket=(0.d0,0.d0)
++            hket=(0.d0,0.d0)
++            ket(1)=alm(lm,num)
++            ket(2)=blm(lm,num)
++            hket(1)=(el(l)-eps)*ket(1)+ket(2)
++            hket(2)=(el(l)-eps)*ket(2)
++            do jlo=1,ilo(l)
++               if(.not.loor(jlo,l)) cycle
++               ket(2+jlo)=clm(lm,num,jlo)
++               hket(2+jlo)=(elo(l,jlo)-eps)*ket(2+jlo)
++            enddo
+             do alpha=1,3
+                do beta=1,3
+                   exact_value=conjg(capd0lm(alpha,beta,lm,num))*( &
+@@ -928,6 +950,11 @@
+                           jlaplo1_12(jlo,l))* &
+                           (elo(l,jlo)-eps)*clm(lm,num,jlo)
+                   enddo
++                  do jlo=1,ilo(l)
++                     if(.not.loor(jlo,l)) cycle
++                     exact_value=exact_value+conjg(capdclm(alpha,beta,lm,num,jlo))*sum(fmat(2+jlo,:)*ket)
++                     old_value=old_value+conjg(capdclm(alpha,beta,lm,num,jlo))*sum(g2_overlap(1+jlo,:,l,l)*hket)
++                  enddo
+                   buf_corr(alpha,beta,num)=buf_corr(alpha,beta,num)+ &
+                                              exact_value-old_value
+                enddo

@@ -10,16 +10,17 @@ retains their cancellations and adds no independent fitted stress term.
 
 import numpy as np
 from response_parallel import parallel_of
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from lapw_radial_energy_policy import searched_energy_derivatives
 from stress_response_adjoint import PairedOperator, ScreenedResponse
 
 
-def energy_direction(valence, energies):
+def energy_direction(valence, energies, *, with_density=True):
     """Joint band and direct spatial derivatives at fixed physical potential."""
     if hasattr(valence, "branches"):
-        pieces = [energy_direction(v, energies) for v in valence.branches]
-        return valence.bands.output.pack(*(x[0] for x in pieces)), .5 * sum(x[1] for x in pieces)
+        pieces = [energy_direction(v, energies, with_density=with_density) for v in valence.branches]
+        density = .5 * sum(x[1] for x in pieces) if with_density else None
+        return valence.bands.output.pack(*(x[0] for x in pieces)), density
     op = valence.bands.spherical
     c = op.coordinates
     nk, nr = c.raw_shape[:2]
@@ -66,6 +67,9 @@ def energy_direction(valence, energies):
     for a, l, k, ic, cols, p in op.projectors:
         if (a, l) in pt:
             raw[k, :, cols, ic] += p.action(*pt[a, l])[:nr]
+    band = c.pack(h, o, raw, hq, oq)
+    if not with_density:
+        return band, None
     direct = valence.direct
     dp = {a: None for a in direct.contexts}
     dz = {a: None for a in direct.contexts}
@@ -93,7 +97,7 @@ def energy_direction(valence, energies):
                 blocks.append(block.reshape(-1, ch.nband))
             dz[a].append(np.concatenate(blocks))
     density = direct.spatial.action(matching_dots=dz, primitive_dots=dp)
-    return c.pack(h, o, raw, hq, oq), density
+    return band, density
 
 
 class SearchedEnergyResponse:
@@ -113,11 +117,13 @@ class SearchedEnergyResponse:
         *,
         complex_vectors,
         library,
-        progress=None
+        progress=None,
+        fixed_input_only=False,
     ):
         parallel = parallel_of(state)
         maps, details = searched_energy_derivatives(
-            directory, case, complex_vectors=complex_vectors, library=library
+            directory, case, complex_vectors=complex_vectors, library=library,
+            scalar_solver=("dftKS" if getattr(state.valence, "matrix_quadrature", None) == "dftKS" else "wien2k24"),
         )
         self.state = state
         self.observable = observable
@@ -141,25 +147,30 @@ class SearchedEnergyResponse:
             self.A[i, sl] = mat[slots[0]]
             de = np.zeros(len(mat))
             de[slots] = 1
-            band, density = energy_direction(state.valence, {(a, l): de})
-            if getattr(state.valence.model, "electronic_model", "dmft") == "dft":
-                self.search_bands.append(band)
-            ch = state.chain
-            columns.append(
-                ch.normalization.matvec(
-                    ch.density.matvec(ch.electronic.matvec(band))
-                    + parallel.sum(density)
+            band, density = energy_direction(state.valence, {(a, l): de}, with_density=not fixed_input_only)
+            if not fixed_input_only:
+                if getattr(state.valence.model, "electronic_model", "dmft") == "dft":
+                    self.search_bands.append(band)
+                ch = state.chain
+                columns.append(
+                    ch.normalization.matvec(
+                        ch.density.matvec(ch.electronic.matvec(band))
+                        + parallel.sum(density)
+                    )
                 )
-            )
             direct.append(parallel.sum(observable.lattice.joint_gradient @ band))
             if progress is not None:
                 progress(i, item)
+        self.g = np.array(direct)
+        if fixed_input_only:
+            # Ordinary stress needs g.A.V_exp, with literal IN1 EF held fixed.
+            # The density columns P and charge Jacobian first enter in STRT.
+            return
         self.P = (
             np.column_stack(columns)
             if columns
             else np.zeros((state.chain.normalization.output_size, 0))
         )
-        self.g = np.array(direct)
         self.K = state.chain.potential
         self.J = state.jacobian
         # Factor on the common potential input: K (especially PBE) is

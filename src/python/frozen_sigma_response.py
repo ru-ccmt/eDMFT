@@ -56,6 +56,8 @@ class Metadata:
     sigma: np.ndarray
     sym_real: np.ndarray
     sym_imag: np.ndarray
+    # Version 2 used the historical dmft2 compile-time wave cutoff.
+    density_lmax: int = 8
 
     @classmethod
     def read(cls, path):
@@ -63,7 +65,7 @@ class Metadata:
             if f.read(8) != b"EDMRSP01":
                 raise ValueError("bad metadata magic")
             version, m, c, m2, o, nw = np.fromfile(f, "<i4", 6)
-            if version != 2:
+            if version not in (2, 3):
                 raise ValueError("unsupported version: re-export metadata")
 
             def a(dtype, shape):
@@ -87,10 +89,13 @@ class Metadata:
             size = m * m * c
             re = a("<c16", (size, size))
             im = a("<c16", (size, size))
+            density_lmax = int(a("<i4", (1,))[0]) if version == 3 else 8
+            if density_lmax < 0:
+                raise ValueError("negative density angular cutoff in metadata")
             if f.read():
                 raise ValueError("trailing metadata")
         return cls(
-            mu, temp, om, w, dims, cix, nindo, isx, active, norm, si, sigma, re, im
+            mu, temp, om, w, dims, cix, nindo, isx, active, norm, si, sigma, re, im, density_lmax
         )
 
     def sym(self, s):

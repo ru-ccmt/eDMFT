@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import unittest
 import numpy as np
-from lapw_hartree_radial import NativeCoulombIntegral, RadialHartreeDirichlet
+from dftPot.lapw_hartree_radial import NativeCoulombIntegral, RadialHartreeDirichlet
 
 
 class RadialHartreeTests(unittest.TestCase):

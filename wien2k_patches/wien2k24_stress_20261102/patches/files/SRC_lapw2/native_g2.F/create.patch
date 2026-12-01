@@ -1,0 +1,428 @@
+--- /dev/null
++++ b/SRC_lapw2/native_g2.F
+@@ -0,0 +1,425 @@
++! Angular-coordinate and radial-coordinate variations of the nonspherical
++! potential. A strain couples angular momenta through two direction cosines
++! or n_a times a tangential gradient. The scalar-Hamiltonian force records
++! in .nsh therefore cannot enumerate the surviving triples.
++module native_g2
++  use iso_fortran_env, only: dp=>real64
++  use param, only: nrad,ncom
++  implicit none
++  private
++  public :: prepare_g2_potential, contract_g2_potential, read_atom_vns, add_lo_matching
++  integer,parameter :: axis_a(6)=[1,2,3,2,1,1], axis_b(6)=[1,2,3,3,3,2]
++  complex(dp),parameter :: one=(1._dp,0._dp),zero=(0._dp,0._dp)
++  integer,save :: cached_atom=0, n_harmonics, harmonics(2,ncom)
++  real(dp),save :: raw(nrad,ncom+1)
++  integer,allocatable,save :: lm_index(:),primitive(:)
++  integer,save :: ordinary_count
++  complex(dp),allocatable,save :: radial(:,:,:),angular(:,:,:)
++contains
++
++  ! The stress and force routines share unit 19. Read its current atom once
++  ! in STRF and skip intervening atoms for distributed atom ownership.
++  subroutine read_atom_vns(jatom,v)
++    use struk, only: jri
++    integer,intent(in) :: jatom
++    real(dp),intent(out) :: v(nrad,ncom+1)
++    integer :: atom,ilm,ir
++    if(cached_atom/=jatom) then
++       do
++          read(19,'(15x,i3)') atom
++          read(19,'(15x,i3//)') n_harmonics
++          if(n_harmonics<0.or.n_harmonics>ncom) error stop 'VNS harmonic count exceeds NCOM'
++          raw=0._dp
++          do ilm=1,n_harmonics
++             read(19,'(15x,i3,5x,i2/)') harmonics(:,ilm)
++#ifdef Extended
++             read(19,'(3x,4D27.20)') (raw(ir,ilm+1),ir=1,jri(atom))
++#else
++             read(19,'(3x,4e19.12)') (raw(ir,ilm+1),ir=1,jri(atom))
++#endif
++             read(19,'(/)')
++          enddo
++          read(19,'(///)')
++          if(atom==jatom) exit
++          if(atom>jatom) error stop 'Out-of-order VNS atoms'
++       enddo
++       cached_atom=jatom
++    endif
++    v=raw
++  end subroutine
++  subroutine gauss_legendre_stress(n,x,w)
++    integer,intent(in) :: n
++    real(dp),intent(out) :: x(n),w(n)
++    real(dp) :: z,old,p0,p1,p2,deriv,pi
++    integer :: i,j,it
++    pi=acos(-1._dp)
++    do i=1,(n+1)/2
++       z=cos(pi*(real(i,dp)-0.25_dp)/(real(n,dp)+0.5_dp))
++       do it=1,64
++          p0=1._dp; p1=z
++          do j=2,n
++             p2=((2*j-1)*z*p1-(j-1)*p0)/j
++             p0=p1; p1=p2
++          enddo
++          deriv=n*(z*p1-p0)/(z*z-1._dp)
++          old=z; z=old-p1/deriv
++          if(abs(z-old)<4*epsilon(z)) exit
++       enddo
++       x(i)=-z; x(n+1-i)=z
++       w(i)=2._dp/((1._dp-z*z)*deriv*deriv); w(n+1-i)=w(i)
++    enddo
++  end subroutine
++
++  subroutine g2_angular_tables(lmax,lpot,mpot,phase_plus,phase_minus,ar,aa)
++    ! <Y_i|n_a n_b Vharm|Y_j> and
++    ! <A_ab Y_i|Vharm|Y_j>.  The derivative is on the BRA in the last
++    ! expression.  Keeping it as a scalar-product integral eliminates the
++    ! otherwise easy-to-miss complex conjugation in three-Gaunt recoupling.
++    integer,intent(in) :: lmax,lpot,mpot
++    complex(dp),intent(in) :: phase_plus,phase_minus
++    complex(dp),intent(out) :: ar((lmax+1)**2,(lmax+1)**2,6),aa((lmax+1)**2,(lmax+1)**2,6)
++    integer :: nt,np,nq,nh,lymax,it,ip,q,l,m,idx,jdx,v,t,iq,a,b
++    real(dp) :: phi,pi,nvec(3)
++    real(dp),allocatable :: x(:),w(:),xyz(:,:),qw(:)
++    complex(dp),allocatable :: y(:,:),dy(:,:,:),weighted(:,:),yl(:),vp(:)
++    complex(dp) :: ca(3,-1:1,-1:1)
++    pi=acos(-1._dp); nh=(lmax+1)**2
++    ! Products have degree at most 2*lmax+lpot+2.  The extra margin
++    ! also covers top-l angular derivatives; no lmax+1 intermediate is cut.
++    nt=2*lmax+lpot+4; np=2*(2*lmax+lpot+2)+1; nq=nt*np
++    lymax=max(lmax+1,lpot)
++    allocate(x(nt),w(nt),xyz(nq,3),qw(nq),y(nq,nh),dy(nq,nh,6), &
++         weighted(nq,nh),yl((lymax+1)**2),vp(nq))
++    call gauss_legendre_stress(nt,x,w)
++    dy=zero; q=0
++    do it=1,nt
++       do ip=1,np
++          q=q+1; phi=2*pi*(ip-1)/np
++          nvec=[sqrt(max(0._dp,1-x(it)**2))*cos(phi), &
++                sqrt(max(0._dp,1-x(it)**2))*sin(phi),x(it)]
++          xyz(q,:)=nvec; qw(q)=w(it)*2*pi/np
++          call YLM(nvec,lymax,yl)
++          y(q,:)=yl(:nh)
++          vp(q)=phase_plus*yl(lpot*(lpot+1)+mpot+1)
++          if(mpot/=0) vp(q)=vp(q)+phase_minus*yl(lpot*(lpot+1)-mpot+1)
++          do l=0,lmax
++             do m=-l,l
++                idx=l*(l+1)+m+1
++                call c_factor(l,m,ca)
++                do v=-1,1,2
++                   if(l+v<0) cycle
++                   do t=-1,1
++                      if(abs(m+t)>l+v) cycle
++                      jdx=(l+v)*(l+v+1)+m+t+1
++                      do iq=1,6
++                         a=axis_a(iq); b=axis_b(iq)
++                         dy(q,idx,iq)=dy(q,idx,iq)+ &
++                              0.5_dp*(nvec(a)*ca(b,v,t)+nvec(b)*ca(a,v,t))*yl(jdx)
++                      enddo
++                   enddo
++                enddo
++             enddo
++          enddo
++       enddo
++    enddo
++    do idx=1,nh
++       weighted(:,idx)=y(:,idx)*vp*qw
++    enddo
++    do iq=1,6
++       call zgemm('C','N',nh,nh,nq,one,dy(:,:,iq),nq,weighted,nq,zero,aa(:,:,iq),nh)
++    enddo
++    do iq=1,6
++       do idx=1,nh
++          weighted(:,idx)=y(:,idx)*vp*qw*xyz(:,axis_a(iq))*xyz(:,axis_b(iq))
++       enddo
++       call zgemm('C','N',nh,nh,nq,one,y,nq,weighted,nq,zero,ar(:,:,iq),nh)
++    enddo
++    ! Numerical integration of exactly vanishing coefficients produces tiny
++    ! noise; remove only roundoff, not physically small radial amplitudes.
++    where(abs(ar)<2.e-13_dp) ar=zero
++    where(abs(aa)<2.e-13_dp) aa=zero
++    deallocate(x,w,xyz,qw,y,dy,weighted,yl,vp)
++  end subroutine
++
++  subroutine potential_phases(signed_l,m,cubic,pp,pm)
++    integer,intent(in) :: signed_l,m
++    logical,intent(in) :: cubic
++    complex(dp),intent(out) :: pp,pm
++    integer :: parity
++    parity=1
++    if(mod(m,2)/=0) parity=-1
++    pp=one;pm=one
++    if(cubic) then
++       if(any(abs(signed_l)==[3,5,7,9])) then
++          pp=cmplx(0._dp,-1._dp,dp);pm=-pp
++       endif
++    else if(m/=0) then
++       if(signed_l<0) then
++          pp=cmplx(0._dp,-real(parity,dp),dp)/sqrt(2._dp)
++          pm=cmplx(0._dp,1._dp,dp)/sqrt(2._dp)
++       else
++          pp=real(parity,dp)/sqrt(2._dp);pm=1._dp/sqrt(2._dp)
++       endif
++    endif
++  end subroutine
++
++  subroutine cubic_potential_components(v,lm,nr,nlm)
++    ! WIEN cubic harmonics are constrained real-harmonic combinations.
++    ! Transform their radial coefficients once to the complex-Y convention.
++    ! Coefficients and normalization follow LAPW1 CBCOMB.
++    real(dp),intent(inout) :: v(:,:)
++    integer,intent(in) :: lm(:,:),nr,nlm
++    real(dp) :: c(0:10,0:10),a(3),factor,total(nr)
++    integer :: i,j,count,l,m
++    c=0._dp
++    c(0,0)=1; c(3,2)=1
++    c(4,0)=sqrt(7._dp/3)/2;c(4,4)=sqrt(5._dp/3)/2
++    c(6,0)=sqrt(.5_dp)/2;c(6,2)=sqrt(11._dp)/4
++    c(6,4)=-sqrt(7._dp/2)/2;c(6,6)=-sqrt(5._dp)/4
++    c(7,2)=sqrt(13._dp/6)/2;c(7,6)=sqrt(11._dp/6)/2
++    c(8,0)=sqrt(33._dp)/8;c(8,4)=sqrt(7._dp/3)/4;c(8,8)=sqrt(65._dp/3)/8
++    c(9,2)=sqrt(3._dp)/4;c(9,4)=sqrt(17._dp/6)/2
++    c(9,6)=-sqrt(13._dp)/4;c(9,8)=-sqrt(7._dp/6)/2
++    c(10,0)=sqrt(65._dp/6)/8;c(10,2)=sqrt(247._dp/6)/8
++    c(10,4)=-sqrt(11._dp/2)/4;c(10,6)=sqrt(19._dp/3)/16
++    c(10,8)=-sqrt(187._dp/6)/8;c(10,10)=-sqrt(85._dp)/16
++    i=1
++    do while(i<=nlm)
++       l=abs(lm(1,i));m=lm(2,i)
++       select case(l)
++       case(0)
++          i=i+1;cycle
++       case(3)
++          v(:nr,i)=v(:nr,i)/sqrt(2._dp);i=i+1;cycle
++       case(4,6,7,9)
++          count=2
++       case(8,10)
++          count=3
++       case default
++          error stop 'Unsupported cubic harmonic in complete G2'
++       end select
++       if(i+count-1>nlm) error stop 'Incomplete cubic harmonic group'
++       total=0._dp
++       do j=1,count
++          a(j)=c(l,m+4*(j-1));total=total+a(j)*v(:nr,i+j-1)
++       enddo
++       do j=1,count
++          factor=sqrt(2._dp)
++          if(j==1.and.m==0) factor=1._dp
++          v(:nr,i+j-1)=total*a(j)/factor
++       enddo
++       i=i+count
++    enddo
++  end subroutine
++
++
++  subroutine prepare_g2_potential(jatom,rel,lns)
++    use param,only: nloat
++    use struk,only: jri,r0,dx,iatnr
++    use lo,only: ilo,loor,a1lo,b1lo,ap1lo,bp1lo
++    use radial_functions,only: rrad1,rrad2,rade1,rade2,radp1,radp2,radpe1,radpe2
++    integer,intent(in) :: jatom,lns
++    logical,intent(in) :: rel
++    integer :: nr,nh,i,j,l,m,p,ri,rj,n,nrfun,ilm,lp,mp
++    integer,allocatable :: rid(:)
++    real(dp) :: v(nrad,ncom+1),r(nrad),fv(nrad),gv(nrad)
++    real(dp),allocatable :: f(:,:),g(:,:),df(:,:),dg(:,:),vmat(:,:),wmat(:,:)
++    complex(dp),allocatable :: ar(:,:,:),aa(:,:,:)
++    complex(dp) :: pp,pm
++    call read_atom_vns(jatom,v)
++    nr=jri(jatom)
++    do i=1,nr
++       r(i)=r0(jatom)*exp((i-1)*dx(jatom))
++    enddo
++    if(iatnr(jatom)>0.and.n_harmonics>0) &
++         call cubic_potential_components(v(:,2:),harmonics,nr,n_harmonics)
++    if(allocated(radial)) deallocate(radial,angular,lm_index,primitive)
++    nh=(lns+1)**2
++    allocate(ar(nh,nh,6),aa(nh,nh,6))
++    nrfun=2*(lns+1)
++    ordinary_count=2*nh
++    n=ordinary_count
++    do l=0,lns
++       do p=1,ilo(l)
++          if(.not.loor(p,l)) cycle
++          nrfun=nrfun+1
++          n=n+2*l+1
++       enddo
++    enddo
++    allocate(f(nrad,nrfun),g(nrad,nrfun),df(nrad,nrfun),dg(nrad,nrfun))
++    allocate(lm_index(n),primitive(n),rid(n),radial(n,n,6),angular(n,n,6),vmat(nrfun,nrfun),wmat(nrfun,nrfun))
++    radial=zero
++    angular=zero
++    ri=0
++    n=0
++    do p=0,1+nloat
++       do l=0,lns
++          if(p>=2) then
++             if(p-1>ilo(l)) cycle
++             if(.not.loor(p-1,l)) cycle
++          endif
++          ri=ri+1
++          select case(p)
++          case(0)
++             f(:nr,ri)=rrad1(:nr,l)
++             g(:nr,ri)=rrad2(:nr,l)
++             df(:nr,ri)=r(:nr)*radp1(:nr,l)
++             dg(:nr,ri)=r(:nr)*radp2(:nr,l)
++          case(1)
++             f(:nr,ri)=rade1(:nr,l)
++             g(:nr,ri)=rade2(:nr,l)
++             df(:nr,ri)=r(:nr)*radpe1(:nr,l)
++             dg(:nr,ri)=r(:nr)*radpe2(:nr,l)
++          case default
++             f(:nr,ri)=a1lo(:nr,p-1,l)
++             g(:nr,ri)=b1lo(:nr,p-1,l)
++             df(:nr,ri)=r(:nr)*ap1lo(:nr,p-1,l)
++             dg(:nr,ri)=r(:nr)*bp1lo(:nr,p-1,l)
++          end select
++          do m=-l,l
++             n=n+1
++             rid(n)=ri
++             primitive(n)=p
++             lm_index(n)=l*(l+1)+m+1
++          enddo
++       enddo
++    enddo
++    do ilm=1,n_harmonics
++       lp=abs(harmonics(1,ilm))
++       mp=harmonics(2,ilm)
++       if(lp==0.or.lp>2*lns+2) cycle
++       if(maxval(abs(v(:nr,ilm+1)))==0._dp) cycle
++       call potential_phases(harmonics(1,ilm),mp,iatnr(jatom)>0,pp,pm)
++       call g2_angular_tables(lns,lp,mp,pp,pm,ar,aa)
++       do ri=1,nrfun
++          fv(:nr)=f(:nr,ri)*v(:nr,ilm+1)
++          gv(:nr)=g(:nr,ri)*v(:nr,ilm+1)
++          do rj=1,nrfun
++             call rint13(rel,fv,gv,f(:,rj),g(:,rj),vmat(ri,rj),jatom)
++          enddo
++          fv(:nr)=df(:nr,ri)*v(:nr,ilm+1)
++          gv(:nr)=dg(:nr,ri)*v(:nr,ilm+1)
++          do rj=1,nrfun
++             call rint13(rel,fv,gv,f(:,rj),g(:,rj),wmat(ri,rj),jatom)
++          enddo
++       enddo
++       do j=1,n
++          do i=1,n
++             radial(i,j,:)=radial(i,j,:)+wmat(rid(i),rid(j))*ar(lm_index(i),lm_index(j),:)
++             angular(i,j,:)=angular(i,j,:)+vmat(rid(i),rid(j))*aa(lm_index(i),lm_index(j),:)
++          enddo
++       enddo
++    enddo
++  end subroutine
++
++  subroutine contract_g2_potential(first,last,alm,blm,clm,rad,ang,parts)
++    integer,intent(in) :: first,last
++    complex(dp),intent(in) :: alm(:,:),blm(:,:),clm(:,:,:)
++    complex(dp),intent(inout) :: rad(:,:,:),ang(:,:,:),parts(:,:,:,:)
++    complex(dp),allocatable :: c(:,:),tmp(:,:)
++    complex(dp) :: value
++    integer :: n,nb,i,k,band,lm,iq,a,b,j1,j2,ket,sector,bra,endbra
++    n=size(primitive)
++    nb=last-first+1
++    allocate(c(n,nb),tmp(n,nb))
++    do i=1,n
++       lm=lm_index(i)
++       select case(primitive(i))
++       case(0)
++          c(i,:)=alm(lm,first:last)
++       case(1)
++          c(i,:)=blm(lm,first:last)
++       case default
++          c(i,:)=clm(lm,first:last,primitive(i)-1)
++       end select
++    enddo
++    do iq=1,6
++       a=axis_a(iq)
++       b=axis_b(iq)
++       call zgemm('N','N',n,nb,n,one,angular(1,1,iq),n,c,n,zero,tmp,n)
++       do k=1,nb
++          band=first+k-1
++          ang(a,b,band)=dot_product(c(:,k),tmp(:,k))
++          ang(b,a,band)=ang(a,b,band)
++       enddo
++       ! Split radial contractions into their four native diagnostic sectors
++       ! (u/udot or genuine LO, independently on the bra and ket).
++       do ket=1,2
++          j1=merge(1,ordinary_count+1,ket==1)
++          j2=merge(ordinary_count,n,ket==1)
++          if(j2<j1) cycle
++          call zgemm('N','N',n,nb,j2-j1+1,one,radial(1,j1,iq),n,c(j1,1),n,zero,tmp,n)
++          do sector=1,2
++             bra=merge(1,ordinary_count+1,sector==1)
++             endbra=merge(ordinary_count,n,sector==1)
++             do k=1,nb
++                band=first+k-1
++                value=dot_product(c(bra:endbra,k),tmp(bra:endbra,k))
++                i=sector+2*(ket-1)
++                parts(a,b,band,i)=value
++                parts(b,a,band,i)=value
++             enddo
++          enddo
++       enddo
++       rad(a,b,first:last)=sum(parts(a,b,first:last,:),dim=2)
++       rad(b,a,first:last)=rad(a,b,first:last)
++    enddo
++  end subroutine
++
++  ! Matching amplitudes in LAPW2 already include i**l 4*pi*R_MT**2/sqrt(V).
++  ! At fixed fractional coordinates the equivalent-site phase is invariant.
++  ! Only the direction of the LO harmonic contributes to the normalized D.
++  subroutine add_lo_matching(jatom,latom,lfirst,first,last,fac,da,db,dc)
++    use param,only: lomax,lmax2n
++    use lo,only: nlov,ilo,alo,blo,clo
++    use xa3,only: bkxlo,bkylo,bkzlo,a_lo
++    use struk,only: mult,rotloc,rotij,pos,tauij,br1
++    use defs,only: imag,pi
++    integer,intent(in) :: jatom,latom,lfirst,first,last
++    real(dp),intent(in) :: fac
++    complex(dp),intent(inout) :: da(:,:,:,:),db(:,:,:,:),dc(:,:,:,:,:)
++    real(dp) :: k(3),krot(3),klocal(3),q,phase
++    complex(dp) :: yl((lomax+2)**2),ca(3,-1:1,-1:1),gradient(3),factor,dy
++    integer :: i,l,p,site,m1,m,lm,s,t,j,aa,bb,band
++    i=nlov
++    do l=0,min(lomax,lmax2n)
++       do p=1,ilo(l)
++          do site=1,mult(jatom)
++             do m1=-l,l
++                i=i+1
++                k=[bkxlo(i),bkylo(i),bkzlo(i)]
++                krot=matmul(rotij(:,:,latom),k)
++                klocal=matmul(rotloc(:,:,jatom),matmul(br1,krot))
++                q=norm2(klocal)
++                if(q<1.e-14_dp) cycle
++                phase=2*pi*(dot_product(krot,pos(:,lfirst))+dot_product(k,tauij(:,latom)))
++                factor=fac*imag**l*exp(imag*phase)
++                call ylm(klocal,l+1,yl)
++                do m=-l,l
++                   lm=l*(l+1)+m+1
++                   call c_factor(l,m,ca)
++                   gradient=zero
++                   do s=-1,1,2
++                      do t=-1,1
++                         if(abs(m+t)>l+s) cycle
++                         j=(l+s)*(l+s+1)+m+t+1
++                         gradient=gradient+conjg(ca(:,s,t)*yl(j))
++                      enddo
++                   enddo
++                   do bb=1,3
++                      do aa=1,3
++                         dy=-0.5_dp*factor*(gradient(aa)*klocal(bb)+gradient(bb)*klocal(aa))/q
++                         do band=first,last
++                            da(aa,bb,lm,band)=da(aa,bb,lm,band)+alo(l,p)*dy*a_lo(i,band)
++                            db(aa,bb,lm,band)=db(aa,bb,lm,band)+blo(l,p)*dy*a_lo(i,band)
++                            dc(aa,bb,lm,band,p)=dc(aa,bb,lm,band,p)+clo(l,p)*dy*a_lo(i,band)
++                         enddo
++                      enddo
++                   enddo
++                enddo
++             enddo
++          enddo
++       enddo
++    enddo
++  end subroutine
++end module

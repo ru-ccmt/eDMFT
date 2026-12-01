@@ -4,7 +4,7 @@ import copy
 import unittest
 import numpy as np
 from lapw_compact_blocks import right_multiply_columns, pair_columns
-from lapw_compact_response import (
+from dftRho.lapw_compact_response import (
     CompactSphericalPotentialBands,
     CompactSpatialValenceDensity,
 )
@@ -14,7 +14,7 @@ from lapw_augmentation_response import PreparedAugmentationChannel
 from lapw_projector_response import PreparedProjector5
 from lapw_potential_response import NativePotentialBands, NativeInterstitialPotential
 from lapw_spherical_potential_response import SphericalPotentialBands
-from lapw_density_response import (
+from dftRho.lapw_density_response import (
     MuffinTinDensitySum,
     SpatialValenceDensity,
     InterstitialDensity,
@@ -166,7 +166,7 @@ class CompactTests(unittest.TestCase):
         # Independent full matrices at each k; never pad unequal complements.
         radial = np.zeros_like(mt.value())
         fourier = np.zeros(len(reps), complex)
-        from lapw_density_response import MuffinTinDensity
+        from dftRho.lapw_density_response import MuffinTinDensity
 
         for (k, zr, weight), zq in zip(entries, qs):
             d = completion(np.concatenate((rr[k], qr[k])))

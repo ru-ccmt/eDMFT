@@ -11,12 +11,56 @@
  SP_OBJS = modules.o libxc_mod.o W2kinit.o fft_modules.o reallocate.o energy.o finl_elect_str.o getff1.o getfft.o \
 --- a/SRC_lapw2/Makefile
 +++ b/SRC_lapw2/Makefile
-@@ -112,7 +112,7 @@
+@@ -111,13 +111,13 @@
+            timeinv1.o t3j.o t3j0.o vdrho.o xsplt.o ylm.o W2kutils.o\
             OutputQ.o ALMDPrint.o WriteEFG.o \
             fermi_totnos.o fermi_efi.o fermi_drval.o fermi_initdr.o fermi5_rtbis.o \
-            c_alpha_m.o val_corr_integrals.o val_corr_stress.o symmetrization_stress.o \
+-           c_alpha_m.o val_corr_integrals.o val_corr_stress.o symmetrization_stress.o \
 -           val_kinstrmt.o kin_str_integrals.o stress_APW_surface.o step_fun_kb.o \
++           c_alpha_m.o native_g2.o val_corr_integrals.o val_corr_stress.o symmetrization_stress.o \
 +           val_kinstrmt.o val_rela_kinstrmt.o kin_str_integrals.o stress_APW_surface.o step_fun_kb.o \
             sumupfft_stress.o setfft_stress.o rean0.o rean3.o val_kin_interstitial.o \
             write_stress.o
  
+ 
+-RC_OBJS = essl.o fourir.o fsumai1.o getfft.o l2main.o lapw2.o fft_modules.o modules.o \
++RC_OBJS = essl.o native_g2.o val_corr_stress.o fourir.o fsumai1.o getfft.o l2main.o lapw2.o fft_modules.o modules.o \
+           qdmft.o read_vec.o recpr.o setfft1.o setfft2.o stern.o step_fun_kb.o \
+           setfft_stress.o rean0.o rean3.o val_kin_interstitial.o kin_str_integrals.o
+ 
+@@ -278,3 +278,7 @@
+ 	$(FORT) $(FFLAGS) -c $*_tmp_.F90
+ 	mv $*_tmp_.o $*.o
+ 	rm $*_tmp_.F90
++native_g2.o: modules.o
++fomai2.o l2main.o val_corr_stress.o: native_g2.o
++val_rela_kinstrmt.o: modules.o
++val_rela_kinstrmt.o: W2kinit.o
+--- a/SRC_lapw2/Makefile.orig
++++ b/SRC_lapw2/Makefile.orig
+@@ -111,14 +111,14 @@
+            timeinv1.o t3j.o t3j0.o vdrho.o xsplt.o ylm.o W2kutils.o\
+            OutputQ.o ALMDPrint.o WriteEFG.o \
+            fermi_totnos.o fermi_efi.o fermi_drval.o fermi_initdr.o fermi5_rtbis.o\
+-           c_alpha_m.o val_corr_integrals.o val_corr_stress.o symmetrization_stress.o \
+-           val_kinstrmt.o kin_str_integrals.o stress_APW_surface.o step_fun_kb.o \
++           c_alpha_m.o native_g2.o val_corr_integrals.o val_corr_stress.o symmetrization_stress.o \
++           val_kinstrmt.o val_rela_kinstrmt.o kin_str_integrals.o stress_APW_surface.o step_fun_kb.o \
+            sumupfft_stress.o setfft_stress.o rean0.o rean3.o val_kin_interstitial.o \
+            write_stress.o
+ 
+ 
+ 
+-RC_OBJS = essl.o fourir.o fsumai1.o getfft.o l2main.o lapw2.o fft_modules.o modules.o \
++RC_OBJS = essl.o native_g2.o val_corr_stress.o fourir.o fsumai1.o getfft.o l2main.o lapw2.o fft_modules.o modules.o \
+           qdmft.o read_vec.o recpr.o setfft1.o setfft2.o stern.o step_fun_kb.o \
+           setfft_stress.o rean0.o rean3.o val_kin_interstitial.o kin_str_integrals.o
+ 
+@@ -280,3 +280,7 @@
+ 	$(FORT) $(FFLAGS) -c $*_tmp_.F90
+ 	mv $*_tmp_.o $*.o
+ 	rm $*_tmp_.F90
++native_g2.o: modules.o
++fomai2.o l2main.o val_corr_stress.o: native_g2.o
++val_rela_kinstrmt.o: modules.o
++val_rela_kinstrmt.o: W2kinit.o

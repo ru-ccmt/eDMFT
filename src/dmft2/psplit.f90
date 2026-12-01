@@ -1,6 +1,6 @@
 SUBROUTINE psplit(XWT1,xwteh,xwtel,xwt1h,xwt1l,jatom,nemin,nemax,test,eqbad,jatombad,lbad) 
   USE char,  ONLY:
-  USE param, ONLY: lxdos
+  USE param, ONLY: lxdos, lmax2
   USE bandm, ONLY: eseper
   !USE com,   ONLY: weigh
   USE charp, ONLY: apx, bpx, cpx, capx, cbpx, acpx, bcpx, apy, bpy, cpy, capy, cbpy, acpy, bcpy, apz, bpz, cpz, capz, cbpz, acpz, bcpz
@@ -17,7 +17,7 @@ SUBROUTINE psplit(XWT1,xwteh,xwtel,xwt1h,xwt1l,jatom,nemin,nemax,test,eqbad,jato
   lxdos2=(lxdos+1)*(lxdos+1)
   !
   num_loop: DO NUM=NEMIN,NEMAX                                           
-     DO L=0,6
+     DO L=0,min(6,lmax2)
         XWT1(L)=XWT1(L)+TC100(L,NUM)/100.D0*WEIGHT(NUM)
         if(l.lt.4) then
            if(e(num).lt.eseper) then

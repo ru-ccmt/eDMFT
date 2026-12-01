@@ -228,7 +228,7 @@ contains
     ENDDO
     !$OMP END PARALLEL DO
     !$OMP PARALLEL DO PRIVATE(cfac) SHARED(clm) SCHEDULE(STATIC)
-    DO l=0,lomax
+    DO l=0,min(lomax,lmax2)
        cfac=fac*imag**l
        clm(l**2+1:(l+1)**2,nemin:nemax,1:ilo(l))=clm(l**2+1:(l+1)**2,nemin:nemax,1:ilo(l))*cfac
     ENDDO
@@ -243,7 +243,7 @@ contains
        ENDDO
        !$OMP END PARALLEL DO
        !$OMP PARALLEL DO PRIVATE(cfac) SHARED(cclm) SCHEDULE(STATIC)
-       DO l=0,lomax
+       DO l=0,min(lomax,lmax2)
           cfac = fac*imag**l
           cclm(l**2+1:(l+1)**2,1:nbands_dft,1:ilo(l),1:3) = cclm(l**2+1:(l+1)**2,1:nbands_dft,1:ilo(l),1:3)*cfac
        ENDDO

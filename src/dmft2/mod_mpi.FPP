@@ -845,6 +845,19 @@ CONTAINS
     call Bcast_Density_request(trial,evaluate,message)
   end subroutine fail_density_search
 
+  subroutine common_header_width(width)
+    integer,intent(inout) :: width
+    integer :: widest
+    widest=width
+#ifdef _MPI
+    call MPI_Allreduce(width,widest,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierr)
+#endif
+    ! Ranks without shards participate in the collective with zero.
+    if (widest==0) call abort_dmft2('No LAPW vector shards supplied a wave-energy header.')
+    if (width/=0 .and. width/=widest) call abort_dmft2('Inconsistent radial header widths across LAPW vector shards.')
+    width=widest
+  end subroutine common_header_width
+
   subroutine check_vector_coverage(numkpt)
     integer, intent(in) :: numkpt
     integer, allocatable :: edges(:)

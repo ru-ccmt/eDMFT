@@ -7,12 +7,12 @@ from types import SimpleNamespace as NS
 import unittest
 import numpy as np
 from scipy.interpolate import CubicSpline
-from lapw_hartree_periodic import (
+from dftPot.lapw_hartree_periodic import (
     NativeStarTable,
     NativeHartreeReanalysis,
     PeriodicHartreeResponse,
 )
-from lapw_strain_potential import (
+from dftPot.lapw_strain_potential import (
     PotentialFile,
     read_potential_file,
     NativePotentialFileLayout,
@@ -21,7 +21,7 @@ from lapw_strain_potential import (
     strain_mask_derivative,
     masked_potential_strain_source,
 )
-from lapw_hydrostatic_potential import hydrostatic_coulomb_geometry
+from dftPot.lapw_hydrostatic_potential import hydrostatic_coulomb_geometry
 from test_lapw_hartree_periodic import fixture
 from wien_response_density import Density
 

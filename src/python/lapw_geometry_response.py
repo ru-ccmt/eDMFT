@@ -18,9 +18,9 @@ import numpy as np
 from scipy.special import eval_jacobi, eval_legendre, spherical_jn
 from lapw_augmentation_response import harmonics
 from lapw_compact_blocks import hermitian_columns
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from lapw_native_snapshot import read_basis_matrix
-from lapw_strain_potential import read_potential_file
+from dftPot.lapw_strain_potential import read_potential_file
 from indmffile import Indmfl
 
 

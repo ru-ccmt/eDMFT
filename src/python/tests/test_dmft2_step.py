@@ -33,8 +33,8 @@ def case_directory(mode="STRT", charge="c"):
 
 
 class ExecutionTests(unittest.TestCase):
-    def test_ordinary_run_does_not_respond(self):
-        with case_directory("STR"), patch.object(
+    def test_total_charge_only_does_not_respond(self):
+        with case_directory("TOT"), patch.object(
             step, "run_core"
         ) as core, patch.object(step, "compute_response") as response:
             result = step.execute("sample", "/unused")
@@ -42,6 +42,18 @@ class ExecutionTests(unittest.TestCase):
             core.assert_called_once()
             response.assert_not_called()
             self.assertFalse(Path("sample.stress_response.status.json").exists())
+
+    def test_fixed_input_stress_request(self):
+        for mode in ("STR", "STRF"):
+            with self.subTest(mode=mode), case_directory(mode), patch.object(step, "preflight"), \
+                    patch.object(step, "run_core"), patch.object(step, "compute_response", return_value={}) as response:
+                self.assertEqual(step.execute("sample", ".", phase="defer")["status"], "deferred_until_final")
+                result = step.execute("sample", ".")
+                self.assertEqual(result["stress_approximation"], "fixed-input")
+                self.assertEqual(response.call_args.args[1]["mode"], mode)
+                self.assertEqual(response.call_count, 1)
+                self.assertEqual(step.execute("sample", ".", disabled=True)["status"], "disabled")
+                self.assertEqual(response.call_count, 1)
 
     def test_live_request_and_defer_until_final(self):
         with case_directory(), patch.object(step, "run_core") as core, patch.object(
@@ -112,8 +124,8 @@ class ExecutionTests(unittest.TestCase):
     def test_named_final_measurements_from_tot(self):
         for value, native_mode, screened in [
             (True, "FOR", False), ("FOR", "FOR", False), ("FORT", "FOR", True),
-            ("STR", "STR", False), ("STRT", "STR", True),
-            ("STRF", "STRF", False), ("STRFT", "STRF", True),
+            ("STR", "STR", True), ("STRT", "STR", True),
+            ("STRF", "STRF", True), ("STRFT", "STRF", True),
         ]:
             with self.subTest(value=value), case_directory("TOT"):
                 native = []
@@ -179,7 +191,7 @@ class ExecutionTests(unittest.TestCase):
                         params["force_last"] = value
                         self.assertTrue(driver.final_response_pass(*args))
                         # A screened magnetic measurement owns both channels.
-                        first = "lattice_charge_step" if ext and expected_mode in ("FOR", "STR", "STRF") else "dmft2"
+                        first = "lattice_charge_step" if ext and expected_mode == "FOR" else "dmft2"
                         self.assertEqual(calls, [first, "lcore", "scf", "scf1", "mixer", "scfm"])
             Path("sample.inm").write_text("MSR1a\n")
             self.assertFalse(driver.final_response_pass(*args))

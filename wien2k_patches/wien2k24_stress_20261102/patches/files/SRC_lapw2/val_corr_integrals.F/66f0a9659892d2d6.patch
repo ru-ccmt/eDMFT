@@ -1,0 +1,44 @@
+--- a/SRC_lapw2/val_corr_integrals.F
++++ b/SRC_lapw2/val_corr_integrals.F
+@@ -6,7 +6,7 @@
+                         Illp00,Illp01,Illp10,Illp11, & 
+                         jr3upu_20,jr3upu_21,jr3upu_22 , &
+                         jr3upu_02,jr3upu_12,jlaplo1_12, &
+-                        jlaplo1_02
++                        jlaplo1_02,g2_overlap
+                                          
+    IMPLICIT NONE
+    logical             :: REL,REL_PULAY
+@@ -65,6 +65,7 @@
+        r1(i) = r0(jatom)*exp(dx*(i-1))
+     ENDDO    
+                           
++    g2_overlap=0.d0
+     DO l = 0, lmax2n
+        DO lp = 0, lmax2n
+           
+@@ -98,6 +99,24 @@
+           CALL RINT13(rel_pulay,rade1(1,l),rade2(1,l),rrad1(1,lp),rrad2(1,lp),  Illp10(l,lp), jatom)
+           CALL RINT13(rel_pulay,rade1(1,l),rade2(1,l),rade1(1,lp),rade2(1,lp),  Illp11(l,lp), jatom)                    
+           
++          g2_overlap(0,0,l,lp)=Illp00(l,lp)
++          g2_overlap(0,1,l,lp)=Illp01(l,lp)
++          g2_overlap(1,0,l,lp)=Illp10(l,lp)
++          g2_overlap(1,1,l,lp)=Illp11(l,lp)
++          do jlo=1,ilo(l)
++             if(.not.loor(jlo,l)) cycle
++             call rint13(rel_pulay,a1lo(1,jlo,l),b1lo(1,jlo,l),rrad1(1,lp),rrad2(1,lp),tc,jatom)
++             g2_overlap(1+jlo,0,l,lp)=tc
++             g2_overlap(0,1+jlo,lp,l)=tc
++             call rint13(rel_pulay,a1lo(1,jlo,l),b1lo(1,jlo,l),rade1(1,lp),rade2(1,lp),tc,jatom)
++             g2_overlap(1+jlo,1,l,lp)=tc
++             g2_overlap(1,1+jlo,lp,l)=tc
++             do jlop=1,ilo(lp)
++                if(.not.loor(jlop,lp)) cycle
++                call rint13(rel_pulay,a1lo(1,jlo,l),b1lo(1,jlo,l),a1lo(1,jlop,lp),b1lo(1,jlop,lp),tc,jatom)
++                g2_overlap(1+jlo,1+jlop,l,lp)=tc
++             enddo
++          enddo
+        ENDDO
+     ENDDO
+     

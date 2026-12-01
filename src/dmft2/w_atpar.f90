@@ -80,10 +80,14 @@ CONTAINS
   END SUBROUTINE w_allocate0
 
   SUBROUTINE w_allocate(LM_MAX, nat)
+    USE atspdt, ONLY: el, p, dp, pe, dpe, pei
+    USE lo, ONLY: ilo, lapw
     USE param
     IMPLICIT NONE
     INTEGER, intent(in) :: LM_MAX, nat
 
+    allocate(el(0:lmax2),p(0:lmax2),dp(0:lmax2),pe(0:lmax2),dpe(0:lmax2),pei(0:lmax2))
+    allocate(ilo(0:lmax2),lapw(0:lmax2))
     ALLOCATE( w_alo(0:lomax,1:nloat,1:nat) )
     ALLOCATE( w_blo(0:lomax,1:nloat,1:nat) )
     ALLOCATE( w_clo(0:lomax,1:nloat,1:nat) )
@@ -117,7 +121,10 @@ CONTAINS
   END SUBROUTINE w_allocate
 
   SUBROUTINE w_deallocate
+    USE atspdt, ONLY: el,p,dp,pe,dpe,pei
+    USE lo, ONLY: ilo,lapw
     IMPLICIT NONE
+    deallocate(el,p,dp,pe,dpe,pei,ilo,lapw)
     DEALLOCATE( w_alo )
     DEALLOCATE( w_blo )
     DEALLOCATE( w_clo )
@@ -155,7 +162,10 @@ CONTAINS
   END SUBROUTINE w_deallocate
 
   SUBROUTINE w_deallocate1
+    USE atspdt, ONLY: el,p,dp,pe,dpe,pei
+    USE lo, ONLY: ilo,lapw
     IMPLICIT NONE
+    deallocate(el,p,dp,pe,dpe,pei,ilo,lapw)
     DEALLOCATE( w_alo )
     DEALLOCATE( w_blo )
     DEALLOCATE( w_clo )
@@ -273,7 +283,7 @@ CONTAINS
           DO l=0,lmax2
              WRITE(6,'(A,I2,2x,A,I1,2x,A,F12.8,2x,A,L1,2x,A,F10.5)') 'jatom=', jatom, 'l=', l, 'e(l)=', el(l), 'lapw=', lapw(l), '<dot_u|dot_u>=', ri_mat(2,2,l,jatom)
           ENDDO
-          DO l=0,lomax
+          DO l=0,min(lomax,lmax2)
              if (ilo(l).GT.0) then
                 WRITE(6,'(A,I2,2x,A,I1,2x,A,I1,2x,A,3F15.8)') 'jatom=', jatom, 'l=', l, 'ilo=', ilo(l), 'elo(l)=', elo(l,:)
                 WRITE(6,'(A)',advance='no') '(rlo,loor): '
@@ -377,8 +387,6 @@ CONTAINS
     IMPLICIT NONE
     INTEGER, intent(in) :: jatom
     INTEGER, intent(out) :: lfirst,lmmax
-    COMMON /RADFU/   RRAD1(NRAD,0:LMAX2),RADE1(NRAD,0:LMAX2),RRAD2(NRAD,0:LMAX2),RADE2(NRAD,0:LMAX2)
-    REAL*8 :: RRAD1, RRAD2, RADE1, RADE2
     ! locals
     INTEGER :: l, jlo, jlop, i
     ! Quantities computed by "atpar" which do not depend on k-point
@@ -394,10 +402,6 @@ CONTAINS
     clo(0:lomax,1:nloat) = w_clo(0:lomax,1:nloat,jatom)
     a1lo(1:nrad,1:nloat,0:lomax) = w_a1lo(1:nrad,1:nloat,0:lomax,jatom)
     b1lo(1:nrad,1:nloat,0:lomax) = w_b1lo(1:nrad,1:nloat,0:lomax,jatom)
-    RRAD1(1:nrad,0:lmax2) = w_RRAD1(1:nrad,0:lmax2,jatom)
-    RRAD2(1:nrad,0:lmax2) = w_RRAD2(1:nrad,0:lmax2,jatom)
-    RADE1(1:nrad,0:lmax2) = w_RADE1(1:nrad,0:lmax2,jatom)
-    RADE2(1:nrad,0:lmax2) = w_RADE2(1:nrad,0:lmax2,jatom)
     
     do l=0,lmax2
        P(l) = ul_Rmt(1,l,jatom)
@@ -405,7 +409,7 @@ CONTAINS
        DP(l) = dul_Rmt(1,l,jatom)
        DPE(l) = dul_Rmt(2,l,jatom)
     enddo
-    do l=0,lomax
+    do l=0,min(lomax,lmax2)
        DO jlo=1,ilo(l)
           PLO(jlo,l) = ul_Rmt(2+jlo,l,jatom)
           DPLO(jlo,l) = dul_Rmt(2+jlo,l,jatom)
@@ -413,7 +417,7 @@ CONTAINS
     enddo
 
     pei(0:lmax2) = ri_mat(2,2,0:lmax2,jatom)       ! <udot|udot>
-    do l=0,lomax
+    do l=0,min(lomax,lmax2)
        DO jlo=1,ilo(l)
           pi12lo(jlo,l) = ri_mat(1,2+jlo,l,jatom)  ! <u | u_lo>
           pe12lo(jlo,l) = ri_mat(2,2+jlo,l,jatom)  ! <udot | u_lo>
@@ -438,12 +442,12 @@ CONTAINS
   END SUBROUTINE retrieve_w_atpar
   
   SUBROUTINE Read_nsh()
-    USE param, ONLY: filename_V_nsh, lomax, ngau,nloat
+    USE param, ONLY: filename_V_nsh, lmax2, lomax, ngau,nloat
     USE com, ONLY: nat
     USE readPotential, ONLY: init_V_nsh, read_V_nsh, close_V_nsh
     IMPLICIT NONE
     ! locals
-    INTEGER :: jatom, ihmx, ihmx_max
+    INTEGER :: jatom, ihmx, ihmx_max, ih, keep
     COMPLEX*16, allocatable :: Vts_(:,:,:),Wts_(:,:,:), &
          VPts_(:,:,:),WPts_(:,:,:)
     INTEGER,    allocatable :: lpv_(:),lv_(:),llv_(:), &
@@ -490,6 +494,25 @@ CONTAINS
             lpv(:,jatom),llv(:,jatom),mv(:,jatom),mpv(:,jatom), &
             mmv(:,jatom),Nhmx(jatom), &
             jatom,lomax,ngau,nloat)
+       ! NSH may include Hamiltonian channels outside the requested wave expansion.
+       ! Keep the same order for all labels and the four corresponding radial blocks.
+       keep=0
+       do ih=1,Nhmx(jatom)
+          if (max(lpv(ih,jatom),lv(ih,jatom))>lmax2) cycle
+          keep=keep+1
+          if (keep==ih) cycle
+          Vts(:,:,keep,jatom)=Vts(:,:,ih,jatom)
+          Wts(:,:,keep,jatom)=Wts(:,:,ih,jatom)
+          VPts(:,:,keep,jatom)=VPts(:,:,ih,jatom)
+          WPts(:,:,keep,jatom)=WPts(:,:,ih,jatom)
+          lpv(keep,jatom)=lpv(ih,jatom)
+          lv(keep,jatom)=lv(ih,jatom)
+          llv(keep,jatom)=llv(ih,jatom)
+          mpv(keep,jatom)=mpv(ih,jatom)
+          mv(keep,jatom)=mv(ih,jatom)
+          mmv(keep,jatom)=mmv(ih,jatom)
+       enddo
+       Nhmx(jatom)=keep
        !WRITE(6,*) 'ihmx=', ihmx
     enddo
     CALL close_V_nsh()

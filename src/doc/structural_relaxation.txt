@@ -85,8 +85,19 @@ positions, Cartesian forces, screened-minus-ordinary corrections, the tensile
 stress tensor, and the decision on the cell. case.relax/status.json records
 the current step and convergence status. Numbered subdirectories hold the
 initial and measured structures and measurement.json. Follow the report
-path in that file for the complete response calculation. When the cell
+paths in that file for the full stress and force reports at that geometry.
+The next electronic block reads the latest accepted adjoint vector from
+case.relax/adjoint_seed.npz and checks its basis before using it. When the cell
 moves, next.struct and next.clmsum record the structure and charge seed.
+
+By default each eDMFT case uses one scratch directory, case.response_runs/current.
+The next response reuses it even when the previous attempt failed. Read its
+prepare.log and response.log before retrying a failed calculation. After a
+successful mixer publication the driver prunes regenerable vectors and native
+exports. The compact relaxation measurements stay in case.relax/NNNN.
+Set keep_temporary_files to true in case.stress_response.json to archive
+separate complete runs for debugging. Old timestamped directories from earlier
+versions remain available. Keep personal archives outside current.
 
 How one geometry block works
 ---------------------------
@@ -138,24 +149,46 @@ run_dmft.py in the same directory to continue from the saved geometry and
 charge. A cell-step journal supports recovery after an interrupted update.
 Keep each case.relax directory with its own calculation.
 
+Atomic constraints on macOS and Linux
+-------------------------------------
+The patched WIEN2k mixer uses case.inm for charge mixing and case.inMx
+for atomic controls. MSR1a reads the force tolerance, trust radius and
+coordinate constraints from case.inMx. To initialize it from symmetry,
+run x -f CASE pairhess in the case directory. Keep both inputs when
+copying a relaxation. On Linux, the launcher imports an existing,
+distinct case.inM once. Subsequent edits belong in case.inMx. A charge
+file that merely opens under both spellings on macOS is never imported
+as atomic controls. The imposed cell pressure is still set in params.dat.
+
+Fractional coordinates during relaxation
+----------------------------------------
+When WIEN2k writes a Precise positions block after the symmetry operations,
+the native eDMFT steps and the screened response read those coordinates
+for every site. MSR1a retains the extra digits on subsequent steps.
+Structures without the block use their ordinary ATOM coordinates. If you
+edit a structure by hand, update both records or remove the stale block.
+
 Pure DFT with run_dft.py
 ------------------------
 
 Start from an initialized, spin-unpolarized scalar-relativistic WIEN2k case
-with a case.struct and a case.clmsum. Use the patched WIEN2k 24 installation
-and the eDMFT installation that provides the DFT response workers. The energy
+with a case.struct and a case.clmsum. By default run_dft.py uses the eDMFT
+field programs. Select patched native WIEN2k 24 with --w2k. The energy
 functional is set in case.in0. For example, put "TOT  XC_PBESOL" on line 1.
 Use Mermin occupations on line 3 of the active case.in2 or case.in2c, e.g.
 "TEMPS    0.002" (the width is in Ry). Use the same width and k mesh in all
 structures being compared. No params.dat, impurity solver or self-energy is
 required. Use a separate calculation directory for each phase and pressure.
 
-    run_dft.py --relax
-    run_dft.py --relax --pressure -0.5
+    run_dft --relax
+    run_dft --relax --pressure -0.5
+    run_dft --relax --relmax 0.005 --ftol 0.1 --stol 0.01
     tail -f CASE.relax/history
 
 The first command targets zero external pressure. The second targets 0.5 GPa
-of tension. The cell optimizer uses P = -Tr(stress)/3 for a tensile stress
+of tension. The third uses a smaller cell-step cap (about 0.5%), a maximum
+screened force of 0.1 mRy/Bohr per atom and a stress tolerance of 0.01 GPa.
+The cell optimizer uses P = -Tr(stress)/3 for a tensile stress
 tensor. The history prints this compression-positive pressure. Its residual
 is the largest absolute principal stress of the symmetry-projected
 (stress + P_external I), so hydrostatic equilibrium also requires the allowed
@@ -164,14 +197,20 @@ deviatoric components to vanish.
 At each cell, ordinary LAPW forces drive MSR1a. Once forces are small, MSR1
 holds the ions while charge converges. If the force grows again at converged
 charge, internal relaxation resumes. A fresh fixed-position STRFT cycle
-then supplies native atomic forces and the screened pure-DFT stress.
+then supplies screened atomic forces and stress from one adjoint. The next
+MSR1a cycle adds the measured screened-minus-ordinary correction to the
+fresh ordinary forces. Look for FOR+scrn in CASE.relax/history. Only a
+fresh screened measurement can satisfy the ionic and cell stopping tests.
 Each cell change transports the integrated charge, resets the mixer history
 and retains the space group and muffin-tin radii. The default thresholds are
 0.5 mRy/Bohr for the largest allowed atomic force, 0.02 GPa for the principal
-stress residual and 1e-6 for the charge distance. Use -c to change the charge
-tolerance, -N for the per-cell SCF limit and --cell-steps for the number of
-stress measurements per invocation (default 20). An ordinary run without
---relax retains its 1e-3 charge default.
+stress residual and 1e-6 for the charge distance. Use --ftol and --stol to
+change the force and stress tolerances. Use --relmax to set the maximum
+absolute principal log strain per cell step (default 0.01, about 1%). The
+optimizer can take smaller steps. Use -c to change the charge tolerance, -N
+for the per-cell SCF limit and --cell-steps for the number of stress
+measurements per invocation (default 20). An ordinary run without --relax
+uses a charge tolerance of 1e-3.
 
 The live case.struct and case.clmsum follow the relaxation. Numbered
 CASE.relax/ directories contain the measured structures and measurement.json.
@@ -179,3 +218,170 @@ CASE.output2_response points to the latest analytic stress report. On normal
 exit or interruption the driver restores the original input-mode headers.
 If the cell-step budget is exhausted, rerun the same command to continue
 from the last measured geometry.
+
+Choosing the pure-DFT implementation
+------------------------------------
+
+    run_dft --relax            # eDMFT field programs with stock WIEN2k 24
+    run_dft --w2k --relax      # patched WIEN2k reference with screened relaxation
+    run_lapw --edmft           # independent fixed-geometry DFT
+    run_lapw                   # WIEN2k's own run_lapw and native options
+
+For run_dft, --edmft explicitly selects the default implementation. All four
+commands above describe pure DFT. Use run_dmft.py for an interacting
+impurity calculation. Keep different backends in separate relaxation
+directories, since the stored force corrections belong to a specific basis.
+
+Set WIEN_DMFT_ROOT to the eDMFT bin directory. Set WIENROOT to your normal
+WIEN2k installation. If both versions are available, WIENROOT_STOCK can
+point to your unmodified WIEN2k 24 install for --edmft. The driver uses
+that directory, then an optional WIEN_DMFT_ROOT/wien2k_stock installation
+link, then WIENROOT, in that order. The selected backend and WIENROOT
+are recorded in case.dayfile. Invoke $WIEN_DMFT_ROOT/run_lapw explicitly
+if the native WIEN directory is first on PATH. On the development laptop,
+source ~/activate also enables the short run_lapw spelling.
+
+Each electronic step can also run from the case directory. For example,
+
+    x_dmft.py lapw0 -f SrVO3
+    x_dmft.py lapw1 -f SrVO3
+    x_dmft.py lapw2 -f SrVO3
+
+For ordinary nonmagnetic scalar calculations, lapw0 uses dftPot and lapw2
+uses dftRho with TEMPS occupations. The latter reads lapw1.def to identify
+the vector file and the radial convention (dftKS or WIEN2k 24). Keep that
+DEF with the vectors when switching programs. For copied case.vector files
+without a DEF, specify the known producer with --band-solver dftKS or
+--band-solver wien2k24. Split dftKS vectors also need their _processes_ map.
+An eDMFT mpi_prefix.dat selects parallel field workers.
+
+For either field step, --wien2k runs the reference command in WIENROOT.
+Native analyses such as lapw2 -qtl, native DEF generation (-d), and
+occupation schemes such as TETRA automatically use WIEN2k. Use --wien2k
+for its complete detailed output and auxiliary files. The independent
+lapw2 writes case.clmval, case.scf2, case.weight and the reference EF
+in case.in1[c]. The launcher prints its choice for each step.
+
+On patched WIEN2k 24, run_lapw reads FORT, STRT and STRFT directly from
+case.in2[c]. Use TOT in case.in0 for FORT and STR for either stress mode.
+These screened modes use scalar, spin-unpolarized bands and TEMPS. Set
+WIEN_DMFT_ROOT to the installed eDMFT bin directory. For example, with a
+charge-only mixer and the desired input mode already set, run
+
+    run_lapw -cc 0.000001 -ec 0.000001
+
+For a one-run override on the same native path, use
+`run_dft.py --w2k --fort` (or --strt, --strft). The
+fixed-position driver calls the response once at convergence. Read
+case.output2_response for the final Cartesian forces in mRy/Bohr and the
+tensile stress in GPa. The :DFT_FCART rows in case.scfm and case.scf give
+the screened Cartesian forces. The last :FGL block contains the same
+screened forces in WIEN's lattice frame. Programs such as Phonopy can
+read that block using their standard WIEN2k interface.
+
+To relax internal positions at fixed cell, set FORT (forces) or STRFT
+(forces and stress) in case.in2[c] and run
+
+    run_lapw -min -cc 0.000001 -ec 0.000001
+
+Follow the 'MIXER action' lines in case.dayfile. A held cycle relaxes charge
+at fixed positions. A screened cycle supplies the analytic total forces in
+the site's local frame before MSR1a takes its step. A predicted cycle adds
+the latest screened-minus-ordinary difference to the current ordinary
+forces while the displacement remains small. MIXER writes its usual totals
+in case.scfm. The case.output2_response force table belongs to the geometry
+at which those forces were evaluated, before the ensuing atomic move.
+For screened native modes, use -cc and -ec for electronic convergence.
+The legacy -fc and -str tests read ordinary SCF history. An explicit
+request for those tests stops before changing the inputs. MSR1a uses its
+own force criterion evaluated on exact screened cycles. Use run_dft.py
+--relax to relax the cell as well at the imposed pressure.
+
+Native x captures case.lapw0_input_clmsum, case.lapw0_input_struct and
+case.lapw1_input_in1[c] from the measured iteration. This preserves the
+charge and radial reference that produced the native bands if the SCF
+driver subsequently updates them. Each solve reuses case.dft_response_runs/current.
+
+Standalone native strain steps supply the individual WIEN2k stress records.
+For a complete independent calculation use run_dft.py --edmft. The driver
+requires the independent field workers, runs LCORE and MIXER, and evaluates
+the requested final stress or screened forces at charge convergence.
+
+During SCF, dftPot computes the Coulomb and XC potentials and the
+electrostatic force; dftKS solves the band problem; dftRho reconstructs the
+valence charge, energy and valence and moving-surface forces. Stock LCORE
+supplies the core density and force. Stock MIXER mixes the charge and
+performs MSR1a ionic moves. If needed, stock PAIRHESS generates the ionic
+controls saved as case.inMx. For final derivatives dftKS exports the band
+matrices. The dftCore package reconstructs bound core states from the
+spherical potential and differentiates their density and energy for the
+screened response. All response matrices and radial functions belong to the same
+band calculation. This route uses standard WIEN2k 24 programs and eDMFT's
+own response library, with no WIEN2k source patches.
+
+Fixed-geometry calculations accept the following first words in case.in2[c].
+
+    TOT    ordinary charge and energy
+    FOR    ordinary atomic forces on each SCF step
+    STR    final strain derivative at fixed material input charge
+    STRF   STR plus ordinary forces
+    FORT   final screened forces on every inequivalent atom
+    STRT   final screened stress including the charge response
+    STRFT  screened forces and stress from a single adjoint
+
+For a single run, select the calculation on the command line, for example
+
+    run_dft.py --for
+    run_dft.py --strt
+    run_dft.py --strft
+
+The six shortcuts are --for, --fort, --str, --strt, --strf and --strft.
+They temporarily set the first fields of case.in0 and the active case.in2
+or case.in2c, and restore them on completion or a handled failure. The
+default backend is edmft for every mode. Use --w2k (equivalently,
+--field-backend wien2k) for native WIEN2k. Without a measurement flag,
+the case files select the measurement as usual.
+Ordinary forces are evaluated during SCF when requested. On the independent
+backend the final stress or screened-force calculation runs once after charge
+and energy converge. Use --relax separately; it manages its own sequence.
+
+Use STR in case.in0 for all strain modes. TOT is sufficient for
+force-only calculations. STR and STRF on the independent path differentiate
+the transported input density at fixed IN1 reference Fermi level, including
+the explicit radial response. The patched native x lapw2 uses the same
+derivative for supported scalar, nonmagnetic TEMPS calculations. Its native
+report identifies cases that use the frozen-augmentation stress.
+
+For eDMFT, x_dmft.py dmft2 with STR or STRF evaluates the explicit derivative
+of the frozen-self-energy Klein functional, including the normalized projector
+and its band window. The screened modes also vary the self-consistent charge.
+The occupation chemical potential and the LAPW1 radial reference EF are
+separate quantities. Hold the same WFFIL reference policy, basis, density
+and occupation rule when comparing DFT and zero-self-energy eDMFT.
+
+run_dmft.py makes this measurement on the final charge pass. A standalone
+x_dmft.py dmft2 makes it immediately. Read case.outputdmf2_response for the
+tensor. The native dmft2 executable writes its intermediate frozen-augmentation
+rows in case.scf2. After LCORE, merge_scf.py or run_dmft.py publishes the total
+in case.scf for mixer. x_dmft.py dmft2 --no-response requests only the native
+contraction. Use STRT or STRFT for the total thermodynamic stress.
+case.output2_response reports the measured tensor, Cartesian forces or both,
+with the path to the solver report. The pressure in the human-readable
+report and relaxation history is positive in compression. The historical
+SCF :PRESSURE: field records the mean tensile stress.
+
+The current independent route supports nonmagnetic scalar DFT, real or
+complex vectors, LDA, PBE and PBEsol, Mermin (TEMPS) occupations, one
+combined vector file, one valence window and the WIEN24 default Lebedev
+angular grid. Initialize the case and case.clmsum as usual. Use the
+native installation for spin-polarized, spin-orbit or tetrahedron runs.
+The response uses SciPy with Lebedev quadrature and spherical-harmonic
+derivatives. case.in0 and the charge stars determine the FFT mesh; use
+--field-fft NX NY NZ if an explicit mesh is required.
+
+With mpi_prefix.dat, dftRho distributes the k points. dftPot distributes
+radial shells inside each muffin tin and tiles of the interstitial grid.
+Each tile includes its periodic neighbours for GGA gradients. The primary
+rank handles the periodic Coulomb solve, global transforms and file output.
+The optimal rank count for dftPot depends on the FFT grid and atom sizes.
+Use one BLAS/OpenMP thread per rank for timing comparisons.

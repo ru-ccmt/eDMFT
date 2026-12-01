@@ -15,7 +15,7 @@ from scipy.special import eval_legendre, spherical_jn
 from lapw_augmentation_response import harmonics
 from lapw_compact_blocks import right_multiply_columns
 from lapw_geometry_response import native_band_geometry_source, prepared_geometry_inputs
-from lapw_strain_charge import native_spatial_geometry_source
+from dftRho.lapw_strain_charge import native_spatial_geometry_source
 from lapw_lattice import NativeLattice
 
 

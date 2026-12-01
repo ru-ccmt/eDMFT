@@ -1,15 +1,100 @@
 #!/usr/bin/env python
 # @Copyright 2007 Kristjan Haule
-import sys, os, glob, re, numpy, shutil, subprocess
-from numpy import *
-from scipy import optimize, interpolate
-import copy,optparse
-# custom imports
-import utils,indmffile
-import chemicalP as c_p
-import gwienfile as gw
-import builtins
-import dmft2_step
+import math
+import optparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+from dft_runlog import failure_case, log_launch, report_failure, run_command
+from dft_field_steps import has_spin_orbit, run_lapw0, run_lapw2
+
+
+def main(argv):
+    parser = command_parser()
+    step, flags = parse_step(argv, parser)
+
+    # Field steps accept native WIEN2k flags as well as eDMFT options.
+    if step == 'lapw0':
+        return run_lapw0(flags)
+    if step == 'lapw2':
+        return run_lapw2(flags)
+
+    options, w2k, dmfe = band_dmft_options(step, flags, parser)
+    cmplx = 'c' if options.c else ''
+    para = '_x' if options.para else ''
+    updn = ''
+    if options.up:
+        updn = 'up'
+    if options.dn:
+        updn = 'dn'
+    if step in ('lapw1', 'lapwso') and not options.def_only:
+        # The installed band executables are dftKS/dftso, including when the
+        # caller relies on the historical default and omits the backend flag.
+        invocation = [step] + ['--edmft' if flag == '--emdft' else flag for flag in flags]
+        if not options.case_name:
+            invocation.extend(['-f', w2k.case])
+        if not options.edmft:
+            invocation.append('--edmft')
+        log_launch('x_dmft.py', invocation)
+    if step == 'lapw1':
+        return run_lapw1(options, w2k, dmfe, cmplx, para, updn)
+    if step == 'lapwso':
+        return run_lapwso(options, w2k, dmfe, cmplx, para)
+    return run_dmft_step(step, options, w2k, dmfe, cmplx, para, updn)
+
+
+def band_dmft_options(step, flags, parser):
+    # Band and DMFT steps use the original x_dmft options.
+    aliases = {'-so': '--so', '-up': '--up', '-dn': '--dn'}
+    options, extra = parser.parse_args([aliases.get(flag, flag) for flag in flags])
+    if step is None or extra:
+        parser.error('expected exactly one calculation step')
+    if options.edmft and step not in ('lapw1', 'lapwso'):
+        parser.error('--edmft is a DFT-step option')
+    if step != 'dmft2' and (options.execute_only or options.response_config or options.no_response):
+        parser.error('response and --execute-only options require dmft2')
+    if options.execute_only and options.def_only:
+        parser.error('--execute-only cannot be combined with -d')
+
+    import utils
+    dmfe = utils.DmftEnvironment()
+    w2k = utils.W2kEnvironment()
+    if options.case_name:
+        if not os.path.isfile(options.case_name + '.struct'):
+            parser.error('missing structure for -f ' + options.case_name)
+        w2k.case = options.case_name
+    if not options.c and os.path.isfile(w2k.case+'.in1c') and os.path.getsize(w2k.case+'.in1c') > 0:
+        print('Found '+w2k.case+'.in1c, using complex LAPW bands.')
+        options.c = True
+
+    return options, w2k, dmfe
+
+
+def parse_step(argv, parser):
+    """Accept both 'lapw2 -f CASE' and '-f CASE lapw2', even for a case named lapw2."""
+    commands = ('lapw0', 'lapw1', 'lapwso', 'lapw2',
+                'dmft0', 'dmft1', 'dmft2', 'dmftp', 'dmftu', 'dmftgk', 'mu')
+    # The legacy parser knows its own option arities. These additional options
+    # belong to the independent field workers or the native WIEN2k x script.
+    field_arity = {'--field-fft': 3, '--band-solver': 1, '-vsp': 1, '-scratch': 1,
+                   '-emin': 1, '-emax': 1, '-all': 2, '-rxesw': 2, '-settol': 1,
+                   '-wf': 1, '-efermi': 1, '-job': 1, '-save': 1}
+    index = 0
+    while index < len(argv):
+        word = argv[index]
+        if word in commands:
+            return word, argv[:index] + argv[index+1:]
+        option = parser.get_option(word)
+        if option and option.takes_value():
+            index += option.nargs
+        else:
+            index += field_arity.get(word, 0)
+        index += 1
+    return None, argv
+
 
 def getTemperature():
     if os.path.exists('params.dat'):
@@ -30,7 +115,7 @@ def getTemperature():
         next(fi) # s_oo
         next(fi) # Edc
         om0 = float(next(fi).split()[0])
-        Temperature=om0/pi
+        Temperature=om0/math.pi
         print('Temperature set to ', Temperature)
     return Temperature
     
@@ -154,11 +239,30 @@ def PrepareDefinitionFile_dmft1(idmf, mode, case, cixs, updn, dnup, so, para, sc
     fdef.close()
 
 
+def scalar_band_input(case, spin):
+    """Find the scalar LAPW1 control even when LAPWSO produced the final vectors."""
+    from pathlib import Path
+    from dmft2_step import entries
+
+    struct = Path(case + '.struct').resolve()
+    for name in dict.fromkeys(('lapw1' + spin + '.def', 'lapw1.def')):
+        definition = Path(name)
+        if definition.is_file():
+            units = entries(definition.read_text())
+            if 5 in units and 20 in units and Path(units[20]).resolve() == struct:
+                return units[5]
+    # Older and WIEN parallel cases may have no master LAPW1 definition.
+    control = case + '.in1c'
+    return control if os.path.isfile(control) and os.path.getsize(control) else case + '.in1'
+
+
 def PrepareDefinitionFile_dmft2(idmf, mode, case, cixs, updn, dnup, so, para, scratch, cmplx='', m_ext=''):
 
     IND_CDOS = 500
     IND_S = 80
 
+    # Unit 3 retains its historical role as the complex-vector probe.
+    band_input = scalar_band_input(case, updn)
     fdef = open('dmft'+idmf+'.def', 'w')
     if so=='so':
         sodum = 'dum'
@@ -196,6 +300,8 @@ def PrepareDefinitionFile_dmft2(idmf, mode, case, cixs, updn, dnup, so, para, sc
     print("%3d, %-15s, %-10s, %-13s, %-4d" % (9902, "'"+case+".nsh"+updn+"'","'unknown'", "'unformatted'",0), file=fdef)
     print("%3d, %-15s, %-10s, %-13s, %-4d" % (9919, "'"+case+".vns"+updn+"'","'unknown'", "'formatted'",0), file=fdef)
     
+    print(f"9901, '{band_input}', 'old', 'formatted', 0", file=fdef)
+
     # Appending to the def file for correlated atoms
     # for each correlated (atom,l)-block one file
     for c in cixs:
@@ -302,7 +408,7 @@ def split_command(root,nom,ntail,extension,tail_tol):
         cmd += ['--tail-tol',str(tail_tol)]
     return cmd
 
-def runExternal(widmf, ROOT, MPI, nom, ntail, dmft_exe='dmft', m_ext='',performSplit=True, response_config=None, no_response=False, tail_tol=None):
+def runExternal(widmf, ROOT, MPI, nom, ntail, dmft_exe='dmft', m_ext='',performSplit=True, response_config=None, no_response=False, tail_tol=None, case=None):
     "Runs external executable"
     if performSplit:
         cmd = split_command(ROOT,nom,ntail,m_ext,tail_tol)
@@ -313,22 +419,29 @@ def runExternal(widmf, ROOT, MPI, nom, ntail, dmft_exe='dmft', m_ext='',performS
     if dmft_exe == 'dmft2':
         # The same prepared executor is used by run_dmft. Input generation
         # and sigma splitting remain the responsibility of this caller.
-        return dmft2_step.execute(w2k.case, ROOT, MPI, deffile,
+        import dmft2_step
+        return dmft2_step.execute(case, ROOT, MPI, deffile,
                                  config_path=response_config, disabled=no_response)
     
     if MPI: # In parallel mode needs to copy the executable to the current directory
         shutil.copy(ROOT+'/'+dmft_exe, os.getcwd() )
         exe = MPI + ' ./'+dmft_exe
     else:
-        exe = dmfe.ROOT+'/'+dmft_exe
+        exe = ROOT+'/'+dmft_exe
 
     cmd = exe + ' ' + deffile
     name_exe = os.path.split(exe)[1]
     print(name_exe.upper(),'..... running:', cmd)
-    subprocess.call(cmd, bufsize = 1, shell=True)  # line-buffered
+    if widmf.startswith('lapw'):
+        # Preserve the site's MPI shell command, including launcher options.
+        run_command(['/bin/sh', '-c', cmd], legacy_error=widmf + m_ext + '.error')
+    else:
+        subprocess.call(cmd, bufsize=1, shell=True)
 
 
-def prepSigs(nom,aom,bom,ROOT,m_ext,band):
+def prepSigs(nom,aom,bom,ROOT,m_ext,band,cixs):
+        from numpy import array, linspace, loadtxt, savetxt
+        from scipy import interpolate
         cmd = ROOT+'/ssplit.py '
         if len(m_ext)>0: cmd += ' -l '+m_ext
         print('..... running:', cmd)
@@ -343,14 +456,11 @@ def prepSigs(nom,aom,bom,ROOT,m_ext,band):
                 savetxt(fname+'_band', array(data1).T )
             
             
-if __name__=='__main__':
-    gammamu = 1e-14     # cmall broadening for chemical potential
-    sdmu=0.1            # steps when looking for the chemical potential
-    mix_mu = 1.0        # mixing of the chemical potential
-    com = 0             # when computing density on imaginary axis, we can subtract Sigma_oo (com=0) or Sigma(0) (com=1)
-    
+def command_parser():
     usage = """usage: %prog [ options ] mode
     
+    lapw0, lapw2 -- DFT potential and valence density (use lapw0 --help or lapw2 --help)
+    lapw1, lapwso -- scalar and spin-orbit band steps
     Executes one of the dmft steps (dmft0|dmft1|dmft2|mu|dmftp|dmftu):
       dmft0  -- computes all complex frequency dependent eigenvalues. Stores them in 'eigenvalues.dat'
       dmft1  -- computes local green's function (case.gc?), hybridization (case.dlt?) and impurity levels (case.Eimp?)
@@ -362,6 +472,9 @@ if __name__=='__main__':
     """
     
     parser = optparse.OptionParser(usage)
+    parser.add_option("--edmft", "--emdft", dest="edmft", action="store_true", default=False,
+                      help="use the internal DFT implementation (already the default for lapw1 and lapwso)")
+    parser.add_option("-f", "--case", dest="case_name", help="WIEN2k case name")
     parser.add_option("--so",             dest="so",       action='store_true', default=False, help="switches on spin-orbit coupling")
     parser.add_option("--up",             dest="up",       action='store_true', default=False, help="magnetic LDA calculation with vector-up first")
     parser.add_option("--dn",             dest="dn",       action='store_true', default=False, help="magnetic LDA calculation with vector-dn first")
@@ -390,79 +503,41 @@ if __name__=='__main__':
                            "response MPI otherwise inherits mpi_prefix.dat2 or mpi_prefix.dat")
     parser.add_option("--no-response", action="store_true", default=False,
                       help="dmft2: suppress response for this standalone execution")
-    # Next, parse the arguments
-    (options, args) = parser.parse_args()
-    
-     
-    #print('sys.argv=', sys.argv)
-    
-    if len(args)!=1:
-        print('Need exactly one argument. One of the dmft0|dmft1|dmft2|mu|dmftp|dmftu')
-        sys.exit(1)
-    
-    if args[0] != 'dmft2' and (options.execute_only or options.response_config or options.no_response):
-        parser.error('response and --execute-only options require dmft2')
-    if options.execute_only and options.def_only:
-        parser.error('--execute-only cannot be combined with -d')
+    return parser
 
-    dmfe = utils.DmftEnvironment()  # DMFT paths
-    w2k = utils.W2kEnvironment()    # W2k filenames and paths
-    
-    if not options.c and os.path.isfile(w2k.case+".in1c") and os.path.getsize(w2k.case+".in1c")>0 :
-        print('Found '+w2k.case+'.in1c file, hence assuming complex version needed. Switching -c switch!')
-        options.c = True
-    
-    # processing arguments
-    updn=''
-    dnup='dn'
-    so=''
-    cmplx=''
-    para=''
-    if options.para:
-        para = '_x'
-    if options.up:
-        spin=2
-        updn = 'up'
-        dnup = 'dn'
-    if options.dn:
-        spin=2
-        updn = 'dn'
-        dnup = 'up'
-    if options.c:
-        cmplx = 'c'
 
-    if args[0] == 'lapw1':
-        exe = 'lapw1'+cmplx
-        k_band = ''
-        if (options._band): k_band = '_band'
-        if para: print('Parallel vector/energy files written.')
-        PrepareDefinitionFile_lapw1('lapw1', w2k.case, updn, para, w2k.SCRATCH, k_band, cmplx)
-        if not options.def_only:
-            __updn = '' if options.m_ext else updn  # if m_ext adds up/dn then updn should not. Otherwise it should.... maybe you can find a better solution.
-            runExternal('lapw1'+__updn, dmfe.ROOT, dmfe.MPI2, None, None, exe, options.m_ext, False)
-        sys.exit(0)
-    Herm=''
-    if options.herm:
-        Herm = 'H'
-    if options.hermw:
-        Herm = 'HW'
-        
-    if args[0]=='lapwso':
-        exe = 'lapwso'
-        if para: print('Parallel vector/energy files written.')
-        PrepareDefinitionFile_lapwso('lapwso', w2k.case, para, w2k.SCRATCH, cmplx)
-        if not options.def_only:
-            runExternal(exe, dmfe.ROOT, dmfe.MPI2, None, None, exe, options.m_ext, False)
-        sys.exit(0)
-        
-    # This is needed for dmft but not for lapw1
-    if not options.so and os.path.isfile(w2k.case+".inso") and os.path.getsize(w2k.case+".inso")>0 :
-        print('Found '+w2k.case+'.vectorso file, hence assuming so-coupling exists. Switching -so switch!')
+def run_lapw1(options, w2k, dmfe, cmplx, para, updn):
+    band = '_band' if options._band else ''
+    if para:
+        print('Parallel vector/energy files written.')
+    PrepareDefinitionFile_lapw1('lapw1', w2k.case, updn, para, w2k.SCRATCH, band, cmplx)
+    if not options.def_only:
+        suffix = '' if options.m_ext else updn
+        runExternal('lapw1'+suffix, dmfe.ROOT, dmfe.MPI2, None, None,
+                    'lapw1'+cmplx, options.m_ext, False)
+
+
+def run_lapwso(options, w2k, dmfe, cmplx, para):
+    if para:
+        print('Parallel vector/energy files written.')
+    PrepareDefinitionFile_lapwso('lapwso', w2k.case, para, w2k.SCRATCH, cmplx)
+    if not options.def_only:
+        runExternal('lapwso', dmfe.ROOT, dmfe.MPI2, None, None, 'lapwso', options.m_ext, False)
+
+
+def run_dmft_step(step, options, w2k, dmfe, cmplx, para, updn):
+    import dmft2_step
+    import indmffile
+
+    dnup = 'up' if options.dn else 'dn'
+    Herm = 'HW' if options.hermw else ('H' if options.herm else '')
+    so = ''
+    if not options.so and has_spin_orbit(w2k.case):
+        print('Found '+w2k.case+'.inso, using spin-orbit bands.')
         options.so = True
 
     if options.so:
         so = 'so'
-        sodum = 'dum'
         cmplx = 'c'
     
     if options.execute_only:
@@ -472,7 +547,7 @@ if __name__=='__main__':
                            'dmft2'+options.m_ext+'.def',
                            config_path=options.response_config,
                            disabled=options.no_response)
-        sys.exit(0)
+        return
 
     # Processing 'case.indmfl' file
     inl = indmffile.Indmfl(w2k.case) # case.indmfl file
@@ -486,7 +561,7 @@ if __name__=='__main__':
     print('cixs=', cixs)
     #print 'def_only=', options.def_only
     
-    if args[0] == 'dmft0':
+    if step == 'dmft0':
         idmf = '0'
         mode = 'e'               # mode for computing eigenvalues
         
@@ -497,7 +572,7 @@ if __name__=='__main__':
             #checkSigmas(cixs)
             runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft',tail_tol=options.tail_tol)
             
-    elif args[0] == 'dmft1':
+    elif step == 'dmft1':
         idmf = '1'
         mode = 'g'               # mode for computing eigenvalues
         #__updn = '' if options.m_ext else updn  # if m_ext adds up/dn then updn should not. Otherwise it should.... maybe you can find a better solution.
@@ -509,7 +584,7 @@ if __name__=='__main__':
             #checkSigmas(cixs)
             runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft', options.m_ext,tail_tol=options.tail_tol)
             
-    elif args[0] == 'dmft2':
+    elif step == 'dmft2':
         idmf = '2'
         #mode = 'c'
         mode = options.mode
@@ -530,9 +605,9 @@ if __name__=='__main__':
                 PrepareDefinitionFile_dmft2('2dn', mode, w2k.case, list(down.siginds.keys()), updn, dnup, so, para, w2k.SCRATCH, cmplx, 'dn')
                 PrepareInFile('2dn', mode, w2k.case, updn, 0, 0, options.mixEF, options.WL, Temperature, options.Q_ETOT)
                 subprocess.check_call(split_command(dmfe.ROOT,options.nom,options.ntail,'dn',options.tail_tol))
-            runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft2', options.m_ext, response_config=options.response_config, no_response=options.no_response,tail_tol=options.tail_tol)
+            runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft2', options.m_ext, response_config=options.response_config, no_response=options.no_response,tail_tol=options.tail_tol,case=w2k.case)
             
-    elif args[0] == 'dmftu':
+    elif step == 'dmftu':
         idmf = 'u'
         mode = 'u'
         k_band = ''
@@ -548,7 +623,10 @@ if __name__=='__main__':
         if not options.def_only:
             runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft',tail_tol=options.tail_tol)
         
-    elif args[0] == 'mu':
+    elif step == 'mu':
+        import chemicalP as c_p
+        from scipy import optimize
+        gammamu, sdmu, mix_mu, com = 1e-14, 0.1, 1.0, 0
         # See if working on imaginary or real axis
         matsubara = CheckMatsubara(w2k.case+'.indmfl')
         
@@ -582,7 +660,9 @@ if __name__=='__main__':
         print(mu_new, file=fc)
         fc.close()
         
-    elif args[0] == 'dmftp':
+    elif step == 'dmftp':
+        from numpy import array, linspace
+        from scipy import interpolate
         idmf = 'p'
         mode = 'p'               # mode for computing eigenvalues
 
@@ -633,14 +713,15 @@ if __name__=='__main__':
             runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft',options.m_ext,False,tail_tol=options.tail_tol)
 
         ####
-    elif args[0] == 'dmftgk':
+    elif step == 'dmftgk':
+        import gwienfile as gw
         energy_file = w2k.case+".energy"+so+options.m_ext
         k_band = ''
         if os.path.isfile(w2k.case+'.klist_band'):
             nat = gw.get_nat(w2k.case)
             (klist, wgh, hsrws) = gw.Read_energy_file(energy_file, nat, sys.stdout, give_kname=False, give_bands=False, Extended=False)
             with open(w2k.case+'.klist_band', 'r') as fi:
-                num_lines = builtins.sum(1 for line in fi)
+                num_lines = sum(1 for line in fi)
             nkp = num_lines-1 # number of k-points in klist_band
             if nkp==len(klist): # if klist contains the same numnber of k-points as energy file, likely band calculation
                 k_band = '_band'
@@ -652,7 +733,7 @@ if __name__=='__main__':
         PrepareInFile('u', 'u', w2k.case, updn, nsymop)
         runExternal('dmftu', dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft',tail_tol=options.tail_tol)
         #### prepare sigmas
-        prepSigs(inl.om_npts, inl.om_emin, inl.om_emax, dmfe.ROOT, options.m_ext, k_band)
+        prepSigs(inl.om_npts, inl.om_emin, inl.om_emax, dmfe.ROOT, options.m_ext, k_band, cixs)
         fsigmas = ' '.join(['sig.inp'+str(c)+options.m_ext+k_band for c in cixs])
         #### real or imaginary
         matsubara = CheckMatsubara(w2k.case+'.indmfl')
@@ -694,3 +775,17 @@ UL.dat              # left eigenvector in orbital basis
         subprocess.call(cmd, bufsize = 1, shell=True)  # line-buffered
     else:
         print('not yet implemented!')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except (Exception, SystemExit, KeyboardInterrupt) as error:
+        step, flags = parse_step(sys.argv[1:], command_parser())
+        if step in ('lapw0', 'lapw1', 'lapwso', 'lapw2'):
+            sys.exit(report_failure(step, failure_case(flags), error))
+        if isinstance(error, subprocess.CalledProcessError):
+            sys.exit(error.returncode or 1)
+        if isinstance(error, (ValueError, OSError)):
+            sys.exit(str(error))
+        raise

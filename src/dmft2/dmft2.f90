@@ -3,6 +3,7 @@
 
 PROGRAM DMFT2
   USE param, only: nsym, filename_V_nsh, filename_V_sph, filename_V_vns, lxdos, nemax0, nemin0, nkpt, nmat, nume, numkpt, nwave
+  USE param, only: lmax2
   USE defs, only: Ry2eV
   USE reallocate, only: 
   USE ams, only: init_ams
@@ -11,6 +12,7 @@ PROGRAM DMFT2
   USE com, only: ef, elecn, emax, emin, nat, rel
   USE char, only: efmod, modus, modus1
   USE dmfts, only: Qcomplex, iso, natom, crotloc, DM_EF, DM_Emin, DM_Emax, shft, iatom, Read_indmf2, Read_indmfl, DeallocateDmf
+  USE dmfts, only: ll, nl
   USE sym2,  only: init_sym2, iord, iz, tau
   USE dmft_stress, only: Qstress
   USE stress_kb, only: STRESS
@@ -23,6 +25,9 @@ PROGRAM DMFT2
   CHARACTER*67  :: ERRMSG
   CHARACTER*80  :: DEFFN, ERRFN
   CHARACTER*180 :: FNAME,FNAME1,fnamehelp
+  character(180) :: in1_path, legacy_in1, struct_path
+  integer :: in1_unit, requested_lmax, lnsmax, probe_size
+  real*8 :: rkmax
   CHARACTER*200 :: vec_up, vec_dn, ene_up, ene_dn
   LOGICAL       :: helpfiles!, Qident
   integer       :: use_shared_map, expected_points, raw_unit, raw_job, raw_count
@@ -54,6 +59,9 @@ PROGRAM DMFT2
   iso=1
   !-----------------------------------------------------------------------  
   !                                                                       
+  in1_path = ''
+  legacy_in1 = ''
+  struct_path = ''
   CALL init_ams
 
   CALL GTFNAM(DEFFN,ERRFN)
@@ -65,6 +73,12 @@ PROGRAM DMFT2
   DO
      READ (1,*,END=20,ERR=960) IUNIT,FNAME,STATUS,FORM,IRECL
      lngth = Len_Trim(FNAME)
+     if (iunit==9901) then
+        ! Unit 3 can name the same complex IN1. Open only the selected path.
+        in1_path = FNAME
+        cycle
+     endif
+     if (iunit==20) struct_path = FNAME
      if ( FNAME(lngth-1:lngth).EQ.'_x' ) then
         FNAME = FNAME(:lngth-2)
         if(iunit.eq.9 .or. iunit.eq.10) vector_para = .True.
@@ -114,14 +128,53 @@ PROGRAM DMFT2
      if(iunit.eq.13) fname1=fname
      close(13)
      if(iunit.eq.3) then
-        read(iunit,'(A5)',end=12) CHARS
-        Qcomplex=.true. ! switches Qcomplex  on if case.in1c exists and is nonzero
-12      continue
+        read(iunit,'(A5)',iostat=ios) CHARS
+        if (ios>0) call abort_dmft2('Cannot read complex IN1 probe '//trim(fname))
+        if (ios==0) then
+           Qcomplex=.true.
+           legacy_in1=fname
+        else if (lngth>=5) then
+           if (fname(lngth-4:lngth)=='.in1c') legacy_in1=fname(:lngth-1)
+        endif
+        close(iunit)
      end if
   ENDDO
 20 CONTINUE
   CLOSE (1)
-  ! finished dmtft2.def
+  ! An explicit producer input takes precedence over a stale complex probe.
+  ! Spin-orbit vectors are complex for either choice of scalar LAPW1 input.
+  lngth=len_trim(in1_path)
+  if (lngth>=4 .and. iso/=2) then
+     if (in1_path(lngth-3:lngth)=='.in1') Qcomplex=.false.
+     if (lngth>=5) then
+        if (in1_path(lngth-4:lngth)=='.in1c') Qcomplex=.true.
+     endif
+  endif
+  ! Older definitions only identify the complex IN1 probe and structure.
+  if (len_trim(in1_path)==0) in1_path=legacy_in1
+  if (len_trim(in1_path)==0) then
+     lngth=len_trim(struct_path)
+     if (lngth>=7) then
+        if (struct_path(lngth-6:lngth)=='.struct') then
+           in1_path=struct_path(:lngth-7)//'.in1'
+           inquire(file=trim(in1_path)//'c',size=probe_size)
+           if (probe_size>0) then
+              in1_path=trim(in1_path)//'c'
+              Qcomplex=.true.
+           endif
+        endif
+     endif
+  endif
+  if (myrank==master) then
+     open(newunit=in1_unit,file=in1_path,status='old',action='read',iostat=ios)
+     if (ios/=0) call abort_dmft2('Cannot open LAPW1 input '//trim(in1_path))
+     read(in1_unit,'(a)',iostat=ios) raw_line
+     if (ios==0) read(in1_unit,'(a)',iostat=ios) raw_line
+     if (ios==0) read(raw_line,*,iostat=ios) rkmax,requested_lmax,lnsmax
+     close(in1_unit)
+     if (ios/=0) call abort_dmft2('Invalid angular cutoff record in '//trim(in1_path))
+  endif
+  call Bcast_Size(requested_lmax)
   
   if (nprocs.EQ.1) then
      write(6,*)'Running DMFT in single processor mode'
@@ -294,12 +347,18 @@ PROGRAM DMFT2
      nvector=1
   endif
 
+  call resolve_vector_cutoff(requested_lmax,in1_path,nat,iso,lmax2)
+
 !!!! Begining of DMFT specific reading !!!!!
   ! Reading case.indmf2
   call Read_indmf2(2)
   ! Reading case.indmfl
   call Read_indmfl(7, 6, nemin0, nemax0, loro, rotloc, mult, nat, natm, &
        (trim(modus).eq.'FOR' .or. trim(modus).eq.'STRF'), Qprint )
+
+  do i=1,natom
+     if (any(ll(i,:nl(i))>lmax2)) call abort_dmft2('Projector channel exceeds the IN1 wave cutoff.')
+  enddo
 
   ! For spin-orbit coupling crates transformation "rot_spin_quantization", which rotates from spin quantization axis to global cartesian coordinate system
   !....reading *.inso

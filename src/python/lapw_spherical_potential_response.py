@@ -7,7 +7,7 @@ No normalization/window derivative belongs here: E performs that chain once.
 """
 
 import numpy as np
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from lapw_response_chain import GeneralizedCoordinates
 from stress_response_adjoint import PairedOperator
 

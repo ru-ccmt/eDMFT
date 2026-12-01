@@ -4,11 +4,11 @@ from copy import deepcopy
 from pathlib import Path
 import tempfile, unittest
 import numpy as np
-from lapw_strain_field import harmonic_average_direction, diagonal_strain_potential
-from lapw_hartree_periodic import NativeStarTable
-from lapw_hydrostatic_potential import hydrostatic_explicit_potential
+from dftPot.lapw_strain_field import harmonic_average_direction, diagonal_strain_potential
+from dftPot.lapw_hartree_periodic import NativeStarTable
+from dftPot.lapw_hydrostatic_potential import hydrostatic_explicit_potential
 from lapw_potential_core_state import save_potential_core_state
-from lapw_xc_response import InterstitialXCResponse
+from dftPot.lapw_xc_response import InterstitialXCResponse
 from test_lapw_potential_core_state import inputs
 
 

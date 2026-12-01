@@ -25,7 +25,7 @@ from scipy.linalg import cholesky, eigh_tridiagonal, hessenberg, qr, solve_trian
 from scipy.special import expit
 from scipy.linalg.lapack import zpttrs
 
-from lapw_density_response import checked, herm
+from lapw_array_utils import checked, herm
 from stress_response_adjoint import HermitianCoordinates, PairedOperator
 
 

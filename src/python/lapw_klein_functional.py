@@ -12,10 +12,10 @@ finite-difference reference runs remain caller obligations.
 """
 
 import numpy as np
-from lapw_density_response import checked
+from lapw_array_utils import checked
 from lapw_strain_functional import PreparedStrainFunctional
-from lapw_functional_cancellation import CoreEigenvalueFunctional
-from lapw_density_functional import PreparedDensityFunctional
+from dftCore.lapw_core_energy import CoreEigenvalueFunctional
+from dftPot.lapw_density_functional import PreparedDensityFunctional
 
 
 class PreparedKleinFunctional:
@@ -35,9 +35,9 @@ class PreparedKleinFunctional:
     the normalized projector/metric chain already occurs in g_L.
     """
 
-    def __init__(self, state, *, lattice=None):
+    def __init__(self, state, *, lattice=None, fixed_input_only=False):
         self.state = state
-        self.lattice = PreparedStrainFunctional(state) if lattice is None else lattice
+        self.lattice = PreparedStrainFunctional(state, fixed_input_only=fixed_input_only) if lattice is None else lattice
         if self.lattice.state is not state or self.lattice.component != "lattice":
             raise ValueError("the complete lattice covector of this state is required")
         self.core = CoreEigenvalueFunctional.from_state(state.potential_core)
@@ -45,17 +45,21 @@ class PreparedKleinFunctional:
         self.potential_gradient = (
             self.lattice.potential_gradient + self.core.potential_gradient
         )
-        self.charge_gradient = state.observable_gradient(
-            self.density.density_gradient, self.potential_gradient
-        )
         self.potential_gradient.setflags(write=False)
-        self.charge_gradient.setflags(write=False)
+        if not fixed_input_only:
+            self.charge_gradient = state.observable_gradient(
+                self.density.density_gradient, self.potential_gradient
+            )
+            self.charge_gradient.setflags(write=False)
 
-    def explicit(self, geometry, potentials, strains):
+    def explicit(self, geometry, potentials, strains, *, density_explicit=None):
         geo, pot_lattice = self.lattice._explicit(geometry, potentials)
         strains = checked(strains, (len(geo), 3, 3), "strain directions", real=True)
         core = self.core.potential_gradient @ potentials
-        density = np.array([self.density.explicit(e)[0] for e in strains])
+        if density_explicit is None:
+            density = np.array([self.density.explicit(e)[0] for e in strains])
+        else:
+            density = checked(density_explicit, (len(geo),), "explicit density energies", real=True)
         return geo + pot_lattice + core + density, dict(
             lattice_geometry_Ry=geo.tolist(),
             lattice_explicit_potential_Ry=pot_lattice.tolist(),

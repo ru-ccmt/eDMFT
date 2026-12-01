@@ -1,0 +1,2 @@
+PORT 2.00 0.35 2.00   force tolerance (mRy/Bohr), initial trust radius, displacement tolerance
+1.0 1.0 1.0 1.0      one line per inequivalent atom; zero fixes the corresponding component

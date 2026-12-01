@@ -15,7 +15,7 @@ SUBROUTINE cmp_MT_density(w_RHOLM, Aweight, wEpsw, weight, fsph, fnsp, fsph2, ne
   USE charp, ONLY: zero_charp
   USE chard, ONLY: zero_chard
   USE charf, ONLY: zero_charf
-  USE w_atpar,ONLY: ri_mat, ul_Rmt, dul_Rmt
+  USE w_atpar,ONLY: ri_mat, ul_Rmt, dul_Rmt, w_rrad1, w_rade1, w_rrad2, w_rade2
   USE alm_blm_clm, ONLY: cmp_alm_blm_clm
   USE Forces, ONLY: Force1_corrected, Force1_DMFT, Force2, Force3, forcea, Qforce !, Force5_mine
   USE com_mpi, ONLY : myrank, master
@@ -46,8 +46,6 @@ SUBROUTINE cmp_MT_density(w_RHOLM, Aweight, wEpsw, weight, fsph, fnsp, fsph2, ne
      end SUBROUTINE YLM
   end interface
   ! commons
-  COMMON /RADFU/  RRAD1(NRAD,0:LMAX2),RADE1(NRAD,0:LMAX2),RRAD2(NRAD,0:LMAX2),RADE2(NRAD,0:LMAX2)
-  REAL*8     :: RRAD1, RADE1, RRAD2, RADE2
   COMMON /UHELP/  UA(NRAD),UB(NRAD),UBA(NRAD),UAB(NRAD)
   REAL*8     :: UA, UB, UBA, UAB
   ! locals
@@ -228,25 +226,25 @@ SUBROUTINE cmp_MT_density(w_RHOLM, Aweight, wEpsw, weight, fsph, fnsp, fsph2, ne
                  IMAX=JRI(JATOM)
                  ! Radial functions are constructed
                  DO I=1,IMAX
-                    UA(I) =RRAD1(I,L)*RRAD1(I,LP)+CIN*RRAD2(I,L)*RRAD2(I,LP)    
-                    UB(I) =RADE1(I,L)*RADE1(I,LP)+CIN*RADE2(I,L)*RADE2(I,LP)    
-                    UAB(I)=RRAD1(I,L)*RADE1(I,LP)+CIN*RRAD2(I,L)*RADE2(I,LP)   
-                    UBA(I)=RRAD1(I,LP)*RADE1(I,L)+CIN*RRAD2(I,LP)*RADE2(I,L)   
+                    UA(I) =w_RRAD1(I,L,jatom)*w_RRAD1(I,LP,jatom)+CIN*w_RRAD2(I,L,jatom)*w_RRAD2(I,LP,jatom)    
+                    UB(I) =w_RADE1(I,L,jatom)*w_RADE1(I,LP,jatom)+CIN*w_RADE2(I,L,jatom)*w_RADE2(I,LP,jatom)    
+                    UAB(I)=w_RRAD1(I,L,jatom)*w_RADE1(I,LP,jatom)+CIN*w_RRAD2(I,L,jatom)*w_RADE2(I,LP,jatom)   
+                    UBA(I)=w_RRAD1(I,LP,jatom)*w_RADE1(I,L,jatom)+CIN*w_RRAD2(I,LP,jatom)*w_RADE2(I,L,jatom)   
                  ENDDO
                  ! Radial functions as product of local orbitals and u,dot{u}
                  DO jlo=1,ilo(l)
                     IF(loor(jlo,l)) THEN
                        DO I=1,IMAX
-                          U21(I,jlo) =a1lo(I,jlo,L)*RRAD1(I,LP)+CIN*b1lo(I,jlo,L)*RRAD2(I,LP)    
-                          Ue21(I,jlo)=a1lo(I,jlo,L)*RADE1(I,LP)+CIN*b1lo(I,jlo,L)*RADE2(I,LP)    
+                          U21(I,jlo) =a1lo(I,jlo,L)*w_RRAD1(I,LP,jatom)+CIN*b1lo(I,jlo,L)*w_RRAD2(I,LP,jatom)    
+                          Ue21(I,jlo)=a1lo(I,jlo,L)*w_RADE1(I,LP,jatom)+CIN*b1lo(I,jlo,L)*w_RADE2(I,LP,jatom)    
                        ENDDO
                     ENDIF
                  ENDDO
                  DO jlop=1,ilo(lp)
                     IF(loor(jlop,lp)) THEN
                        DO i=1,imax
-                          u12(i,jlop) =RRAD1(i,l)*a1lo(i,jlop,lp)+CIN*RRAD2(i,l)*b1lo(i,jlop,lp)    
-                          ue12(i,jlop)=RADE1(i,l)*a1lo(i,jlop,lp)+CIN*RADE2(i,l)*b1lo(i,jlop,lp) 
+                          u12(i,jlop) =w_RRAD1(i,l,jatom)*a1lo(i,jlop,lp)+CIN*w_RRAD2(i,l,jatom)*b1lo(i,jlop,lp)    
+                          ue12(i,jlop)=w_RADE1(i,l,jatom)*a1lo(i,jlop,lp)+CIN*w_RADE2(i,l,jatom)*b1lo(i,jlop,lp) 
                        ENDDO
                     ENDIF
                  ENDDO

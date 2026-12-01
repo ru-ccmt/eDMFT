@@ -1,0 +1,189 @@
+--- a/SRC_lapw2/l2main.F
++++ b/SRC_lapw2/l2main.F
+@@ -144,6 +144,7 @@
+ 
+ ! --The variables are defined to use for the stress tensor calculations
+ !======================================================================   
++   complex*16,allocatable :: stress_d0(:,:,:,:),stress_d1(:,:,:,:)
+    complex*16, allocatable  :: buf_sph_val_fin(:,:,:), &
+                                buf_sph_val_parts(:,:,:,:),buf_nsp_match(:,:,:), &
+                                buf_nsp_radial(:,:,:),buf_nsp_angular(:,:,:), &
+@@ -167,6 +168,9 @@
+                                val_nsp_radial_atom(:,:,:), &
+                                val_nsp_angular_atom(:,:,:)
+    real*8,     allocatable  :: buf_sum_parts(:,:,:), F_total_parts(:,:,:)
++#ifdef Parallel
++   real*8                   :: g2_trace_sums(3)
++#endif
+    real*8                   :: g2_radial_direct_trace_sum, &
+                                g2_radial_phase_trace_sum, &
+                                g2_v_direct_sum,g2_v_parts_sum(4)
+@@ -504,6 +508,8 @@
+ 
+ !--allocating arrays for stress 
+    If( stress ) then                   
++      allocate(stress_d0(3,3,(lmax2+1)**2,nume),stress_d1(3,3,(lmax2+1)**2,nume))
++      kin_int_fn=zero
+       allocate( F_buf_total(1:3,1:3,nume) )
+       allocate( F_buf_parts(1:3,1:3,nume,4) )
+       allocate( buf_rela_corr(1:3,1:3,nume), &
+@@ -921,7 +927,7 @@
+           ! GAUNT*(HPHASE*WNS).  A failure here means that the appended
+           ! phase-weighted radial data do not encode the same lattice/cubic
+           ! harmonic as the force matrix and cannot safely be recoupled.
+-          if (stress.and.g2_terms_enabled.and.g2_diag_enabled.and.myid.eq.0.and.ja.eq.jatom) then
++          if (stress.and.g2_terms_enabled.and.g2_diag_enabled.and.myid_vec.eq.0.and.ja.eq.jatom) then
+              g2_bad_count=0
+              g2_record_max=0.d0
+              g2_record_max_lo=0.d0
+@@ -1012,7 +1018,6 @@
+      
+     IF(STRESS) then 
+      call get_variable_pw(ibpp_max)  !Kamal stress        
+-     kin_int_fn = zero               !Kamal stress        
+     ENDIF 
+      
+      if (myid_atm.eq.0.and.myid_vec.eq.0) then
+@@ -1070,6 +1075,7 @@
+ !     CALL HARMON(N-(nlo+nlon+nlov),bkx,bky,bkz,lmax2,fj,dfj,rmt(jatom))
+ 
+      isize=MIN(ibpp*iblock,n-(nlo+nlon+nlov)-myid_vec*ibpp*iblock)
++      if(isize<0) isize=0
+      CALL HARMON(isize,bkx,bky,bkz,lmax2,fj,dfj,rmt(jatom))
+ 
+ !......for momentum program
+@@ -1161,6 +1167,7 @@
+         CALL cputim(time1)
+         CALL walltim(time1_w)
+ 
++        maxindex=(lmx+1)**2
+         blocked_loop: DO ii=1,iblock*ibpp,iblock
+            ibb=MIN(iblock,n-(nlo+nlon+nlov)-ii+1-(myid_vec*ibpp*iblock))
+            if(ibb.le.0) EXIT
+@@ -1459,10 +1466,19 @@
+         CALL cputim(time1)
+         CALL walltim(time1_w)
+ 
++      if(stress) call stress_pw_matching(isize,ibpp_max,nemin,nemax,jatom,latom,lfirst,rmt(jatom),stress_d0,stress_d1)
+       ldc=(LMAX2+1)*(LMAX2+1)
+ 
+ #ifdef Parallel
+       if (npe_vec .gt. 1)then
++        ! All four buffers are linear in the plane-wave expansion.
++        ! Add them across slices before evaluating any bilinear contraction.
++        if(stress.and.nemax>=nemin) then
++           call sum_vector_coefficients(stress_d0(1,1,1,nemin),9*ldc*(nemax-nemin+1))
++           call sum_vector_coefficients(stress_d1(1,1,1,nemin),9*ldc*(nemax-nemin+1))
++           call sum_vector_coefficients(a_surf2(1,nemin),ldc*(nemax-nemin+1))
++           call sum_vector_coefficients(t_surf2(1,nemin),ldc*(nemax-nemin+1))
++        endif
+         CALL MPI_REDUCE(alm_buf(1,nemin),alm(1,nemin),ldc*(nemax-nemin+1),&
+            MPI_DOUBLE_COMPLEX, MPI_SUM, 0, mpi_atoms_comm,ierr )
+         CALL MPI_REDUCE(blm_buf(1,nemin),blm(1,nemin),ldc*(nemax-nemin+1),&
+@@ -2252,7 +2268,7 @@
+         time_apw_srf = time_apw_srf + (tim_tmp2_D-tim_tmp1_D)
+ !         
+           call cputim(tim_tmp1_D)
+-        call val_corr_stress(isize,ibpp_max,ibb,nemin,nemax,ALM,BLM,CLM, &
++        call val_corr_stress(stress_d0,stress_d1,nemin,nemax,ALM,BLM,CLM, &
+                    buf_sph_val_fin,buf_sph_val_parts, &
+                    buf_nsp_match,buf_nsp_radial,buf_nsp_angular, &
+                    buf_nsp_radial_parts,buf_nsp_radial_direct, &
+@@ -2444,9 +2460,10 @@
+         jatombad,lbad,helpfiles,dmat_p,dmat_d,dmat_f,densmat) !,densmatd)          
+         
+ !**********val kinetic stress in the int*********************  
+-    IF(STRESS) THEN
++    ! The interstitial has no atom label. Form it once per k-point.
++    IF(STRESS.and.jatom==1) THEN
+      call cputim(tim_tmp1_D)
+-     call val_kin_interstitial(isize,kin_int_fn,nemin,nemax)      
++     call val_kin_interstitial(isize,n-nnlo,kin_int_fn,nemin,nemax)      
+      call cputim(tim_tmp2_D)
+      time_kin_int = time_kin_int + (tim_tmp2_D-tim_tmp1_D)
+ !        tot_G = 0
+@@ -2509,7 +2526,10 @@
+      CALL cputim(time1)
+      CALL walltim(time1_w)
+ 
+-     IF(myid_vec.NE.0) CYCLE
++     IF(myid_vec.NE.0) then
++        if(stress) call deallocate_integrals
++        cycle non_equiv_loop
++     endif
+ 
+          IF((MODUS.EQ.'QTL  '.AND.IPROC.GT.0).or. &
+               (MODUS.EQ.'EFG  '.AND.IPROC.GT.0)) THEN
+@@ -2899,6 +2919,36 @@
+ 
+ #ifdef Parallel
+ 
++     ! Sphere contractions reside on one vector leader per atom group.
++     ! Interstitial bras reside on all vector ranks for the first atom.
++     if(stress.and.npe>1) then
++        call sum_stress_values(val_sph_sum,size(val_sph_sum))
++        call sum_stress_values(val_sph_parts_sum,size(val_sph_parts_sum))
++        call sum_stress_values(F_total,size(F_total))
++        call sum_stress_values(F_total_APW,size(F_total_APW))
++        call sum_stress_values(kin_int_fn,size(kin_int_fn))
++        call sum_stress_values(F_total_parts,size(F_total_parts))
++        call sum_stress_values(val_nsp_match_sum,size(val_nsp_match_sum))
++        call sum_stress_values(val_nsp_radial_sum,size(val_nsp_radial_sum))
++        call sum_stress_values(val_nsp_angular_sum,size(val_nsp_angular_sum))
++        call sum_stress_values(val_nsp_radial_parts_sum,size(val_nsp_radial_parts_sum))
++        call sum_stress_values(rmt_shape_total,size(rmt_shape_total))
++        call sum_stress_values(rmt_operator_total,size(rmt_operator_total))
++        call sum_stress_values(rela_corr_total,size(rela_corr_total))
++        call sum_stress_values(rela_sr_total,size(rela_sr_total))
++        call sum_stress_values(rela_old_total,size(rela_old_total))
++        call sum_stress_values(rela_surf_total,size(rela_surf_total))
++        call sum_stress_values(val_nsp_match_atom,size(val_nsp_match_atom))
++        call sum_stress_values(val_nsp_radial_atom,size(val_nsp_radial_atom))
++        call sum_stress_values(val_nsp_angular_atom,size(val_nsp_angular_atom))
++        call sum_stress_values(g2_v_atom_parts,size(g2_v_atom_parts))
++        call sum_stress_values(g2_v_parts_sum,size(g2_v_parts_sum))
++        g2_trace_sums=[g2_radial_direct_trace_sum,g2_radial_phase_trace_sum,g2_v_direct_sum]
++        call sum_stress_values(g2_trace_sums,size(g2_trace_sums))
++        g2_radial_direct_trace_sum=g2_trace_sums(1)
++        g2_radial_phase_trace_sum=g2_trace_sums(2)
++        g2_v_direct_sum=g2_trace_sums(3)
++     endif
+      CALL MPI_BCAST(nnlo,1,MPI_INTEGER,0,MPI_COMM_WORLD, ierr)
+ 
+      if (force.and.myid_vec.eq.0) then
+@@ -3276,3 +3326,35 @@
+              3F8.5,2X,'MULT=',I2,'  ZZ=',f7.3,2x,a10)
+ 
+       END
++
++#ifdef Parallel
++! Use in-place reduction only on the root. On non-root ranks MPI ignores
++! the receive buffer. No second array of band coefficients is needed.
++subroutine sum_vector_coefficients(buffer,count)
++  use parallel, only: myid_vec,mpi_atoms_comm,ierr
++  implicit none
++  include 'mpif.h'
++  integer,intent(in) :: count
++  complex*16,intent(inout) :: buffer(*)
++  complex*16 :: ignored
++  if(myid_vec==0) then
++     call mpi_reduce(MPI_IN_PLACE,buffer,count,MPI_DOUBLE_COMPLEX,MPI_SUM,0,mpi_atoms_comm,ierr)
++  else
++     call mpi_reduce(buffer,ignored,count,MPI_DOUBLE_COMPLEX,MPI_SUM,0,mpi_atoms_comm,ierr)
++  endif
++end subroutine
++
++subroutine sum_stress_values(buffer,count)
++  use parallel, only: myid,ierr
++  implicit none
++  include 'mpif.h'
++  integer,intent(in) :: count
++  real*8,intent(inout) :: buffer(*)
++  real*8 :: ignored
++  if(myid==0) then
++     call mpi_reduce(MPI_IN_PLACE,buffer,count,MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierr)
++  else
++     call mpi_reduce(buffer,ignored,count,MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierr)
++  endif
++end subroutine
++#endif

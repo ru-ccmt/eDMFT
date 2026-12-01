@@ -30,7 +30,7 @@ class TensorTests(unittest.TestCase):
             PreparedTotalStress(state, ".", "case", complex_vectors=False,
                                 library="unused")
 
-    def charge_context(self, residual, *, root=True, threshold=1e-3, warning=None):
+    def charge_context(self, residual, *, root=True, threshold=1e-3, warning=None, fixed_input=False):
         from lapw_total_stress import PreparedTotalStress
         meta = NS(sigma_inf=np.zeros((1, 1, 1)), sigma=np.zeros((1, 1, 1, 1)),
                   omega=np.ones(1), sym=lambda x: x)
@@ -43,10 +43,62 @@ class TensorTests(unittest.TestCase):
              patch('lapw_total_stress.PreparedKleinFunctional') as functional, \
              patch('lapw_total_stress.SearchedEnergyResponse') as energy:
             result = PreparedTotalStress(state, '.', 'case', complex_vectors=False,
-                library='unused', fixed_point_tolerance=threshold, warning=warning)
-            functional.assert_called_once_with(state)
+                library='unused', fixed_point_tolerance=threshold, warning=warning, fixed_input_only=fixed_input)
+            functional.assert_called_once_with(state, fixed_input_only=fixed_input)
             energy.assert_called_once()
+            self.assertEqual(energy.call_args.kwargs.get("fixed_input_only", False), fixed_input)
             return result
+
+    def test_soc_ordinary_stress_contracts_each_spinor_point_once(self):
+        from lapw_soc_screened import SOCScreenedForce
+        from response_parallel import SERIAL
+        model = SOCScreenedForce.__new__(SOCScreenedForce)
+        model.pc = object()
+        model.parallel = SERIAL
+        model.progress = lambda _: None
+        model.hbar = np.array([[1+2j], [3.]])
+        model.ubar = np.array([[2.-1j], [4.]])
+        model.core = NS(potential_gradient=np.array([2.]))
+        model.den = NS(explicit=lambda e, potential_parts: (
+            3.*np.trace(e), {"transport": np.trace(e)}))
+        strains = np.array([np.eye(3), [[0.,1.,0.], [1.,0.,0.], [0.,0.,0.]]])
+        calls = []
+        def closure(*, consume):
+            for k in range(2):
+                def action(v, *, include_charge, hydrostatic, strain):
+                    calls.append((k, hydrostatic))
+                    self.assertFalse(include_charge)
+                    self.assertEqual(hydrostatic, strain is None)
+                    return (1+1j)*v, -1j*v, None
+                consume(k, NS(action=action))
+            return 1e-14
+        model.central_closure = closure
+        def potential(pc, e):
+            return np.array([np.trace(e)+e[0,1]]), {}
+        with patch("lapw_soc_screened.diagonal_strain_potential", side_effect=potential):
+            closure_error, rows = model._fixed_input_strains(strains)
+        self.assertEqual(calls, [(0,True), (0,False), (1,True), (1,False)])
+        self.assertEqual(closure_error, 1e-14)
+        # Re <hbar, (1+i)v> + Re <ubar, -iv> summed over both k is 7v.
+        self.assertEqual([x["fixed_input_derivative_Ry"] for x in rows], [36.,9.])
+
+    def test_dmft_ordinary_tensor_reuses_screened_explicit_covector(self):
+        total = self.charge_context(0.0, fixed_input=True)
+        total.state.potential_core.hartree = NS(volume=10.)
+        total.strains = np.array([np.eye(3)])
+        total.functional.density.explicit.return_value = (17., {})
+        total.functional.explicit.return_value = (np.array([1.5]), {"density_explicit_Ry": [17.]})
+        total.energy.explicit_addition.return_value = np.array([.3])
+        with patch('lapw_total_stress.native_band_geometry_source', return_value=(np.ones(2), {})), \
+             patch('lapw_total_stress.diagonal_strain_potential', return_value=(np.ones(3), {"reuse": True})):
+            report = total.fixed_input_stress(lambda msg: None)
+        np.testing.assert_allclose(report["stress_Ry_Bohr3"], np.eye(3)*.06)
+        self.assertEqual(report["searched_energy_Ry"], [.3])
+        self.assertEqual(report["stress_approximation"], "fixed-input")
+        self.assertTrue(report["stress_ready"])
+        self.assertNotIn("adjoint", report)
+        self.assertEqual(total.functional.explicit.call_args.kwargs["density_explicit"], [17.])
+        self.assertEqual(total.functional.density.explicit.call_args.kwargs["potential_parts"], {"reuse": True})
 
     def test_finite_charge_residual_warns_and_continues(self):
         with self.assertWarnsRegex(RuntimeWarning, 'Central charge-map residual'):

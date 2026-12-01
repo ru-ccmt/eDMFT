@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import json, tempfile, unittest
 import numpy as np
-from lapw_native_potential_export import _pseudocharge_ncon
+from dftPot.lapw_native_potential_export import _pseudocharge_ncon
 from lapw_potential_core_state import (
     save_potential_core_state,
     load_potential_core_state,

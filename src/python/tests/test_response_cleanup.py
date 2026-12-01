@@ -54,6 +54,115 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(all(len(x['sha256'])==64 and x['bytes']>0 for x in manifest['files']))
         self.assertTrue(all(not (self.work/x['path']).exists() for x in manifest['files']))
 
+    def test_matched_force_extract_uses_shared_adjoint(self):
+        forces = {"case": "FeSe", "force_mRy_Bohr": [[1, 0, 0]]}
+        primary = json.loads(Path(self.status["report"]).read_text())
+        primary["atomic_forces"] = forces
+        self.status.update(requested_mode="STRFT", stress_applied=True)
+        with (self.root/"FeSe.scf").open("a") as scf:
+            scf.write(":STRRESP_BEGIN: ref-current physical stress\n")
+        def publish(force_data):
+            for field, report in (("report", primary), ("force_report", force_data)):
+                path = Path(self.status[field])
+                js(path, report)
+                self.status[field + "_sha256"] = cleanup._sha(path)
+            self.save_status()
+        publish(dict(forces, force_mRy_Bohr=[[2, 0, 0]]))
+        with self.assertRaisesRegex(cleanup.CleanupError, "force extract"):
+            self.call()
+        primary["adjoint"]["full_frequency_check"] = False
+        publish(forces)
+        with self.assertRaisesRegex(cleanup.CleanupError, "full-frequency"):
+            self.call()
+        primary["adjoint"]["full_frequency_check"] = True
+        publish(forces)
+        self.assertEqual(self.call()["status"], "cleaned")
+        self.assertEqual(cleanup.cleanup_parent_vectors("FeSe", self.root)["removed_files"], 1)
+
+    def test_site_symmetry_proof_requires_all_zero_forces(self):
+        force = dict(case="FeSe", components=[], source_method="site_symmetry",
+                     force_mRy_Bohr=[[0, 0, 0.1]])
+        sf, ff = Path(self.status["report"]), Path(self.status["force_report"])
+        js(sf, dict(symmetry_fixed=True, converged=True))
+        self.status["report_sha256"] = cleanup._sha(sf)
+        def publish():
+            js(ff, force)
+            self.status["force_report_sha256"] = cleanup._sha(ff)
+            self.save_status()
+        publish()
+        with self.assertRaisesRegex(cleanup.CleanupError, "symmetry-fixed force"):
+            self.call()
+        force["force_mRy_Bohr"][0][2] = 0.0
+        publish()
+        self.assertEqual(self.call()["status"], "cleaned")
+
+    def test_cleanup_cannot_unlink_vectors_during_next_native_measurement(self):
+        import fcntl
+        with (self.root/".FeSe.dmft2-response.lock").open("a+") as active:
+            fcntl.flock(active, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(cleanup.CleanupError, "using this calculation"):
+                cleanup.cleanup_parent_vectors("FeSe", self.root)
+            self.assertTrue((self.root/"FeSe.vector").is_file())
+
+    def test_completed_cleanup_survives_native_driver_removing_empty_error_files(self):
+        sentinel = self.root/"mixer.error"
+        sentinel.touch()
+        self.call()
+        cleanup.cleanup_parent_vectors("FeSe", self.root)
+        sentinel.unlink()
+        self.assertEqual(self.call()["status"], "already_cleaned")
+        self.assertEqual(cleanup.cleanup_parent_vectors("FeSe", self.root)["status"], "already_cleaned")
+        sentinel.write_text("native failure")
+        with self.assertRaisesRegex(cleanup.CleanupError, "error file"):
+            self.call()
+
+    def test_potential_exports_removed_only_inside_central(self):
+        (self.central/"xc_points_0001.bin").write_bytes(b"quadrature")
+        preserved = self.work/"reference/xc_points_0001.bin"
+        preserved.parent.mkdir()
+        preserved.write_bytes(b"retained reference")
+        self.assertEqual(self.call()["removed_files"], 10)
+        self.assertTrue(preserved.is_file())
+
+    def test_workspace_reuse_is_owned_and_locked(self):
+        base = self.work.parent
+        work = cleanup.prepare_workspace("FeSe", self.root, {}, "first")
+        self.assertEqual(work, base/"current")
+        (work/"central").mkdir()
+        other = self.root/"FeSe.clmsum"
+        (work/"central"/"external").symlink_to(other)
+        (work/"central"/"obsolete").write_text("old state")
+        (work/"response.log").write_text("previous failure")
+        sentinel = base/"older"/"note"
+        sentinel.parent.mkdir()
+        sentinel.write_text("history")
+        with cleanup._lock(work), self.assertRaisesRegex(cleanup.CleanupError, "in use"):
+            cleanup.prepare_workspace("FeSe", self.root, {}, "second")
+        self.assertEqual(cleanup.prepare_workspace("FeSe", self.root, {}, "second"), work)
+        self.assertFalse((work/"central").exists())
+        self.assertFalse((work/"response.log").exists())
+        self.assertEqual(json.loads((work/cleanup.OWNER).read_text())["run_id"], "second")
+        self.assertTrue(other.is_file() and sentinel.is_file())
+        self.status.update(workspace=str(work), run_id="first")
+        self.save_status()
+        with self.assertRaisesRegex(cleanup.CleanupError, "different run"):
+            self.call()
+        self.assertEqual(cleanup.prepare_workspace("FeSe", self.root,
+                         {"keep_temporary_files": True}, "debug"), base/"debug")
+
+    def test_workspace_rejects_unowned_data_and_isolates_shared_scratch(self):
+        work = self.work.parent/"current"
+        work.mkdir()
+        (work/"central").write_text("user file")
+        with self.assertRaisesRegex(cleanup.CleanupError, "unowned"):
+            cleanup.prepare_workspace("FeSe", self.root, {}, "first")
+        self.assertEqual((work/"central").read_text(), "user file")
+        config = {"workspace_root": str(self.root.parent/"scratch")}
+        other = self.root.parent/"second_case"
+        other.mkdir()
+        self.assertNotEqual(cleanup.prepare_workspace("FeSe", self.root, config, "first"),
+                            cleanup.prepare_workspace("FeSe", other, config, "other"))
+
     def test_no_status_or_unapplied_native_returns_skip(self):
         p=self.root/'FeSe.stress_response.status.json';p.unlink();self.assertEqual(self.call()['reason'],'no_response_status')
         self.status['force_applied']=False;self.save_status();self.assertEqual(self.call()['reason'],'response_not_applied')

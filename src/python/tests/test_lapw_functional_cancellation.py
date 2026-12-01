@@ -8,13 +8,13 @@ from lapw_functional_cancellation import (
     CoreEigenvalueFunctional,
     stationary_potential_readout,
 )
-from lapw_core_response import (
+from dftCore.lapw_core_response import (
     CorePotentialExtension,
     MatchedCoreState,
     AtomCoreResponse,
     PeriodicCoreResponse,
 )
-from lapw_hartree_periodic import PeriodicHartreeResponse, native_charge_weights
+from dftPot.lapw_hartree_periodic import PeriodicHartreeResponse, native_charge_weights
 from test_lapw_hartree_periodic import fixture
 
 
@@ -37,7 +37,7 @@ def core_fixture(rela=False, exterior=False):
         # The native two-point exterior slope is not the exact Coulomb slope.
         # Solve its actual matching condition, rather than assigning a
         # continuum Coulomb eigenvalue to a different exterior potential.
-        from lapw_core_response import _CoreTrajectory, _origin, _outer
+        from dftCore.lapw_core_response import _CoreTrajectory, _origin, _outer
         from scipy.optimize import root_scalar
 
         rr = ext.r

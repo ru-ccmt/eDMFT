@@ -16,18 +16,16 @@ import hashlib, json, os, tempfile
 from lapw_lattice import NativeLattice
 import numpy as np
 from wien_response_density import Density
-from lapw_density_response import checked
-from lapw_hartree_periodic import PeriodicHartreeResponse
-from lapw_xc_response import (
+from lapw_array_utils import checked
+from dftPot.lapw_hartree_periodic import PeriodicHartreeResponse
+from dftPot.lapw_xc_response import (
     PBE_PARAMETERS,
     MuffinTinXCResponse,
     InterstitialXCResponse,
     PeriodicXCResponse,
 )
-from lapw_core_response import (
-    CorePotentialExtension,
-    MatchedCoreState,
-    AtomCoreResponse,
+from dftCore.lapw_core_response import (
+    prepare_atom_core,
     PeriodicCoreResponse,
 )
 from lapw_charge_response import (
@@ -98,7 +96,7 @@ class PreparedPotentialCore:
         )
 
 
-def _prepare(metadata, arrays):
+def _potential_inputs(metadata, arrays):
     """Validate all physical conventions before constructing any operator."""
     m = metadata
     if not isinstance(m, dict):
@@ -207,6 +205,13 @@ def _prepare(metadata, arrays):
         arrays["density"], (len(d.vector()),), "central density", real=True
     )
     d = d.from_vector(vector)
+    return d, s
+
+
+def _prepare(m, arrays, *, parallel=None):
+    d, s = _potential_inputs(m, arrays)
+    nat = s.nat
+    keys = arrays["density_keys"]
     h = PeriodicHartreeResponse(
         d, s, m["fft_shape"], ncon=m["ncon"], inversion=m["inversion"]
     )
@@ -234,49 +239,30 @@ def _prepare(metadata, arrays):
                 functional=m["functional"],
                 harmonics=lm,
                 cubic=s.iatnr[a] > 0,
-                **extra,
+                parallel=parallel, **extra,
             )
         )
-        info = m["core"][a]
-        if set(info) != {"shift_Ry", "states"} or not isinstance(info["states"], list):
-            raise ValueError("invalid atom core metadata")
-        ext = CorePotentialExtension(r, arrays[f"vsp_{a}"], shift_ry=info["shift_Ry"])
-        states = []
-        for state in info["states"]:
-            if set(state) != {"energy_Ha", "kappa", "occupation", "match", "end"}:
-                raise ValueError("invalid core-state metadata")
-            states.append(
-                MatchedCoreState(
-                    ext.r,
-                    ext.central,
-                    state["energy_Ha"],
-                    z=s.Znuc[a],
-                    kappa=state["kappa"],
-                    match=state["match"],
-                    end=state["end"],
-                    occupation=state["occupation"],
-                    relativistic=m["mode"] == "RELA",
-                    output_points=len(r),
-                )
-            )
-        if states:
-            atoms[a] = AtomCoreResponse(ext, states)
-        else:
+        atom = prepare_atom_core(
+            r, arrays[f"vsp_{a}"], m["core"][a], s.Znuc[a], relativistic=m["mode"] == "RELA"
+        )
+        if atom is None:
             empty.append(a)
+        else:
+            atoms[a] = atom
     ir = InterstitialXCResponse(
         h.reanalysis,
         np.array(list(d.pw.values())),
         NativeLattice.from_structure(s).cell,
         lattice_type=s.lattyp,
         functional=m["functional"],
-        rho_min=m["rho_min"],
+        rho_min=m["rho_min"], parallel=parallel,
     )
     xc = PeriodicXCResponse(h, mt, ir)
     core = PeriodicCoreResponse(h, atoms, empty_atoms=empty)
     return PreparedPotentialCore(d, s, h, xc, core, m)
 
 
-def load_potential_core_state(path, *, expected_fingerprints=None):
+def load_potential_core_state(path, *, expected_fingerprints=None, parallel=None):
     """Reconstruct cached maps without native programs; reject stale inputs.
 
     expected_fingerprints is a logical-name -> SHA256 map supplied by the
@@ -298,7 +284,7 @@ def load_potential_core_state(path, *, expected_fingerprints=None):
         and metadata.get("source_fingerprints") != expected_fingerprints
     ):
         raise ValueError("central-state input fingerprints differ")
-    return _prepare(metadata, arrays)
+    return _prepare(metadata, arrays, parallel=parallel)
 
 
 def save_potential_core_state(

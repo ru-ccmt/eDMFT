@@ -1,5 +1,7 @@
 include Makefile.in
 
+PYTHON ?= python3
+
 SRC = impurity/ctqmc impurity/bctqmc impurity/atom_ctqmc impurity/atomg broad impurity/NCA impurity/OCA impurity/atomd impurity/fort impurity/maxent_source impurity/ancont impurity/skrams optics magnetSusc/dmft_bubble magnetSusc/dmftgk downfold putils/MMoment putils/local_axes putils/wavef exactDC dmft1 dmft2 dftKS dftso putils/akplt tbg
 
 all:
@@ -14,7 +16,11 @@ clean:
 	rm -f *.pyc
 
 
-install :
+.PHONY: install-dft-fields
+install-dft-fields:
+	$(PYTHON) install_dft_fields.py "${DESTDIR}"
+
+install : install-dft-fields
 	if [ ! -d ${DESTDIR} ] ; then mkdir -p ${DESTDIR} ; fi
 	cp dmft1/dmft ${DESTDIR}/
 	cp dmft1/*.so ${DESTDIR}/
@@ -35,7 +41,8 @@ install :
 	cp dmft2/dmft2 dmft2/atpar/liblapw_response.so ${DESTDIR}/
 	cp dmft2/fermif ${DESTDIR}/
 	cp dmft2/combineud ${DESTDIR}/
-	cp python/*.py ${DESTDIR}/
+	cp python/*.py python/run_lapw ${DESTDIR}/
+	ln -sf run_dft.py ${DESTDIR}/run_dft
 	cp optics/dmftopt ${DESTDIR}/
 	cp downfold/*.py ${DESTDIR}/
 	cp downfold/*.so ${DESTDIR}/

@@ -266,6 +266,31 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(snapshot(self.root), after)
         self.assertFalse(destination.exists())
 
+    @unittest.skipUnless(shutil.which('tcsh'), 'native run_lapw requires tcsh')
+    def test_screened_criteria_rejected_before_input_edits(self):
+        self.run_tool('--apply', '--with-run-lapw')
+        # The stock launcher derives $bin from the invocation path in tcsh.
+        script = self.root.parent / 'run_lapw'
+        shutil.copy2(self.root / 'SRC/run_lapw', script)
+        for mode, option, suffix in [('FORT', '-fc', ''), ('STRT', '-str', ''),
+                                     ('STRFT', '-str', 'c')]:
+            with self.subTest(mode=mode, criterion=option):
+                directory = self.root.parent / ('case-' + mode)
+                directory.mkdir()
+                (directory / ('test.in2' + suffix)).write_text(mode + '\n')
+                (directory / ('test.in1' + suffix)).write_text('WFFIL\n')
+                (directory / 'test.in0').write_text('TOT  XC_PBESOL\n')
+                (directory / 'test.inm').write_text('MSR1 0.0 NO\n')
+                (directory / 'test.struct').write_text('test\nP\nMODE OF CALC=RELA\n')
+                before = snapshot(directory)
+                result = subprocess.run(
+                    [shutil.which('tcsh'), '-f', str(script), '-min', option, '0.1', '-f', 'test'],
+                    cwd=directory, env=dict(os.environ, WIENROOT=str(self.root)),
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 9, result.stderr)
+                self.assertIn('Screened DFT uses -cc or -ec', result.stdout)
+                self.assertEqual(snapshot(directory), before)
+
     def test_16_unknown_driver_or_worker_refused_before_apply(self):
         for name in ('run_lapw', 'SRC_lcore/resld.f'):
             with self.subTest(name=name):
@@ -308,6 +333,15 @@ class BundleTests(unittest.TestCase):
                 installer.build(self.root, False, enabled)
                 targets = [call.args[0][-1] for call in run.call_args_list]
                 self.assertEqual(targets.count('para'), int(enabled))
+
+
+    def test_19_mpi_lapw2_builds_both_vector_formats(self):
+        for enabled in (False, True):
+            with mock.patch.object(installer.subprocess, 'run') as run:
+                installer.build(self.root, False, with_lapw2_mpi=enabled)
+            targets = [call.args[0][-1] for call in run.call_args_list]
+            self.assertEqual([t for t in targets if t in ('rp', 'cp')],
+                             ['rp', 'cp'] if enabled else [])
 
 
 if __name__ == '__main__':

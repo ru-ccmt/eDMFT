@@ -401,10 +401,14 @@ class AdjointSeed:
         except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
             return None
 
-    def save(self, directory, value):
+    def stage(self, step, value):
+        """Write a candidate for promotion only after mixer accepts the measurement."""
+        self.save(Path(step).parent, value, filename="adjoint_seed.pending.npz")
+
+    def save(self, directory, value, filename="adjoint_seed.npz"):
         if value.shape != (self.size,) or not np.isfinite(value).all():
             return
-        path = Path(directory) / "adjoint_seed.npz"
+        path = Path(directory) / filename
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
             tmp = Path(f.name)
         try:
@@ -462,6 +466,37 @@ def save_measured_normalization(directory, export, channels):
     atomic_write(Path(directory) / "SOlapm.measured.dat", "".join(rows).encode())
 
 
+def previous_force_correction(p, s, opts):
+    """Rotate the measured Cartesian correction and refresh after excessive motion."""
+    if not p:
+        return None, False
+    old = structure(p["structure"])
+    if not (
+        old.lattyp == s.lattyp
+        and np.allclose(old.rmt, s.rmt, rtol=0, atol=1e-10)
+        and np.allclose(old.rotloc, s.rotloc, rtol=0, atol=1e-7)
+        and np.array_equal(old.mult, s.mult)
+        and np.array_equal(old.timat, s.timat)
+        and np.array_equal(old.Znuc, s.Znuc)
+    ):
+        raise ValueError(
+            "force predictor does not match the current site and symmetry layout"
+        )
+    lattice = NativeLattice.from_structure(s)
+    frac = (s.pos - old.pos) @ lattice.cell.T @ np.linalg.inv(lattice.primitive_cell.T)
+    movement = np.linalg.norm((frac - np.rint(frac)) @ lattice.primitive_cell.T, axis=1)
+    fmat = lattice.cell @ np.linalg.inv(NativeLattice.from_structure(old).cell)
+    u, stretch, vt = np.linalg.svd(fmat)
+    refresh = (
+        max(movement) >= opts["relax_refresh_bohr"]
+        or max(abs(np.log(stretch))) > 1.1 * opts["relax_max_strain"]
+    )
+    if refresh:
+        return None, True
+    delta = np.asarray(p["correction"]) @ (u @ vt).T
+    return delta, False
+
+
 class ElectronicBlock:
     """Hooks used by one ordinary run_dmft electronic/impurity loop."""
 
@@ -484,35 +519,11 @@ class ElectronicBlock:
         with scf.open("rb") as stream:
             stream.seek(offset)
             current = native_forces(stream.read().decode(), s)
-        refresh = False
-        if self.predictor:
-            p = self.predictor
-            old = structure(p["structure"])
-            if not (
-                old.lattyp == s.lattyp
-                and np.allclose(old.rmt, s.rmt, rtol=0, atol=1e-10)
-                and np.allclose(old.rotloc, s.rotloc, rtol=0, atol=1e-7)
-                and np.array_equal(old.mult, s.mult)
-                and np.array_equal(old.timat, s.timat)
-                and np.array_equal(old.Znuc, s.Znuc)
-            ):
-                raise ValueError(
-                    "force predictor does not match the current site and symmetry layout"
-                )
-            lattice = NativeLattice.from_structure(s)
-            frac = (s.pos - old.pos) @ lattice.cell.T @ np.linalg.inv(lattice.primitive_cell.T)
-            movement = np.linalg.norm((frac - np.rint(frac)) @ lattice.primitive_cell.T, axis=1)
-            fmat = lattice.cell @ np.linalg.inv(NativeLattice.from_structure(old).cell)
-            u, stretch, vt = np.linalg.svd(fmat)
-            refresh = (
-                max(movement) >= self.opts["relax_refresh_bohr"]
-                or max(abs(np.log(stretch))) > 1.1 * self.opts["relax_max_strain"]
-            )
-            if not refresh:
-                delta = np.asarray(p["correction"]) @ (u @ vt).T
-                current += delta
-                with scf.open("a") as f:
-                    f.write(correction_rows(delta, s))
+        delta, refresh = previous_force_correction(self.predictor, s, self.opts)
+        if delta is not None:
+            current += delta
+            with scf.open("a") as f:
+                f.write(correction_rows(delta, s))
         peak = float(max(np.linalg.norm(current, axis=1)))
         threshold = self.opts["relax_force_tol"] * (1.0 if self.predictor else 1.5)
         # Hold the geometry until charge equilibration once an ordinary force
@@ -623,6 +634,10 @@ class ElectronicBlock:
         if digest(sf) != status["report_sha256"] or digest(ff) != status["force_report_sha256"]:
             raise RuntimeError("screened report modified after publication")
         stress, forces = read_json(sf), read_json(ff)
+        pending = self.directory.parent / "adjoint_seed.pending.npz"
+        if pending.is_file():
+            from response_cleanup import verify_physical_report
+            verify_physical_report(stress, self.case, requires_adjoint=True)
         s = structure(self.path)
         chosen = forces.get("selected_atoms", list(range(1, s.nat + 1)))
         if sorted(chosen) != list(range(1, s.nat + 1)):
@@ -637,10 +652,22 @@ class ElectronicBlock:
         if not dis or not np.isfinite(dis[-1]):
             raise ValueError("missing charge residual in final MIXER output")
         shutil.copyfile(self.path, self.directory / "measured.struct")
+        # The scratch paths will describe the next solve when "current" is reused.
+        # Archive the exact published bytes, so an old measurement remains readable.
+        stress_copy = self.directory / "stress_report.json"
+        force_copy = self.directory / "force_report.json"
+        for source, destination, field in ((sf, stress_copy, "report_sha256"),
+                                           (ff, force_copy, "force_report_sha256")):
+            atomic_write(destination, source.read_bytes())
+            if digest(destination) != status[field]:
+                raise RuntimeError("screened report changed while archiving the measurement")
         record = dict(
             structure=str(self.directory / "measured.struct"),
             run_id=status["run_id"],
-            report=str(sf),
+            report=str(stress_copy),
+            force_report=str(force_copy),
+            report_sha256=status["report_sha256"],
+            force_report_sha256=status["force_report_sha256"],
             stress_GPa=sigma.tolist(),
             force_mRy_Bohr=f.tolist(),
             ordinary_force=self.ordinary.tolist(),
@@ -652,6 +679,9 @@ class ElectronicBlock:
         if measured_overlap.exists():
             atomic_write("SOlapm.dat", measured_overlap.read_bytes())
         atomic_json(self.directory / "measurement.json", record)
+        # Only a published and accepted measurement can replace a good warm start.
+        if pending.is_file():
+            pending.replace(self.directory.parent / "adjoint_seed.npz")
 
 
 def commit_cell(directory):
@@ -722,10 +752,13 @@ def run_dmft_block(directory, step, pred, script, lock):
     """Start one eDMFT electronic worker and pass its most recent adjoint seed."""
     env = dict(os.environ, EDMFT_RELAX_BLOCK=str(step))
     env.pop("EDMFT_RELAX_INITIAL", None)
-    if pred:
+    (directory / "adjoint_seed.pending.npz").unlink(missing_ok=True)
+    previous_seed = directory / "adjoint_seed.npz"
+    if not previous_seed.is_file() and pred:
+        # Resume an existing relaxation written by the per-step seed layout.
         previous_seed = Path(pred["structure"]).parent / "adjoint_seed.npz"
-        if previous_seed.is_file():
-            env["EDMFT_RELAX_INITIAL"] = str(previous_seed)
+    if previous_seed.is_file():
+        env["EDMFT_RELAX_INITIAL"] = str(previous_seed)
     subprocess.run(
         [sys.executable, str(Path(script).resolve())],
         env=env,
@@ -734,10 +767,12 @@ def run_dmft_block(directory, step, pred, script, lock):
     )
 
 
-def run(case, params, script=None, *, dft_measure=None):
+def run(case, params, script=None, *, dft_measure=None, dft_backend='wien2k'):
     """Shared fixed-pressure optimizer. Each electronic backend measures one fixed cell."""
     method = "DFT" if dft_measure is not None else "eDMFT"
-    force_kind = "native" if dft_measure is not None else "screened"
+    if dft_measure is not None and dft_backend == "edmft":
+        method = "DFT/edmft"
+    force_kind = "screened"
     opts = options(params)
     if dft_measure is None and params["finish"] < 1:
         raise ValueError("relax=True requires charge self-consistency (finish >= 1)")
@@ -800,7 +835,7 @@ def run(case, params, script=None, *, dft_measure=None):
                 step = directory / f"{index:04d}"
                 step.mkdir()
                 shutil.copyfile(case + ".struct", step / "initial.struct")
-                pred = read_json(directory / "predictor.json") if dft_measure is None else None
+                pred = read_json(directory / "predictor.json")
                 if pred and pred.get("case") != case:
                     raise ValueError("force predictor belongs to a different material")
                 for file in (Path(case + ".in2"), Path(case + ".in2c")):
@@ -844,11 +879,10 @@ def run(case, params, script=None, *, dft_measure=None):
                 result = read_json(step / "measurement.json")
                 if not result or digest(result["structure"]) != digest(case + ".struct"):
                     raise RuntimeError("missing screened measurement on the current structure")
-                if dft_measure is None:
-                    atomic_json(
-                        directory / "predictor.json",
-                        dict(case=case, structure=result["structure"], correction=result["correction"]),
-                    )
+                atomic_json(
+                    directory / "predictor.json",
+                    dict(case=case, structure=result["structure"], correction=result["correction"]),
+                )
                 s = structure(case + ".struct")
                 residual = stress_residual(s, result["stress_GPa"], opts["relax_pressure"])
                 stress = float(max(abs(np.linalg.eigvalsh(residual))))
@@ -879,7 +913,7 @@ def run(case, params, script=None, *, dft_measure=None):
                     xyz = " ".join(f"{v:.8f}" for v in s.pos[start])
                     force_xyz = " ".join(f"{v:.5f}" for v in result["force_mRy_Bohr"][i])
                     detail = ""
-                    if dft_measure is None:
+                    if "correction" in result:
                         delta_xyz = " ".join(f"{v:.5f}" for v in result["correction"][i])
                         detail = f", screened minus FOR ({delta_xyz})"
                     log(directory, f"{step.name} atom {i+1} {s.aname[i]} fractional ({xyz}), "

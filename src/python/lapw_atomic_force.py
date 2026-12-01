@@ -14,8 +14,8 @@ from force_response_modes import internal_modes
 from lapw_charge_response import native_mixer_inversion
 from lapw_atomic_geometry import atomic_geometry_readouts
 from lapw_lattice import NativeLattice
-from lapw_strain_field import diagonal_strain_potential
-from lapw_strain_potential import masked_potential_strain_source
+from dftPot.lapw_strain_field import diagonal_strain_potential
+from dftPot.lapw_strain_potential import masked_potential_strain_source
 
 
 def atomic_charge_integral_derivative(density, structure, velocities):
@@ -51,8 +51,9 @@ def atomic_force_report(total, readout, atoms, progress):
     state = total.state
     pc = state.potential_core
     s = pc.structure
-    if hasattr(state.valence, "branches") or getattr(state.valence.model, "electronic_model", "dmft") != "dmft":
-        raise NotImplementedError("analytic atomic sources require nonmagnetic frozen-Sigma eDMFT")
+    model = getattr(state.valence.model, "electronic_model", "dmft")
+    if hasattr(state.valence, "branches") or model not in ("dft", "dmft"):
+        raise NotImplementedError("analytic atomic sources require one scalar DFT or eDMFT channel")
     modes = internal_modes(s, atoms)
     fixed_cell = np.zeros((3, 3))
     functional = total.functional
@@ -61,8 +62,17 @@ def atomic_force_report(total, readout, atoms, progress):
     norm = state.normalization
     results = []
     force = np.zeros((s.nat, 3))
+    # In pure DFT the IN1 reference energy follows the Fermi level. Its
+    # adjoint component multiplies the explicit mu source, just as for strain.
+    # The band contribution is rank-local; the potential contribution has
+    # already been reduced and must enter only once for each mode.
+    band_weight = readout.band_covector
+    potential_weight = readout.potential_covector
+    if model == "dft":
+        band_weight = band_weight + readout.reference_adjoint * total.energy.mu_band_covector
+        potential_weight = potential_weight + readout.reference_adjoint * total.energy.mu_potential_covector
     local = atomic_geometry_readouts(state.valence, total.directory, total.case, modes,
-                                      functional.lattice.joint_gradient, readout.band_covector,
+                                      functional.lattice.joint_gradient, band_weight,
                                       readout.raw_covector)
     fixed_geometry, induced_geometry = readout.parallel.sum(local)
     for i, (atom, direction, pattern) in enumerate(modes):
@@ -85,7 +95,7 @@ def atomic_force_report(total, readout, atoms, progress):
         d_ir = atomic_charge_integral_derivative(pc.input_density, s, pattern)
         d_norm = norm.explicit_source(ir_geometry=float(d_ir @ norm.base[ir]))
         induced = (induced_geometry[i]
-                   + readout.potential_covector @ potential
+                   + potential_weight @ potential
                    + readout.adjoint @ (d_norm + total.energy.P @ d_search))
         factor = -1000.0 / s.mult[atom-1]  # Ry -> mRy; per equivalent atom
         component = float(factor * (explicit + induced))
@@ -95,8 +105,9 @@ def atomic_force_report(total, readout, atoms, progress):
                             force_component_mRy_Bohr=component))
         force[atom-1] += component * direction
         progress(f"Analytic screened force on atom {atom} along {direction}: {component:.9f} mRy/Bohr")
-    return dict(observable="symmetry-preserving frozen-Sigma screened atomic force",
-                scope="nonmagnetic frozen-Sigma atomic derivatives at fixed input charge, with one shared adjoint",
+    label = "Mermin DFT" if model == "dft" else "frozen-Sigma eDMFT"
+    return dict(observable=f"symmetry-preserving {label} screened atomic force",
+                scope=f"nonmagnetic {label} atomic derivatives at fixed input charge, with one shared adjoint",
                 selected_atoms=sorted(set(atoms or range(1, s.nat+1))),
                 case=total.case, structure=str(total.directory / (total.case+".struct")),
                 force_mRy_Bohr=force.tolist(), components=results, source_method="analytic")

@@ -9,17 +9,19 @@ exports for diagnostics. Reports, logs, inputs and a deletion inventory survive
 normal cleanup. Errors propagate so the caller can issue a nonfatal warning.
 """
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import tempfile
 import time
 
-SCHEMA = 1
+SCHEMA = 2
 MANIFEST = 'response_cleanup.json'
 RESULT = 'response_cleanup_result.json'
 
@@ -81,7 +83,7 @@ def _finite(x):
     return type(x) in (int, float) and math.isfinite(x)
 
 
-def _check_report(report, case, requires_adjoint=False):
+def verify_physical_report(report, case, requires_adjoint=False):
     _require(report.get('converged') is True and not report.get('diagnostic_only', False), 'report is not a converged physical result')
     _require(report.get('case', case)==case, 'response report belongs to another case')
     if requires_adjoint:
@@ -94,14 +96,80 @@ def _check_report(report, case, requires_adjoint=False):
         _require(_finite(residual) and _finite(threshold) and threshold>0 and 0<=residual<=threshold, 'adjoint residual failed its threshold')
 
 
+OWNER = '.response-workspace.json'
+
+def _workspace_owner(workspace, case, directory):
+    return dict(schema=1, case=case, directory=str(directory), workspace=str(workspace))
+
+
+def prepare_workspace(case, directory, config, run_id, *, dft=False):
+    """Called with the case response lock held. Start a new scratch generation."""
+    directory = Path(directory).resolve(strict=True)
+    _require(isinstance(run_id, str) and re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', run_id),
+             'invalid response run id')
+    default = directory / (case + ('.dft_response_runs' if dft else '.response_runs'))
+    base = Path(config.get('workspace_root', default)).expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    if config.get('keep_temporary_files', False):
+        work = base / run_id
+        work.mkdir()
+        return work
+    if base != default:
+        # A cluster scratch root can be shared by multiple copies of the same case.
+        key = hashlib.sha256(os.fsencode(directory)).hexdigest()[:16]
+        base = base / (case + '-' + key)
+        base.mkdir(exist_ok=True)
+    work = base / 'current'
+    work.mkdir(exist_ok=True)
+    _require(work.resolve(strict=True) == work and work.is_dir() and
+             not directory.is_relative_to(work), 'unsafe response workspace')
+    owner = _workspace_owner(work, case, directory)
+    with _lock(work):
+        marker = work / OWNER
+        if marker.exists() or marker.is_symlink():
+            stored = json.loads(_regular(marker).read_text())
+            _require(all(stored.get(k) == v for k, v in owner.items()),
+                     'response workspace belongs to another calculation')
+            # Only these top-level entries are produced by the response drivers.
+            # Never recurse through a symlink or into a sibling run/archive.
+            for name in ('reference', 'central', 'total_stress', 'total_force',
+                         'force_sources', 'screening', 'soc_forward', 'reference.json', 'prepare.json',
+                         'config.json', 'preparation.json', 'prepare.log', 'response.log',
+                         'outputdmf2_response.txt', *(['comparison.json'] if dft else []),
+                         MANIFEST, RESULT, 'parent_vector_cleanup.json',
+                         'parent_vector_cleanup_result.json'):
+                path = work / name
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                elif path.is_dir():
+                    shutil.rmtree(path)
+        else:
+            _require(not any(work.iterdir()), 'refusing to reuse an unowned response workspace')
+        _atomic(marker, dict(owner, run_id=run_id))
+    return work
+
+
+def verify_workspace_generation(case, directory, status):
+    """A reused path is valid only for the recorded case and measurement."""
+    workspace = Path(status.get('workspace') or '')
+    if workspace.name == 'current':
+        _require(workspace.is_absolute() and workspace.resolve(strict=True) == workspace,
+                 'unsafe response workspace')
+        owner = json.loads(_regular(workspace / OWNER).read_text())
+        directory = Path(directory).resolve(strict=True)
+        _require(owner == dict(_workspace_owner(workspace, case, directory), run_id=status.get('run_id')),
+                 'workspace belongs to a different run or calculation')
+
+
 def _guard(case, directory, status, status_path):
     _require(status.get('status')=='complete' and status.get('converged') is True, 'response is not complete/converged')
     run_id = status.get('run_id')
     _require(isinstance(run_id, str) and re.fullmatch(r'[A-Za-z0-9_.-]+', run_id), 'invalid response run id')
     raw = Path(status.get('workspace', ''))
-    _require(raw.is_absolute() and raw.name==run_id and not raw.is_symlink(), 'workspace does not identify this run')
+    _require(raw.is_absolute() and raw.name in {run_id, 'current'} and not raw.is_symlink(), 'workspace does not identify this run')
     _require(raw.resolve(strict=True)==raw and raw.is_dir(), 'workspace is not canonical or does not exist')
     workspace = raw
+    verify_workspace_generation(case, directory, status)
     _require(workspace!=directory and not directory.is_relative_to(workspace), 'response workspace contains parent calculation')
     reference = status.get('reference_id')
     _require(isinstance(reference, str) and bool(reference) and '\n' not in reference, 'missing publication reference id')
@@ -137,22 +205,62 @@ def _guard(case, directory, status, status_path):
     for kind, field in applied:
         marker = (':STRRESP_BEGIN: ' if kind=='stress' else ':FORRESP_BEGIN: ')+reference+' '
         _require(marker in text, 'published SCF lacks this response marker: '+kind)
-        path = _inside(workspace, status.get(field, ''))
-        expected_sha = status.get(field+'_sha256')
-        _require(isinstance(expected_sha,str) and re.fullmatch(r'[0-9a-f]{64}',expected_sha), 'missing response report checksum')
-        _require(_sha(path)==expected_sha, 'response report checksum mismatch')
-        _check_report(json.loads(path.read_text()), case, requires_adjoint)
-        witnesses[str(path)] = expected_sha
-    # Validate any additional recorded report, even when only force or stress
-    # was published. Do not recheck parent_fingerprints here: mixer is allowed
-    # to update clmsum and other mutable parent density outputs after assembly.
-    for field in ['report','force_report']:
-        if status.get(field) and status.get(field+'_sha256'):
-            path = _inside(workspace,status[field]);sha=status[field+'_sha256']
-            _require(_sha(path)==sha, 'recorded report checksum mismatch')
-            _check_report(json.loads(path.read_text()),case,requires_adjoint);witnesses[str(path)]=sha
+        _require(status.get(field), 'published SCF is missing its response report')
+    reports = {}
+    for field in ('report', 'force_report'):
+        if status.get(field):
+            path = _inside(workspace, status[field])
+            checksum = status.get(field + '_sha256')
+            _require(_sha(path) == checksum, 'response report checksum mismatch')
+            reports[field] = json.loads(path.read_text())
+            witnesses[str(path)] = checksum
+    primary = reports.get('report', reports.get('force_report', {}))
+    forces = reports.get('force_report')
+    # A force extract from the same solve inherits its parent's verified
+    # residual. Bind it to the exact force data before accepting that evidence.
+    symmetry_only = primary.get('symmetry_fixed') is True and status.get('requested_mode') in {'FOR','FORT'}
+    verify_physical_report(primary, case, requires_adjoint and not symmetry_only)
+    if forces is not None:
+        _require(forces.get('case', case) == case and forces.get('converged', True) is True
+                 and not forces.get('diagnostic_only', False),
+                 'invalid force report for this calculation')
+        if 'atomic_forces' in primary:
+            _require(forces == primary['atomic_forces'], 'force extract differs from verified shared solve')
+        elif forces.get('source_method') == 'site_symmetry':
+            vectors = forces.get('force_mRy_Bohr')
+            _require(forces.get('case') == case and forces.get('components') == [] and
+                     isinstance(vectors, list) and vectors and all(
+                         isinstance(row, list) and len(row) == 3 and
+                         all(_finite(v) and v == 0 for v in row) for row in vectors),
+                     'invalid symmetry-fixed force report')
+        elif primary.get('derived_force_sha256') and not symmetry_only:
+            _require(primary['derived_force_sha256'] == status['force_report_sha256'],
+                     'force output differs from the verified solve')
+        else:
+            verify_physical_report(forces, case, requires_adjoint)
+    if symmetry_only:
+        _require(forces and forces.get('source_method') == 'site_symmetry',
+                 'symmetry-fixed solve is missing its symmetry force output')
     status_sha = hashlib.sha256(json.dumps(status,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return workspace, dict(run_id=run_id,reference_id=reference,status_sha256=status_sha,witnesses=witnesses)
+
+
+def _same_completed_publication(previous, current, directory):
+    if previous == current:
+        return True
+    if not isinstance(previous, dict):
+        return False
+    # run_dmft removes empty *.error* sentinels on exit. Only a completed
+    # cleanup may tolerate those disappearing. Every active deletion still
+    # checks its live witnesses and any nonempty native error refuses cleanup.
+    old_files = dict(previous.get('witnesses', {}))
+    for name in old_files.keys() - current['witnesses'].keys():
+        path = Path(name)
+        if (path.parent == directory and path.match('*.error*') and
+                old_files[name] == hashlib.sha256(b'').hexdigest() and
+                not path.exists() and not path.is_symlink()):
+            old_files.pop(name)
+    return dict(previous, witnesses=old_files) == current
 
 
 def _relative(value):
@@ -167,6 +275,9 @@ def _group(case, relative):
     if any(x.lower() in {'eos','eos_archive','eos_archives','archive','archives','fort_tmp'} or x.lower().startswith('eos_archive') for x in rel.parts[:-1]):
         return None
     name = rel.name
+    if rel.parent == PurePosixPath('central') and re.fullmatch(
+            r'(?:xc_native|core_native|xc_(?:geometry|points)_\d{4})\.bin', name):
+        return 'native_potential_and_core'
     patterns = [
         (r'native\.k\d{8}\.bin(?:\.gz)?', 'native_basis_overlap'),
         (r'native\.ham\.k\d{8}\.bin(?:\.gz)?', 'native_hamiltonian'),
@@ -180,7 +291,7 @@ def _group(case, relative):
     return None
 
 
-def _inventory(workspace, case):
+def _inventory(workspace, case, *, include_potential=True):
     files=[];preserved=dict(unknown_files=0,symlinks=0,hardlinks=0,nonregular=0)
     for directory,dirs,names in os.walk(workspace,followlinks=False):
         here=Path(directory)
@@ -195,7 +306,8 @@ def _inventory(workspace, case):
             if not stat.S_ISREG(s.st_mode):preserved['nonregular']+=1;continue
             if s.st_nlink!=1:preserved['hardlinks']+=1;continue
             group=_group(case,rel)
-            if group is None:preserved['unknown_files']+=1;continue
+            if group is None or (group == 'native_potential_and_core' and not include_potential):
+                preserved['unknown_files']+=1;continue
             files.append(dict(path=rel,bytes=s.st_size,sha256=_sha(p),group=group,device=s.st_dev,inode=s.st_ino,mtime_ns=s.st_mtime_ns))
     files.sort(key=lambda x:(-x['bytes'],x['path']))
     return files,preserved
@@ -203,11 +315,43 @@ def _inventory(workspace, case):
 
 @contextmanager
 def _lock(workspace):
+    if workspace.name == 'current':
+        # Lock the stable directory inode. The OS releases this lock even if
+        # a cleanup or a writer is interrupted between two generations.
+        fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise CleanupError('response workspace is in use') from exc
+            yield
+        finally:
+            os.close(fd)
+        return
     path=workspace/'.response_cleanup.lock'
     try:fd=os.open(str(path),os.O_CREAT|os.O_EXCL|os.O_WRONLY|getattr(os,'O_NOFOLLOW',0),0o600)
     except FileExistsError:raise CleanupError('another cleanup lock exists; manual inspection required')
     try:os.close(fd);yield
     finally:path.unlink()
+
+
+@contextmanager
+def _published_workspace(case, directory, status, status_path):
+    # dmft2 reads the parent vectors before it prepares the next workspace.
+    # Take the same case lock first, so a delayed cleanup cannot unlink a
+    # vector while another dmft2 measurement is opening it.
+    lock = directory / ('.' + case + '.dmft2-response.lock')
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise CleanupError('another response is using this calculation') from exc
+        workspace, guard = _guard(case, directory, status, status_path)
+        with _lock(workspace):
+            yield workspace, guard
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -244,15 +388,15 @@ def cleanup_response(case, directory='.', status=None):
     if keep:return dict(status='skipped',reason='keep_temporary_files')
     if not (status.get('force_applied') is True or status.get('stress_applied') is True):
         return dict(status='skipped',reason='response_not_applied')
-    workspace,guard=_guard(case,directory,status,status_path)
-    with _lock(workspace):
+    with _published_workspace(case, directory, status, status_path) as (workspace, guard):
         manifest_path=workspace/MANIFEST;result_path=workspace/RESULT
         if manifest_path.exists() or result_path.exists():
             _regular(manifest_path);_regular(result_path)
             old=json.loads(manifest_path.read_text());result=json.loads(result_path.read_text())
             _require(result.get('complete') is True and result.get('manifest_sha256')==_sha(manifest_path), 'prior incomplete cleanup must be reviewed')
-            _require(old.get('case')==case and old.get('workspace')==str(workspace) and old.get('guard')==guard, 'prior cleanup belongs to different publication')
-            remaining,_=_inventory(workspace,case)
+            _require(old.get('case')==case and old.get('workspace')==str(workspace) and _same_completed_publication(old.get('guard'), guard, directory), 'prior cleanup belongs to different publication')
+            # Older completed inventories deliberately retained the XC/core tables.
+            remaining,_=_inventory(workspace,case,include_potential=old.get("schema", 1) >= 2)
             _require(not remaining, 'new regenerable files appeared after cleanup')
             return dict(status='already_cleaned',removed_files=0,removed_bytes=0,manifest=str(manifest_path))
         files,preserved=_inventory(workspace,case)
@@ -320,15 +464,14 @@ def cleanup_parent_vectors(case, directory='.', status=None):
     if keep:return dict(status='skipped',reason='keep_temporary_files')
     if not (status.get('force_applied') is True or status.get('stress_applied') is True):
         return dict(status='skipped',reason='response_not_applied')
-    workspace,guard=_guard(case,directory,status,status_path)
-    with _lock(workspace):
+    with _published_workspace(case, directory, status, status_path) as (workspace, guard):
         manifest_path=workspace/'parent_vector_cleanup.json'
         result_path=workspace/'parent_vector_cleanup_result.json'
         if manifest_path.exists() or result_path.exists():
             _regular(manifest_path);_regular(result_path)
             old=json.loads(manifest_path.read_text());result=json.loads(result_path.read_text())
             _require(result.get('complete') is True and result.get('manifest_sha256')==_sha(manifest_path),'prior incomplete parent-vector cleanup must be reviewed')
-            _require(old.get('case')==case and old.get('directory')==str(directory) and old.get('guard')==guard,'parent-vector cleanup belongs to a different publication')
+            _require(old.get('case')==case and old.get('directory')==str(directory) and _same_completed_publication(old.get('guard'), guard, directory),'parent-vector cleanup belongs to a different publication')
             _require(not _parent_vector_inventory(directory,case),'new parent vectors appeared after cleanup')
             return dict(status='already_cleaned',removed_files=0,removed_bytes=0,manifest=str(manifest_path))
         files=_parent_vector_inventory(directory,case)

@@ -139,3 +139,97 @@ SUBROUTINE INIT_ENERGY_FILE(sumw0, nkpt, numkpt, nmat, nume)
      endif
   endif
 END SUBROUTINE INIT_ENERGY_FILE
+
+! LAPW1/dftKS write one REAL*8 radial energy per compiled wave channel,
+! followed by a separate LO record for each atom. The SOC vector has the
+! same record pair for each atom in each spin component. Inspect just the
+! record boundaries; the formatted .energy header can contain extra fields.
+subroutine resolve_vector_cutoff(requested,in1,natoms,nspinor,cutoff)
+  use iso_fortran_env, only: int32,int64
+  use com_mpi, only: myrank,master,vector_para,nvector,VECFN,fvectors,common_header_width,abort_dmft2
+  implicit none
+  integer,intent(in) :: requested,natoms,nspinor
+  character(*),intent(in) :: in1
+  integer,intent(out) :: cutoff
+  character(200) :: path
+  integer :: width,shard,spin,unit,ios,channels
+  integer(int64) :: file_size
+  logical :: connected
+
+  width=0
+  if (vector_para .or. myrank==master) then
+     do shard=1,nvector
+        do spin=1,nspinor
+           unit=8+spin
+           if (vector_para) then
+              path=fvectors(shard,spin)
+           else
+              path=VECFN(spin)
+           endif
+           ! Use the same unit as the sequential reader so the compiler's
+           ! unit-specific unformatted endian conversion also applies here.
+           inquire(unit=unit,opened=connected)
+           if (connected) close(unit)
+           open(unit,file=path,status='old',action='read',access='stream',form='unformatted',iostat=ios)
+           if (ios/=0) call abort_dmft2('Cannot open vector radial header in '//trim(path))
+           inquire(unit=unit,size=file_size)
+           channels=header_channels(4)
+           if (channels==0) channels=header_channels(8)
+           close(unit)
+           if (channels==0) call abort_dmft2('Malformed or inconsistent atom radial headers in '//trim(path))
+           if (width/=0 .and. width/=channels) call abort_dmft2('Inconsistent spin or shard radial header in '//trim(path))
+           width=channels
+           if (connected) then
+              open(unit,file=path,status='old',action='read',form='unformatted',iostat=ios)
+              if (ios/=0) call abort_dmft2('Cannot reopen LAPW vector '//trim(path))
+           endif
+        enddo
+     enddo
+  endif
+  call common_header_width(width)
+  cutoff=width-1
+  if (requested>0) cutoff=min(requested,cutoff)
+  if (myrank==master) write(6,'(A,I0,A,I0,A,I0,2A)') 'LAPW wave cutoff lmax=',cutoff, &
+       ' (requested ',requested,', vector capacity ',width-1,') from ',trim(in1)
+contains
+  integer function header_channels(marker_bytes) result(count)
+    ! WIEN sequential unformatted files use matching leading and trailing
+    ! 4- or 8-byte length markers. Radial headers are single subrecords.
+    integer,intent(in) :: marker_bytes
+    integer(int64) :: pos,nbytes,trailer,wave_bytes
+    integer :: atom,record
+    count=0
+    pos=1
+    wave_bytes=0
+    do atom=1,natoms
+       do record=1,2
+          nbytes=read_marker(pos,marker_bytes)
+          if (nbytes<=0 .or. mod(nbytes,8_int64)/=0) return
+          if (nbytes>file_size-pos+1-2*marker_bytes) return
+          pos=pos+marker_bytes+nbytes
+          trailer=read_marker(pos,marker_bytes)
+          if (trailer/=nbytes) return
+          pos=pos+marker_bytes
+          if (record==1) then
+             if (atom==1) wave_bytes=nbytes
+             if (nbytes/=wave_bytes) return
+          endif
+       enddo
+    enddo
+    if (wave_bytes/8<=huge(count)) count=int(wave_bytes/8)
+  end function header_channels
+
+  integer(int64) function read_marker(pos,marker_bytes) result(value)
+    integer(int64),intent(in) :: pos
+    integer,intent(in) :: marker_bytes
+    integer(int32) :: short_marker
+    integer :: status
+    if (marker_bytes==4) then
+       read(unit,pos=pos,iostat=status) short_marker
+       if (status==0) value=int(short_marker,int64)
+    else
+       read(unit,pos=pos,iostat=status) value
+    endif
+    if (status/=0) value=-1
+  end function read_marker
+end subroutine resolve_vector_cutoff

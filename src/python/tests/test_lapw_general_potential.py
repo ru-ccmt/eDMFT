@@ -2,7 +2,7 @@
 
 import unittest
 import numpy as np
-from lapw_density_response import herm
+from dftRho.lapw_density_response import herm
 from lapw_potential_response import (
     NativeInterstitialPotential,
     NativePotentialCoordinates,

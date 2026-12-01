@@ -47,7 +47,7 @@ def mixer_accumulator(text):
     return arrays["VAL"] + arrays["CORE"] - arrays["DENS"]
 
 
-def replacement_rows(text, sigma, *, reference_id):
+def replacement_rows(text, sigma, *, reference_id, functional="frozen-Sigma Klein tangent"):
     if ":STRRESP_BEGIN:" in text:
         raise ValueError("response already applied to this assembled iteration")
     sigma = np.asarray(sigma, float)
@@ -63,7 +63,7 @@ def replacement_rows(text, sigma, *, reference_id):
         ":STR_VAL%03d:  " % (i + 1) + "".join(f"{v:20.10f}" for v in row) + "\n"
         for i, row in enumerate(delta)
     )
-    rows.append(":STRRESP_END: symmetry-constrained frozen-Sigma Klein tangent\n")
+    rows.append(f":STRRESP_END: symmetry-constrained {functional}\n")
     return "".join(rows)
 
 
@@ -133,7 +133,7 @@ def force_replacement_rows(text, report, *, reference_id):
 
 
 def response_rows(case, current_iteration, *, directory="."):
-    """Return no rows for ordinary/deferred steps; reject stale ready results."""
+    """Return rows for the current complete measurement; reject stale ready results."""
     directory = Path(directory)
     path = directory / (case + ".stress_response.status.json")
     if not path.is_file():
@@ -143,6 +143,9 @@ def response_rows(case, current_iteration, *, directory="."):
         return ""
     if status.get("status") != "complete" or status.get("converged") is not True:
         raise ValueError("analytic stress is not complete")
+
+    from response_cleanup import verify_workspace_generation
+    verify_workspace_generation(case, directory, status)
 
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -160,6 +163,8 @@ def response_rows(case, current_iteration, *, directory="."):
         if (
             report.get("converged") is not True
             or report.get("full_tensor_within_symmetry") is not True
+            or (status.get("stress_approximation") == "fixed-input"
+                and (report.get("stress_approximation") != "fixed-input" or report.get("stress_ready") is not True))
             or report.get("diagnostic_only", False)
         ):
             raise ValueError("a complete supported tensor is required")

@@ -1,0 +1,22 @@
+--- a/SRC_lapw2/fomai1.f
++++ b/SRC_lapw2/fomai1.f
+@@ -170,14 +170,12 @@
+         ENDDO
+         cfac2 = (0.0d0,0.0d0)
+ 
+-        if(ilo(lpv(ih)) .gt. 0)then
++        ! The differentiated ket has angular momentum lv. Its LO couples
++        ! to u and udot on the bra even when lpv has no local orbital.
+         DO klo=1,ilo(lv(ih))
+-!          DO jlo=1,ilo(lpv(ih))
+-              cfac2(klo)= dconjg(alm(lpy,num))* tuu12(klo,ih) &
+-                   + dconjg(blm(lpy,num))* tdu12(klo,ih)
+-!          ENDDO
+-        ENDDO
+-        endif
++           cfac2(klo)=dconjg(alm(lpy,num))*tuu12(klo,ih) &
++                     +dconjg(blm(lpy,num))*tdu12(klo,ih)
++        ENDDO
+ 
+         DO klo=1,ilo(lv(ih))
+            DO jlo=1,ilo(lpv(ih))

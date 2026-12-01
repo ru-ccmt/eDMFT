@@ -1,7 +1,7 @@
 """Independent finite-grid FFT oracle for direct density and its large-basis fallback."""
 import unittest
 import numpy as np
-from lapw_density_response import FourierStars, InterstitialDensity
+from dftRho.lapw_density_response import FourierStars, InterstitialDensity
 
 class PlaneWaveDensityTests(unittest.TestCase):
     def test_mixed_density_under_screw_symmetry(self):

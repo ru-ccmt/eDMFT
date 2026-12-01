@@ -66,6 +66,10 @@ clean:
 %.so : %.f90
 	$(CMP) -c $< -m $*
 
+# The wave cutoff and radial-array descriptors in modules.f90 are runtime data.
+# Recompile transitive module users when their storage or interfaces change.
+$(filter-out modules.o,$(OBJSMOD)): modules.o
+
 # Module interfaces introduced by the complete local G2 implementation.
 stress_g2_matrices.o: modules.o structure.o w_atpar.o mod_mpi.o
 cmp_dmft_stress.o: stress_g2_matrices.o alm_blm_clm.o
@@ -97,8 +101,10 @@ check-rela-operator: dmft2
 	    WIEN_STRESS_RELA_ENNAT_SCALE=1; \
 	for mass in 0 1; do \
 	    export WIEN_STRESS_RELA_MASSV_SCALE=$$mass; \
-	    EDMFT_STRESS_RELA_REFERENCE=1 "$$trial_dir/check" write "$$trial_dir/reference"; \
-	    EDMFT_STRESS_RELA_REFERENCE=0 "$$trial_dir/check" check "$$trial_dir/reference"; \
+	    for lmax in 6 8 10 12; do \
+	        EDMFT_STRESS_RELA_REFERENCE=1 "$$trial_dir/check" write "$$trial_dir/reference" $$lmax; \
+	        EDMFT_STRESS_RELA_REFERENCE=0 "$$trial_dir/check" check "$$trial_dir/reference" $$lmax; \
+	    done; \
 	done
 
 structure.o: ../includes/read_precise_positions.inc

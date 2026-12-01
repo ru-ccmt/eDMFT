@@ -1,5 +1,5 @@
 {
-  "mandatory_sources": 36,
+  "mandatory_sources": 40,
   "optional_fftw_sources": 2,
   "target_reference": "/Users/haule/wien2k_24",
   "original_archives": "/Users/haule/software/wien_unpack_src",
@@ -285,6 +285,11 @@
       "live_sha256": "1d00e4923eb67405cba6dae87dd262e962633328b6315209648881e4cfe6c170"
     },
     {
+      "path": "SRC_lapw2/fomai1.f",
+      "coverage": "packaged-current",
+      "live_sha256": "1eb2207102d1d14f5355614803a733dbab9de0168eda4f96dd0764da59782612"
+    },
+    {
       "path": "SRC_lapw2/kin_str_integrals.F",
       "coverage": "packaged-current",
       "live_sha256": "01dad803312e4f9be614e7aca8c04f61fa699df36e281b10280531bc62bacfaa"
@@ -292,12 +297,12 @@
     {
       "path": "SRC_lapw2/l2main.F",
       "coverage": "packaged-current",
-      "live_sha256": "dd840caef5b65c4d568e5ea69597f8da3531d5bcf37b1167936426d00dc334fb"
+      "live_sha256": "eb6c81ac0f0f4296749523a49385477c411f52540970f973c928882f2a8567b6"
     },
     {
       "path": "SRC_lapw2/lapw2.F",
       "coverage": "packaged-current",
-      "live_sha256": "726e565f8701192ca6906f0178f4512019f714ee2e3acbe4d422e13220c52e2c"
+      "live_sha256": "11d02de401b4cd7bfc58549060dba721eb9153dc009cb3185d8961c4231184bb"
     },
     {
       "path": "SRC_lapw2/stress_APW_surface.f",
@@ -307,22 +312,22 @@
     {
       "path": "SRC_lapw2/symmetrization_stress.f",
       "coverage": "packaged-current",
-      "live_sha256": "ac42a65b07275315a6b760e4108bea46ff2295482c0486b263705523397bdb5f"
+      "live_sha256": "566d1877d7aac2145b2b4b6122d901ec85d9c68cc55322a27539ee5fe3e5d2d8"
     },
     {
       "path": "SRC_lapw2/val_corr_integrals.F",
       "coverage": "packaged-current",
-      "live_sha256": "66f0a9659892d2d602707c4eeb110af97cd7a25af9020628b74c087e35f42503"
+      "live_sha256": "d549e90e515d06340ea62713eeddd8dc835a07f079674bafe217a10c3ddd5cd1"
     },
     {
       "path": "SRC_lapw2/val_corr_stress.F",
       "coverage": "packaged-current",
-      "live_sha256": "1f5064f917dc479c7e7e243d2baa12f704dc7a7e7858e1023c3989cbe7127688"
+      "live_sha256": "5052e8687474bb3abd7809f59f31c9240e45d320621309f32db4e87ca099c17a"
     },
     {
       "path": "SRC_lapw2/val_kin_interstitial.F",
       "coverage": "packaged-current",
-      "live_sha256": "9cd573584b755fab618f8ffc8b0a1701dccc4188a0d4c97baf44431e3428d95b"
+      "live_sha256": "59e766c89316c51a8b694e0f5f6e0956950ddcda229d32746c47b9e457239bca"
     },
     {
       "path": "SRC_lapw2/val_kinstrmt.F",
@@ -332,7 +337,7 @@
     {
       "path": "SRC_lapw2/val_rela_kinstrmt.F",
       "coverage": "packaged-current",
-      "live_sha256": "b77330c1e5ef772e71b6d84bf2cf14eeab3bb237287ca22adf3256338ba14c36"
+      "live_sha256": "bb27797229c3a6ff0890d88eb0806b8e39cd5fa11d4eb61ff1f5a3bd45d9760e"
     },
     {
       "path": "SRC_lapw3/Makefile",
@@ -578,6 +583,21 @@
       "path": "SRC_wplot/Makefile",
       "coverage": "site-makefile; preserve destination settings",
       "live_sha256": "46dd3faac00d9f28edec006df93edd19d35f4b1a5d88bca4eca6d32fba643d03"
+    },
+    {
+      "path": "SRC_lapw2/fomai2.F",
+      "coverage": "packaged-current",
+      "live_sha256": "7f34744d970a84880027df81b2550fcc74c405842cf5b63d0655f74bc3a9f28b"
+    },
+    {
+      "path": "SRC_lapw2/modules.F",
+      "coverage": "packaged-current",
+      "live_sha256": "4632e11484bd45548e4eb6b2e4e5faaca64f0265f1a736244cc87b6006ec7e76"
+    },
+    {
+      "path": "SRC_lapw2/native_g2.F",
+      "coverage": "packaged-current",
+      "live_sha256": "7ee2d197e9d99f2fa6b59e6b0fd421dabfd68ab6415bed2a82ff78ef1ab945ca"
     }
   ],
   "excluded_site_scripts": [
@@ -614,5 +634,8 @@
         "target_sha256": "aadf1a30a924162c6e20a209f8a44ae0edcb2f4b3b5c08c3b194c46c845630aa"
       }
     }
-  }
+  },
+  "build_rules_reference": "patches/build/0001-object-lists.patch",
+  "script_coverage": "The site-specific changes in excluded_site_scripts are local. The portable lapw2 launch and case.inMx changes in x_lapw are applied by lapw2_stress_hook.py and inmx_patch.py.",
+  "atomic_relaxation_inputs": "inmx_patch.py updates the applicable WIEN2k drivers, templates and Fortran sources wherever present."
 }

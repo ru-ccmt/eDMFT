@@ -1,6 +1,58 @@
 --- a/SRC_lapw2/val_kin_interstitial.F
 +++ b/SRC_lapw2/val_kin_interstitial.F
-@@ -9,15 +9,12 @@
+@@ -1,53 +1,113 @@
+-subroutine val_kin_interstitial(isize,kin_int_fn,nemin,nemax)
++subroutine val_kin_interstitial(isize,nglobal,kin_int_fn,nemin,nemax)
++   use xa3, only: a,kx,ky,kz
++#ifdef Parallel
++   use parallel, only: npe_vec,mpi_atoms_comm,ierr
++#endif
++   implicit none
++#ifdef Parallel
++   include 'mpif.h'
++#endif
++   integer,intent(in) :: isize,nglobal,nemin,nemax
++   real*8,intent(inout) :: kin_int_fn(3,3)
++#ifdef Parallel
++   integer :: band,rank
++   integer,allocatable :: counts(:),displs(:),kg(:,:)
++!_REAL real*8,allocatable :: ket(:,:)
++!_COMPLEX complex*16,allocatable :: ket(:,:)
++   if(nemax<nemin) return
++   if(npe_vec>1) then
++      ! Each rank owns a disjoint bra slice. Every ket is needed because the
++      ! interstitial step function couples G and G' on different ranks.
++      allocate(counts(npe_vec),displs(npe_vec),kg(nglobal,3),ket(nglobal,nemax-nemin+1))
++      call mpi_allgather(isize,1,MPI_INTEGER,counts,1,MPI_INTEGER,mpi_atoms_comm,ierr)
++      displs(1)=0
++      do rank=2,npe_vec
++         displs(rank)=displs(rank-1)+counts(rank-1)
++      enddo
++      call mpi_allgatherv(kx,isize,MPI_INTEGER,kg(1,1),counts,displs,MPI_INTEGER,mpi_atoms_comm,ierr)
++      call mpi_allgatherv(ky,isize,MPI_INTEGER,kg(1,2),counts,displs,MPI_INTEGER,mpi_atoms_comm,ierr)
++      call mpi_allgatherv(kz,isize,MPI_INTEGER,kg(1,3),counts,displs,MPI_INTEGER,mpi_atoms_comm,ierr)
++      do band=nemin,nemax
++!_REAL    call mpi_allgatherv(a(1,band),isize,MPI_DOUBLE_PRECISION,ket(1,band-nemin+1),counts,displs,MPI_DOUBLE_PRECISION,mpi_atoms_comm,ierr)
++!_COMPLEX call mpi_allgatherv(a(1,band),isize,MPI_DOUBLE_COMPLEX,ket(1,band-nemin+1),counts,displs,MPI_DOUBLE_COMPLEX,mpi_atoms_comm,ierr)
++      enddo
++      call contract_interstitial(isize,nglobal,kg(1,1),kg(1,2),kg(1,3),ket,nglobal,kin_int_fn,nemin,nemax)
++      return
++   endif
++#endif
++   if(nemax>=nemin) call contract_interstitial(isize,isize,kx,ky,kz,a(1,nemin),size(a,1),kin_int_fn,nemin,nemax)
++end subroutine val_kin_interstitial
++
++subroutine contract_interstitial(isize,nket,kxket,kyket,kzket,ket,ldket,kin_int_fn,nemin,nemax)
+    use xa,    only: weight
+    use xa3,   only: a, kx, ky, kz
+    use param, only: nume
+    use stress_pw, only:F1p
+    use defs
+    implicit none
+-   integer, intent(in)    :: isize,nemin,nemax
++   integer, intent(in)    :: isize,nket,ldket,nemin,nemax,kxket(*),kyket(*),kzket(*)
++!_REAL real*8,intent(in) :: ket(ldket,*)
++!_COMPLEX complex*16,intent(in) :: ket(ldket,*)
     real*8 , intent(inout) :: kin_int_fn(1:3,1:3)
  !_REAL  REAL*8,ALLOCATABLE          :: thetagp(:)
  !_COMPLEX  COMPLEX*16,ALLOCATABLE   :: thetagp(:)
@@ -16,11 +68,23 @@
 -             tot_G = tot_G + 1
 -          ENDDO
 -       ENDDO
-+       tot_G = isize*isize
++       if(isize==0.or.nemax<nemin) return
++       tot_G = isize*nket
         allocate(thetagp(tot_G),Xxx(tot_G),Yyy(tot_G),Zzz(tot_G))
         
         tot_G = 0
-@@ -32,22 +29,42 @@
+        DO gx = 1, isize
+-          DO gxp = 1, isize
++          DO gxp = 1, nket
+              tot_G = tot_G + 1
+-             Xxx(tot_G) = kx(gx) - kx(gxp)
+-             Yyy(tot_G) = ky(gx) - ky(gxp)
+-             Zzz(tot_G) = kz(gx) - kz(gxp)
++             Xxx(tot_G) = kx(gx) - kxket(gxp)
++             Yyy(tot_G) = ky(gx) - kyket(gxp)
++             Zzz(tot_G) = kz(gx) - kzket(gxp)
+           ENDDO
+        ENDDO       
         call step_fun(xxx,yyy,zzz,tot_G,thetagp)
         deallocate(Xxx,Yyy,Zzz) 
         
@@ -49,10 +113,10 @@
 +       ! transpose, in the complex executable).
 +       nbands = nemax-nemin+1
 +       allocate(kin_conv(isize,nbands))
-+!_REAL call dgemm('T','N',isize,nbands,isize,1.d0,thetagp,isize, &
-+!_REAL            a(1,nemin),size(a,1),0.d0,kin_conv,isize)
-+!_COMPLEX call zgemm('T','N',isize,nbands,isize,(1.d0,0.d0), &
-+!_COMPLEX            thetagp,isize,a(1,nemin),size(a,1),(0.d0,0.d0), &
++!_REAL call dgemm('T','N',isize,nbands,nket,1.d0,thetagp,nket, &
++!_REAL            ket,ldket,0.d0,kin_conv,isize)
++!_COMPLEX call zgemm('T','N',isize,nbands,nket,(1.d0,0.d0), &
++!_COMPLEX            thetagp,nket,ket,ldket,(0.d0,0.d0), &
 +!_COMPLEX            kin_conv,isize)
  
 -!_COMPLEX                    kin_int_buf(ialpha,ibeta,num) = kin_int_buf(ialpha,ibeta,num) - &
@@ -78,7 +142,7 @@
            ENDDO
         ENDDO
         
-@@ -60,7 +77,7 @@
+@@ -60,7 +120,7 @@
               ENDDO
            ENDDO
         ENDDO

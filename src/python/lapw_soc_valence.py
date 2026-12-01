@@ -13,7 +13,7 @@ from response_parallel import SERIAL
 from lapw_complement_response import LAPWComplementBasis
 from lapw_energy_response import energy_direction
 from lapw_geometry_response import native_band_geometry_source
-from lapw_strain_charge import native_spatial_geometry_source
+from dftRho.lapw_strain_charge import native_spatial_geometry_source
 from lapw_soc_subspace import SecondVariationalResponse, hermitian
 from lapw_valence_state import _prepare_representation
 
@@ -66,6 +66,7 @@ class SOCValenceAtK:
         )
         model = SimpleNamespace(
             eps=energies[None, :],
+            meta=projectors.meta,
             parallel=SERIAL,
             raw=np.zeros((1, nr, 1, 1), complex),
             central_density=lambda: scalar_rho[None, :, :],
@@ -146,7 +147,7 @@ class SOCValenceAtK:
             else None
         )
         if energies:
-            part, charge = energy_direction(val, energies)
+            part, charge = energy_direction(val, energies, with_density=include_charge)
             band += part
             if include_charge:
                 spatial += charge

@@ -1,0 +1,403 @@
+--- a/run_lapw
++++ b/run_lapw
+@@ -158,6 +158,38 @@
+ unset help		#set -> help output
+ unset init		#set -> switches initially set to total energy calc.
+ set mixuse=mixer
++
++# Native -str switches RELA to NREL and may change the XC potential.
++# Screened totals are measured after electronic convergence. The native
++# -fc and -str history tests therefore cannot test these totals.
++set dft_check_limits = 0
++set dft_check_case = "$file"
++set dft_check_complex = ""
++set dft_next_case = 0
++foreach dft_arg ( $argv:q )
++    if ( $dft_next_case ) then
++        set dft_check_case = "$dft_arg"
++        set dft_next_case = 0
++    else if ( "$dft_arg" == "-f" ) then
++        set dft_next_case = 1
++    else if ( "$dft_arg" == "-so" ) then
++        set dft_check_complex = c
++    else if ( "$dft_arg" == "-fc" || "$dft_arg" == "-str" ) then
++        set dft_check_limits = 1
++    endif
++end
++if ( $dft_check_limits ) then
++    if ( -s "$dft_check_case.in1c" ) set dft_check_complex = c
++    set dft_in2 = "$dft_check_case.in2$dft_check_complex"
++    if ( -s "$dft_in2" ) then
++        set dft_request = `awk 'NR==1 {print toupper($1);exit}' "$dft_in2"`
++        if ( "$dft_request" == "FORT" || "$dft_request" == "STRT" || "$dft_request" == "STRFT" ) then
++            echo "Screened DFT uses -cc or -ec for fixed-position convergence."
++            echo "The native -fc and -str tests use ordinary forces and stress; omit them for $dft_request."
++            exit 9
++        endif
++    endif
++endif
+ 
+ #---> handling of input options
+ echo ">   ($name) options: $argv"	>> $logfile
+@@ -373,6 +405,56 @@
+    set cmplx2 = -c
+ endif
+ 
++# Save the request before WIEN's -I and MSR1a input substitutions.
++set dft_mode = ""
++if ( -s "$file.in2$complex2" ) then
++    set dft_mode = `awk 'NR==1 {print toupper($1);exit}' "$file.in2$complex2"`
++endif
++set dft_screen = 0
++if ( "$dft_mode" == "FORT" || "$dft_mode" == "STRT" || "$dft_mode" == "STRFT" ) set dft_screen = 1
++set dft_step = fixed
++set dft_ready = 0
++set dft_predict = 0
++set dft_hold = ""
++if ( $dft_screen ) then
++    if ( ! $?WIEN_DMFT_ROOT ) then
++        echo "Screened DFT requires WIEN_DMFT_ROOT" | tee -a "$dayfile"
++        exit 9
++    endif
++    set dft_worker = "$WIEN_DMFT_ROOT/dft_stress_step.py"
++    if ( ! -x "$dft_worker" ) then
++        echo "Screened DFT worker missing: $dft_worker" | tee -a "$dayfile"
++        exit 9
++    endif
++    set dft_args = ( --case "$file" --wien-root "$WIENROOT" --field-backend wien2k --mode "$dft_mode" )
++    if ( "$next" != "" && "$next" != "lapw0" && "$next" != "nlvdw" ) then
++        echo "Restarting screened cycle at LAPW0 to match the density, structure and band input" >> "$dayfile"
++        set next = lapw0
++    endif
++    if ( "$so" != "" || "$hf" != "" || "$qdmft" != "" || "$half" != "" || "$lmbj" != "" || "$gllb" != "" || "$vresp" != "" || "$tau" != "" || "$dispersion" != "" ) then
++        echo "Screened DFT requires a scalar local-density or gradient-functional run" | tee -a "$dayfile"
++        exit 9
++    endif
++    if ( "$dft_mode" == "FORT" && $?str_test ) then
++        echo "Use STRFT for screened forces with stress convergence" | tee -a "$dayfile"
++        exit 9
++    endif
++    set dft_occ = `awk 'NR==3 {print toupper($1);exit}' "$file.in2$complex2"`
++    if ( "$dft_occ" != "TEMPS" ) then
++        echo "Screened DFT requires TEMPS occupations in $file.in2$complex2" | tee -a "$dayfile"
++        exit 9
++    endif
++    if ( "$dft_mode" != "FORT" ) then
++        set dft_in0 = `awk 'NR==1 {print toupper($1);exit}' "$file.in0"`
++        if ( "$dft_in0" != "STR" ) then
++            echo "Screened stress requires STR in $file.in0" | tee -a "$dayfile"
++            exit 9
++        endif
++    endif
++    set dft_cc = 0.01
++    if ( $?cc_test ) set dft_cc = "$ccut"
++endif
++
+ # set iter/riter to 999 when MSR1a/MSECa is used
+ set testmsr=`head -1 $file.inm | grep "MSR[12]a" | cut -c1-3`
+ set testmsr1=`head -1 $file.inm | grep "MSECa" | cut -c1-5`
+@@ -380,12 +462,18 @@
+ if ($testmsr == 'MSR') then
+    if($riter == "99") set riter=999 
+    if($iter == "40")  set iter=999 
+-   foreach i ($file.in2$complex2)
+-        STRFtoTOT $i		#switch FOR-label
+-        STRtoTOT $i		#switch FOR-label
+-        TOTtoFOR $i		#switch FOR-label
+-        echo changing TOT to FOR in $i
+-   end
++   if ( "$dft_mode" == "STRT" ) then
++       echo "Use STRFT for screened stress during an atomic relaxation" | tee -a "$dayfile"
++       exit 9
++   endif
++   if ( ! $dft_screen ) then
++     foreach i ($file.in2$complex2)
++          STRFtoTOT $i		#switch FOR-label
++          STRtoTOT $i		#switch FOR-label
++          TOTtoFOR $i		#switch FOR-label
++          echo changing TOT to FOR in $i
++     end
++   endif
+    if (! -e $file.inM &&  ! -z $file.inM ) then
+      x pairhess
+      echo $file.inM  and .minrestart have been created by pairhess >>$dayfile
+@@ -426,7 +514,7 @@
+ endif
+ 
+ start:				#initalization of in2-files
+-if ($?init && $testmsr != 'MSR' ) then
++if ($?init && $testmsr != 'MSR' && ! $dft_screen ) then
+   foreach i ($file.in2$complex2)
+     sed "1s/[A-Z]..../TOT  /" $i > $tmp
+     mv $tmp $i
+@@ -562,6 +650,9 @@
+    printf " DFTD4 END\n"  
+ endif
+ 
++# The native -fc history includes charge-only and predicted cycles.
++# The screened MSR stopping test below uses the exact force supplied to MIXER.
++if ( $dft_screen && "$testmsr" == "MSR" ) goto lapw1
+ if ($fcut == "0") goto lapw1
+ set f_exist=`grep :FHF $file.scf0`
+ if ($#f_exist == 0 ) then
+@@ -618,7 +709,9 @@
+       set fc_conv
+       unset f_not_conv 
+       foreach i ($file.in2$complex2)
+-        TOTtoFOR $i				#switch FOR-label
++        if ( ! $dft_screen ) then
++            TOTtoFOR $i
++        endif
+       end
+   endif
+ else
+@@ -759,12 +852,18 @@
+         rm .minstart
+         if($riter0 == "99") set riter=999 
+         if($iter0 == "40")  set iter=999 
+-        foreach i ($file.in2$complex2)
+-          STRFtoTOT $i          #switch FOR-label
+-          STRtoTOT $i		#switch FOR-label
+-          TOTtoFOR $i		#switch FOR-label
+-          echo changing TOT to FOR in $i
+-        end
++        if ( "$dft_mode" == "STRT" ) then
++            echo "Use STRFT for screened stress during an atomic relaxation" | tee -a "$dayfile"
++            exit 9
++        endif
++        if ( ! $dft_screen ) then
++          foreach i ($file.in2$complex2)
++            STRFtoTOT $i          #switch FOR-label
++            STRtoTOT $i		#switch FOR-label
++            TOTtoFOR $i		#switch FOR-label
++            echo changing TOT to FOR in $i
++          end
++        endif
+         if (! -e $file.inM &&  ! -z $file.inM ) then
+           x pairhess
+           echo $file.inM  and .minrestart have been created by pairhess >>$dayfile
+@@ -977,7 +1076,15 @@
+     end
+   else
+     foreach i ( 0 1 so 2 1s 2s c )
+-      if (-e $file.scf$i) cat $file.scf$i  >> $file.scf
++      if (-e $file.scf$i) then
++        if ( "$dft_mode" == "FORT" ) then
++          # LCORE emits its stress even in a force-only run. MIXER
++          # treats any :STR_ input row as a request to print pressure.
++          sed '/^:STR_/d' "$file.scf$i" >> "$file.scf"
++        else
++          cat "$file.scf$i" >> "$file.scf"
++        endif
++      endif
+     end
+   endif
+ endif
+@@ -996,6 +1103,35 @@
+ 
+ 
+ mixer:
++# Only a completed charge iteration in this invocation can release MSR1a.
++# If a previous force was predicted, hold until a new exact solve is eligible.
++set dft_step = fixed
++if ( $dft_screen && "$testmsr" == "MSR" ) then
++    if ( "$dft_hold" == "" ) then
++        mkdir -p "$file.dft_response_runs"
++        if ( $status != 0 ) goto dft_screen_error
++        set dft_hold = `mktemp -d "$file.dft_response_runs/native-hold.XXXXXXXX"`
++        if ( "$dft_hold" == "" ) goto dft_screen_error
++        set dft_run = "$dft_hold:t"
++    endif
++    set dft_step = held
++    if ( $dft_ready ) then
++        "$dft_worker" $dft_args --before-mixer --run-id "$dft_run" >>& "$dayfile"
++        if ( $status != 0 ) goto dft_screen_error
++        set dft_step = screened
++        set dft_predict = 1
++    else if ( $dft_predict && $msrcount == 0 ) then
++        "$dft_worker" $dft_args --previous-force --run-id "$dft_run" >>& "$dayfile"
++        set dft_rc = $status
++        if ( $dft_rc == 0 ) then
++            set dft_step = predicted
++        else if ( $dft_rc != 3 ) then
++            goto dft_screen_error
++        endif
++        set dft_predict = 0
++    endif
++    echo "Screened DFT cycle $icycle, MIXER action $dft_step" >> "$dayfile"
++endif
+ #@ semicoretest ++
+ testinput	$file.inm error_input
+ if (("$dispersion" == "-dftd3") || ("$dispersion" == "-dftd4")) then
+@@ -1003,8 +1139,30 @@
+ else
+ 	#total_exec	$mixuse $minusf
+    x_lapw mixer -d $minusf
+-   output mixer ; (time $WIENROOT/$mixuse mixer.def) >> $dayfile
++   set dft_def = mixer.def
++   if ( "$dft_step" == "held" ) then
++       # Keep case.inm and simultaneous atomic Broyden history intact across
++       # an electronic hold. A moved geometry starts new charge-only history.
++       if ( -e "$dft_hold/geometry" ) then
++           cmp -s "$file.struct" "$dft_hold/geometry"
++           if ( $status != 0 ) rm -f "$dft_hold"/hold.broyd*
++       endif
++       cp "$file.struct" "$dft_hold/geometry"
++       if ( $status != 0 ) goto dft_screen_error
++       sed -e '1s/^MSR1a/MSR1 /' -e '1s/^MSR2a/MSR2 /' -e '1s/^MSECa/MSEC3/' "$file.inm" > "$dft_hold/hold.inm"
++       if ( $status != 0 ) goto dft_screen_error
++       awk -v dir="$dft_hold" 'BEGIN {q=sprintf("%c",39)} /^[ ]*5,/ {sub(q "[^" q "]+" q,q dir "/hold.inm" q)} /^[ ]*31,/ {sub(q "[^" q "]+" q,q dir "/hold.broyd1" q)} /^[ ]*32,/ {sub(q "[^" q "]+" q,q dir "/hold.broyd2" q)} {print}' mixer.def > "$dft_hold/hold.def"
++       if ( $status != 0 ) goto dft_screen_error
++       set dft_def = "$dft_hold/hold.def"
++   endif
++   output mixer ; (time $WIENROOT/$mixuse "$dft_def") >> $dayfile
+    teststatus
++endif
++if ( "$dft_step" == "held" ) then
++    if ( -s "$dft_hold/hold.error" ) then
++        cat "$dft_hold/hold.error" | tee -a "$dayfile"
++        goto dft_screen_error
++    endif
+ endif
+ #check :dis of first cycle and rerun mixer with increased mixing
+ set itestdis=`grep :DIS $file.scfm | cut -f 2 -d')' | sed "s/\.//" | sed "s/^ *0*//"`
+@@ -1018,6 +1176,18 @@
+ ##  goto mixer         # redoing removed
+ endif 
+ cat $file.scfm >> $file.scf
++if ( $dft_screen ) then
++    cmp -s "$file.lapw0_input_struct" "$file.struct"
++    set dft_moved = $status
++    if ( $dft_moved && ( "$dft_step" == "held" || "$dft_step" == "fixed" ) ) then
++        echo "Geometry differs from LAPW0 during a fixed-position screened cycle" | tee -a "$dayfile"
++        goto dft_screen_error
++    endif
++    set dft_ready = 0
++    if ( ! $dft_moved ) then
++        set dft_ready = `awk -v cc="$dft_cc" '/^:DIS[[:space:]]/ {d=$NF;gsub(/[Dd]/,"E",d)} END {print (d ~ /^[+]?[0-9]*[.]?[0-9]+([Ee][-+]?[0-9]+)?$/ && d+0 < cc+0) ? 1 : 0}' "$file.scfm"`
++    endif
++endif
+ 
+ if($?renorm) then
+    unset renorm
+@@ -1102,8 +1272,12 @@
+ 
+ # check F-condition for MSR1a mode
+ testmsr:
+-if ($testmsr == 'MSR') then
+-  set msrtest =(`grep :FRMS $file.scf |tail -1` )
++if ($testmsr == 'MSR' && ( ! $dft_screen || "$dft_step" == "screened" ) ) then
++  if ( $dft_screen ) then
++    set msrtest =(`grep :FRMS $file.scfm |tail -1` )
++  else
++    set msrtest =(`grep :FRMS $file.scf |tail -1` )
++  endif
+   if ($#msrtest >= 13 ) then
+     echo msrcount $msrcount msrtest $msrtest[13]
+ #   Trap silly early convergene with "minimum-requests"
+@@ -1127,6 +1301,11 @@
+         echo "MSR1a/MSECa changed to MSR1/MSEC3 in $file.inm, relaxing only electrons" >> $dayfile
+         echo "MSR1a/MSECa changed to MSR1/MSEC3 in $file.inm, relaxing only electrons"
+         set testmsr
++        if ( $dft_screen ) then
++            set fc_conv
++            unset f_not_conv
++            set fcut = 0
++        endif
+       endif
+     else
+       set msrcount=0
+@@ -1214,12 +1393,18 @@
+         echo "MSR1a/MSECa changed to MSR1/MSEC3 in $file.inm, relaxing only electrons" >> $dayfile
+         echo "MSR1a/MSECa changed to MSR1/MSEC3 in $file.inm, relaxing only electrons" 
+         set testmsr
++        if ( $dft_screen ) then
++            set fc_conv
++            unset f_not_conv
++            set fcut = 0
++        endif
+         rm .minstop
+ endif
+ 
+ echo ec cc fc and str_conv $?ec_conv $?cc_conv $?fc_conv $?str_conv
+ echo ec cc fc and str_conv $?ec_conv $?cc_conv $?fc_conv $?str_conv >> $dayfile  
+ 
++if ( $dft_screen && "$dft_step" != "fixed" ) goto dft_next_cycle
+ if($?str_test && $?str_conv) then
+    if($?ec_conv && $?cc_conv && $?fc_conv && ($testmsr == '') ) then
+       set allstr=`head -1 $file.in2$complex2|cut -c 1-3`
+@@ -1247,7 +1432,17 @@
+     endif
+ endif
+ 
++dft_next_cycle:
+ if ($iter) goto cycle			#end of sc-cycle
++if ( "$dft_hold" != "" ) then
++    rm -f "$dft_hold"/hold.broyd* "$dft_hold"/hold.{inm,def,error} "$dft_hold/geometry"
++    rmdir "$dft_hold"
++    set dft_hold = ""
++endif
++if ( $dft_screen ) then
++    echo "Iteration limit reached before a converged fixed-position screened measurement" | tee -a "$dayfile"
++    exit 1
++endif
+ 
+ if ( $?f_not_conv ) then
+       printf "\n>   FORCES NOT CONVERGED\n"			>> $dayfile
+@@ -1269,31 +1464,41 @@
+ endif
+ 
+ stop:					#normal exit
+-# STRT/STRFT use the native STR/STRF path in LAPW2.  Once the ordinary
+-# charge loop has converged, compute the screened response from the last
+-# pre-MIXER density (case.clmsum_old).  This keeps response work out of every
+-# SCF cycle and leaves the live LAPW0/LAPW1/LAPW2 files untouched.
+-set dft_response_mode = `head -1 $file.in2$complex2 | awk '{print $1}'`
+-if ( $?dft_response_converged && ( "$dft_response_mode" == "STRT" || "$dft_response_mode" == "STRFT" ) ) then
+-   if ( ! $?WIEN_DMFT_ROOT ) then
+-      echo "STRT/STRFT requires WIEN_DMFT_ROOT for dft_stress_step.py" | tee -a $dayfile
+-      exit 9
+-   endif
+-   $WIEN_DMFT_ROOT/dft_stress_step.py --case $file --wien-root $WIENROOT >>& $dayfile
+-   if ( $status != 0 ) then
+-      echo "Final screened DFT stress failed; see $dayfile" 
+-      exit 9
+-   endif
++if ( "$dft_hold" != "" ) then
++    rm -f "$dft_hold"/hold.broyd* "$dft_hold"/hold.{inm,def,error} "$dft_hold/geometry"
++    rmdir "$dft_hold"
++    set dft_hold = ""
++endif
++if ( $?dft_response_converged && $dft_screen ) then
++    "$dft_worker" $dft_args >>& "$dayfile"
++    if ( $status != 0 ) then
++        echo "Final screened DFT measurement failed; see $dayfile"
++        exit 9
++    endif
+ endif
+ printf "\n>   stop\n"			>> $dayfile
+ printf "\n>   stop\n"	
+ exit 0 
+ 
+ stop1:					#normal exit
++if ( "$dft_hold" != "" ) then
++    rm -f "$dft_hold"/hold.broyd* "$dft_hold"/hold.{inm,def,error} "$dft_hold/geometry"
++    rmdir "$dft_hold"
++    set dft_hold = ""
++endif
+ printf "\n>   stop due to .stop file\n"			>> $dayfile
+ rm .stop
+ printf "\n>   stop due to .stop file\n"	
+ exit 1 
++
++dft_screen_error:
++if ( "$dft_hold" != "" ) then
++    rm -f "$dft_hold"/hold.broyd* "$dft_hold"/hold.{inm,def,error} "$dft_hold/geometry"
++    rmdir "$dft_hold"
++    set dft_hold = ""
++endif
++echo "Screened DFT step failed; see $dayfile" | tee -a "$dayfile"
++exit 9
+ 
+ error_input:					#error exit	
+ printf "\n>   stop error: the required input file $errin for the next step could not be found\n"		>> $dayfile

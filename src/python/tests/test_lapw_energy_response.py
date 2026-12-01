@@ -59,9 +59,9 @@ class EnergyScreeningTests(unittest.TestCase):
         obs = NS(charge_gradient=c0, lattice=NS(joint_gradient=g))
         details = [dict(atom=0, l=0, slots=[i]) for i in range(p)]
 
-        def direction(v, energies):
+        def direction(v, energies, *, with_density=True):
             e = energies[0, 0]
-            return e, P @ e
+            return e, P @ e if with_density else None
 
         with patch(
             "lapw_energy_response.searched_energy_derivatives",
@@ -70,6 +70,12 @@ class EnergyScreeningTests(unittest.TestCase):
             model = SearchedEnergyResponse(
                 state, obs, ".", "test", complex_vectors=False, library="unused"
             )
+            fixed = SearchedEnergyResponse(
+                state, obs, ".", "test", complex_vectors=False, library="unused",
+                fixed_input_only=True,
+            )
+        self.assertAlmostEqual(fixed.explicit_addition(vexp), model.explicit_addition(vexp))
+        self.assertFalse(hasattr(fixed, "jacobian"))
         self.assertLess(model.jacobian.check_transpose(), 1e-14)
         s = model.complete_source(s0, vexp)
         q, report = model.screened.solve(s, rtol=1e-13, atol=1e-13)

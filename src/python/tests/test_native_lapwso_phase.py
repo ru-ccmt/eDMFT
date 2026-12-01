@@ -16,7 +16,7 @@ import unittest
 import numpy as np
 
 from dmft2_step import entries, local_definition
-from lapw_dft_vector import _header, _record
+from dftRho.lapw_dft_vector import _header, _record
 from lapw_soc_rank import _put, parent_lo_filter
 from wstruct import Struct
 

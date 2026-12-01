@@ -140,7 +140,7 @@ class AtomicGeometryTests(unittest.TestCase):
                 archive.load_potential_core_state(path)
 
     def test_direct_band_product_and_fft_agree_with_nonsymmorphic_stars(self):
-        from lapw_density_response import FourierStars, InterstitialDensity
+        from dftRho.lapw_density_response import FourierStars, InterstitialDensity
 
         eye = np.eye(3, dtype=int)
         reps = np.array([[0, 0, 0], [8, 0, 0], [1, 2, 0], [-2, 1, 1], [0, 1, 2]])
