@@ -28,7 +28,7 @@ OBJS = $(GEN) $(OBJSMOD)
 #.....................................
 #  Builds executables and py-modules
 #.....................................
-all : latpar dmft2 combineud rdVec.so fermif
+all : latpar dmft2 combineud fermif
 
 latpar :
 	${MAKE} -C atpar libatpar.a response
@@ -41,10 +41,6 @@ combineud : combineud.f90
 
 fermif : fermi_from_data.o zeroin.o
 	$(FORT) $(LDFLAGS) -o $@ fermi_from_data.o zeroin.o
-
-rdVec.so : rdVec.f90
-	$(CMP) $(F2PL) -c $? -m rdVec
-	mv rdVec.*so rdVec.so
 
 clean:
 	rm -f *.o *_tmp_.* *.P .real .complex .sequential .parallel *.mod dmft2 combineud *.so *__genmod.f90 mod_mpi.f90 fermif

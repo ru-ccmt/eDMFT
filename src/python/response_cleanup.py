@@ -98,8 +98,40 @@ def verify_physical_report(report, case, requires_adjoint=False):
 
 OWNER = '.response-workspace.json'
 
-def _workspace_owner(workspace, case, directory):
-    return dict(schema=1, case=case, directory=str(directory), workspace=str(workspace))
+def _workspace_owner(workspace, case, directory, schema=1):
+    return dict(schema=schema, case=case, directory=str(directory), workspace=str(workspace))
+
+
+def _returned_workspace(stored, case, directory, work, receipt):
+    """Check a staged copy using local evidence. Never open the recorded old path."""
+    old_dir = stored.get('directory')
+    if not isinstance(old_dir, str):
+        return False
+    old = Path(old_dir)
+    if not old.is_absolute() or '..' in old.parts or str(old) != old_dir:
+        return False
+    expected = _workspace_owner(old / work.parent.name / 'current', case, old, stored['schema'])
+    generation = stored.get('run_id')
+    if (not isinstance(generation, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', generation)
+            or stored != dict(expected, run_id=generation)):
+        return False
+    if receipt.exists() or receipt.is_symlink():
+        return json.loads(_regular(receipt).read_text()) == stored
+    if stored['schema'] != 1:
+        return False
+    # Older jobs have only the in-workspace marker. Verify their returned
+    # structure against the case before recycling any of the generated files.
+    reference = work / 'reference'
+    live = directory / (case + '.struct')
+    saved = reference / live.name
+    preparation = work / 'prepare.json'
+    if preparation.exists() or preparation.is_symlink():
+        config = json.loads(_regular(preparation).read_text())
+        if config.get('case') != case or config.get('reference') != str(Path(expected['workspace']) / 'reference'):
+            return False
+    return (not reference.is_symlink() and reference.is_dir()
+            and all(not p.is_symlink() and p.is_file() and p.stat().st_size for p in (live, saved))
+            and _sha(live) == _sha(saved))
 
 
 def prepare_workspace(case, directory, config, run_id, *, dft=False):
@@ -123,13 +155,18 @@ def prepare_workspace(case, directory, config, run_id, *, dft=False):
     work.mkdir(exist_ok=True)
     _require(work.resolve(strict=True) == work and work.is_dir() and
              not directory.is_relative_to(work), 'unsafe response workspace')
-    owner = _workspace_owner(work, case, directory)
+    local = work == default / 'current' and work.parent.parent == directory
+    receipt = directory / (case + ('.dft_response_owner.json' if dft else '.response_owner.json'))
     with _lock(work):
         marker = work / OWNER
         if marker.exists() or marker.is_symlink():
             stored = json.loads(_regular(marker).read_text())
-            _require(all(stored.get(k) == v for k, v in owner.items()),
-                     'response workspace belongs to another calculation')
+            _require(isinstance(stored, dict) and stored.get('schema') in ((1, 2) if local else (1,)),
+                     'invalid response workspace ownership record')
+            owner = _workspace_owner(work, case, directory, stored['schema'])
+            if not all(stored.get(k) == v for k, v in owner.items()):
+                _require(local and _returned_workspace(stored, case, directory, work, receipt),
+                         f'response workspace belongs to another calculation: recorded {stored.get("workspace")!r}, current {str(work)!r}')
             # Only these top-level entries are produced by the response drivers.
             # Never recurse through a symlink or into a sibling run/archive.
             for name in ('reference', 'central', 'total_stress', 'total_force',
@@ -145,7 +182,12 @@ def prepare_workspace(case, directory, config, run_id, *, dft=False):
                     shutil.rmtree(path)
         else:
             _require(not any(work.iterdir()), 'refusing to reuse an unowned response workspace')
-        _atomic(marker, dict(owner, run_id=run_id))
+        generation = dict(_workspace_owner(work, case, directory, 2 if local else 1), run_id=run_id)
+        _atomic(marker, generation)
+        if local:
+            # A copy in the case lets a later staged job prove its identity
+            # even after relaxation updates the charge and atomic positions.
+            _atomic(receipt, generation)
     return work
 
 
@@ -157,7 +199,9 @@ def verify_workspace_generation(case, directory, status):
                  'unsafe response workspace')
         owner = json.loads(_regular(workspace / OWNER).read_text())
         directory = Path(directory).resolve(strict=True)
-        _require(owner == dict(_workspace_owner(workspace, case, directory), run_id=status.get('run_id')),
+        schema = owner.get('schema')
+        _require(schema in (1, 2) and owner == dict(_workspace_owner(workspace, case, directory, schema),
+                                                   run_id=status.get('run_id')),
                  'workspace belongs to a different run or calculation')
 
 

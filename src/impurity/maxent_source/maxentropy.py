@@ -389,7 +389,7 @@ def MaximumEntropyTest(p, tau, Gt):
     return (Aw, omega)
 
 def PadeTest(om, Gm, x, gamma, Norder):
-    from scipy import poly1d
+    from numpy import poly1d
     from pylab import plot, show
 
     zn = om[:Norder]*1j

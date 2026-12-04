@@ -408,6 +408,9 @@ void ClusterData::HB1(double beta, double mu, const mesh1D& iom, const function2
 		      const function1D<bool>& nonzero, const function1D<bool>& nonzerou, ostream& clog,
 		      double sderiv=0.1, int nom_small=300)
 {
+  // No tail remains when every supplied frequency was measured. In particular,
+  // the matching code below must not inspect iom[nom] in this case.
+  if (nom>=iom.size()) return;
   // Interpolate probabilities to the large atomic base
   vector<function1D<double> > Prob(cnsize);
   for (int j=0; j<cnsize; j++){

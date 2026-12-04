@@ -6,6 +6,14 @@ params.dat and run run_dmft.py in the case directory.
 
     relax = True
 
+run_dmft.py uses dftPot for the scalar potential, dftKS for scalar bands and
+dftso for spin–orbit bands. To use WIEN2k for just the potential, set
+w2k_steps = ['lapw0'] in params.dat. This list may also contain 'lapw1' and
+'lapwso'. Set these options before starting the job so all steps share the
+same vector-file layout. To use WIEN2k for all three steps, set dftKS = False
+or launch run_dmft.py --w2k. The command-line choice applies to every
+electronic relaxation worker. The selected commands appear in dmft_info.out.
+
 The combined force/stress response currently supports nonmagnetic eDMFT,
 including supported SOC inputs. Spin-dependent DMFT branches require an
 extension of the screened atomic-force backend.
@@ -149,6 +157,30 @@ run_dmft.py in the same directory to continue from the saved geometry and
 charge. A cell-step journal supports recovery after an interrupted update.
 Keep each case.relax directory with its own calculation.
 
+Starting a new relaxation from a converged run
+----------------------------------------------
+From the new calculation directory, run
+
+    dmft_copy.py --relax ../converged
+
+This copies the structure, converged charge, case inputs, self-energy and
+projectors. It also copies the saved lattice bath and impurity levels and any
+case.inMx or case.stress_response.json. Each numbered imp.N directory gets
+its current solver inputs, bath, Green function, self-energy and restart
+checkpoints. CTQMC can use status_1.tgz or status_2.tgz when live rank files
+are absent. Bold restart data include PPSigma.0, Sindex.dat and sampled_data.
+The new calculation starts its own mixer and relaxation histories.
+
+For batch systems that stage only top-level files, the copy also writes
+seed_impurity.tgz. In job scratch, extract it with tar -xzf seed_impurity.tgz
+before starting run_dmft.py. The local imp.N directories are already usable.
+Use the submission script and MPI launchers appropriate for the new allocation.
+
+Set relax=True in the copied params.dat and choose relax_pressure in GPa
+(positive for compression). For a frozen-self-energy relaxation, also set
+runIMP=False and finish=1. To update the impurity during relaxation, keep
+runIMP=True and use the electronic iteration limit appropriate to that run.
+
 Atomic constraints on macOS and Linux
 -------------------------------------
 The patched WIEN2k mixer uses case.inm for charge mixing and case.inMx
@@ -257,7 +289,7 @@ An eDMFT mpi_prefix.dat selects parallel field workers.
 
 For either field step, --wien2k runs the reference command in WIENROOT.
 Native analyses such as lapw2 -qtl, native DEF generation (-d), and
-occupation schemes such as TETRA automatically use WIEN2k. Use --wien2k
+occupation schemes such as TETRA automatically use WIEN2k. Use --w2k
 for its complete detailed output and auxiliary files. The independent
 lapw2 writes case.clmval, case.scf2, case.weight and the reference EF
 in case.in1[c]. The launcher prints its choice for each step.

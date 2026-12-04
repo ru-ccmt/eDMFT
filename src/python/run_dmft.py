@@ -8,6 +8,7 @@ import tempfile
 from copy import deepcopy
 import subprocess
 import shlex
+import argparse
 from functools import reduce
 from numpy import *
 from itertools import chain
@@ -161,23 +162,53 @@ def AStep(fday, case, name, inp_name, WIEN, para, fh_info, opts=''):
             if os.environ.get('EDMFT_RELAX_BLOCK'):
                 raise RuntimeError(f'{name} reported an error in {fe}')
 
-def lapw0(fday, case, WIEN, para, fh_info):
-    para=''
-    if os.path.isfile(case+'.in0_grr'):
-        AStep(fday, case, 'lapw0', 'in0_grr', WIEN, para, fh_info, '-grr')
-    AStep(fday, case, 'lapw0', 'in0', WIEN, para, fh_info)
+LAPW_STEPS = frozenset(('lapw0', 'lapw1', 'lapwso'))
 
-        
-def internal_band_step(name, case, flags, dmfe, fday, fh_info):
-    """Print the backend in the dayfile; x_dmft.py owns the single :log record."""
-    args = ['-f', case, '--edmft', *flags]
-    cmd = shlex.join([str(Path(dmfe.ROOT) / 'x_dmft.py'), name, *args])
+
+def native_lapw_steps(settings, *, all_native, machines):
+    """Resolve the band layout before preparing any DMFT definition files."""
+    selected = settings['w2k_steps']
+    if not isinstance(selected, (list, tuple)) or not builtins.all(
+            isinstance(name, str) and name in LAPW_STEPS for name in selected):
+        raise ValueError("w2k_steps must be a list of steps chosen from 'lapw0', 'lapw1', 'lapwso'")
+    if all_native or not settings['dftKS']:
+        return LAPW_STEPS
+    result = frozenset(selected)
+    if machines:
+        # WIEN2k owns the distributed scalar and SOC vector layout in this mode.
+        result = result.union(('lapw1', 'lapwso'))
+    return result
+
+
+def band_parallel_flag(native_steps, *, soc, mpi, machines):
+    if machines:
+        return ' -p'
+    # Without .machines a native band step uses a single vector file. Its
+    # scalar/SOC partner and DMFT must read/write the same layout. Internal
+    # LAPW1 still distributes its k points with a single output vector.
+    if mpi and 'lapw1' not in native_steps and (not soc or 'lapwso' not in native_steps):
+        return ' -p'
+    return ''
+
+
+def launch_lapw_step(name, case, flags, dmfe, fday, fh_info):
+    """Run x_dmft.py and let it record its own :log entry."""
+    args = ['-f', case, *flags]
+    command = [sys.executable, str(Path(dmfe.ROOT) / 'x_dmft.py'), name, *args]
     print(f">   {name:<8}  {shlex.join(args):<24}  ({time.strftime('%H:%M:%S')})",
           file=fday, flush=True)
-    print(f'#<{name}>: ', cmd, file=fh_info, flush=True)
-    status = subprocess.call(cmd, shell=True, stdout=fh_info)
-    if status and os.environ.get("EDMFT_RELAX_BLOCK"):
-        raise RuntimeError(f"relaxation command failed ({status}): {cmd}")
+    print(f'#<{name}>: ', shlex.join(command), file=fh_info, flush=True)
+    subprocess.run(command, check=True, stdout=fh_info)
+
+
+def lapw0(fday, case, native, dmfe, fh_info):
+    grr = Path(case + '.in0_grr').is_file()
+    if grr:
+        launch_lapw_step('lapw0', case, ['--w2k', '-grr'], dmfe, fday, fh_info)
+    # The default launcher selects dftPot for a supported scalar KS charge;
+    # it recognizes WIEN-only inputs such as a spin-polarized KS potential.
+    flags = ['--w2k'] if native or grr else []
+    launch_lapw_step('lapw0', case, flags, dmfe, fday, fh_info)
 
 
 def lapw1(fday, case, WIEN, para, dftKS, dmfe, wopt, fh_info):
@@ -186,7 +217,7 @@ def lapw1(fday, case, WIEN, para, dftKS, dmfe, wopt, fh_info):
         spins = [['--up'], ['--dn']] if wopt['updn'] else [[]]
         for spin in spins:
             flags = para.split() + pcmplx.split() + spin
-            internal_band_step('lapw1', case, flags, dmfe, fday, fh_info)
+            launch_lapw_step('lapw1', case, ['--edmft', *flags], dmfe, fday, fh_info)
     else:
         if not wopt['updn']: # just one type of core file, so V_{KS} is not polarized
             AStep(fday, case, 'lapw1', 'in1', WIEN, para, fh_info, pcmplx)
@@ -196,7 +227,7 @@ def lapw1(fday, case, WIEN, para, dftKS, dmfe, wopt, fh_info):
         
 def lapwso(fday, case, WIEN, para, dftKS, dmfe, fh_info):
     if dftKS:
-        internal_band_step('lapwso', case, para.split(), dmfe, fday, fh_info)
+        launch_lapw_step('lapwso', case, ['--edmft', *para.split()], dmfe, fday, fh_info)
     else:
         AStep(fday, case, 'lapwso', 'inso', WIEN, para, fh_info)
 
@@ -214,7 +245,7 @@ def lcore(fday, case, WIEN, wopt, fh_info):
 def mixer(fday, case, WIEN, fh_info):
     AStep(fday, case, 'mixer', 'inm', WIEN, '', fh_info)
 
-def dmft2(fday, case, fh_info, dmfe, m_extn='', response_phase='defer', final_force=False):
+def dmft2(fday, case, fh_info, dmfe, m_extn='', response_phase='defer', final_force=False, w2k_steps=()):
     inp_name = 'indmf2'+m_extn
     name = 'dmft2'+m_extn
     if not os.path.isfile(case+'.'+inp_name):
@@ -235,7 +266,7 @@ def dmft2(fday, case, fh_info, dmfe, m_extn='', response_phase='defer', final_fo
     # EF-only calls; the one final measurement below opts into phase='final'.
     with open('dmft2_info.out', 'a') as output:
         dmft2_step.execute(case, dmfe.ROOT, dmfe.MPI2, name+'.def',
-                           phase=response_phase, output=output, final_force=final_force)
+                           phase=response_phase, output=output, final_force=final_force, w2k_steps=w2k_steps)
 
     dat = open(case+'.scf2').readlines()
     dEF=0
@@ -260,7 +291,7 @@ def lattice_charge_step(fday, w2k, fh_info, dmfe, p, para, wopt, matsubara, fina
     if os.environ.get('EDMFT_RELAX_BLOCK') and not getattr(p, '_relax_checked', False):
         # Check full STRFT support before the first MSR1a position update.
         # The magnetic backend currently publishes a tensor without atomic forces.
-        req = dict(dmft2_step.request(w2k.case), mode='STRFT', enabled=True)
+        req = dict(dmft2_step.request(w2k.case), mode='STRFT', enabled=True, w2k_steps=wopt.get('w2k_steps', ()))
         settings = dmft2_step.preflight(w2k.case, req, dmfe.ROOT, dmfe.MPI2)
         if settings['physical_policy']['magnetic']:
             raise NotImplementedError("cell and internal relaxation needs screened atomic forces on both spin branches")
@@ -269,12 +300,12 @@ def lattice_charge_step(fday, w2k, fh_info, dmfe, p, para, wopt, matsubara, fina
         from structure_relaxation import refresh_projector
         refresh_projector(os.environ['EDMFT_RELAX_BLOCK'])
     phase = 'final' if final_force else 'defer'
-    dEF = dmft2(fday, w2k.case, fh_info, dmfe, response_phase=phase, final_force=final_force)
+    dEF = dmft2(fday, w2k.case, fh_info, dmfe, response_phase=phase, final_force=final_force, w2k_steps=wopt.get('w2k_steps', ()))
     fday.flush()
     if wopt['m_extn']:
         SSplit(dmfe.ROOT, matsubara, p, fh_info, wopt['m_extn'])
         dmft2(fday, w2k.case, fh_info, dmfe, wopt['m_extn'],
-              response_phase=phase, final_force=final_force)
+              response_phase=phase, final_force=final_force, w2k_steps=wopt.get('w2k_steps', ()))
         fday.flush()
         combineud(w2k.case, dmfe.ROOT, wopt, fh_info)
     return dEF, recomputeEF
@@ -287,14 +318,15 @@ def mixer_moves_atoms(case):
     return mode[4:5] in ('a', 'b')
 
 
-def update_lapw(fday, w2k, dmfe, p, para, wopt, fh_info):
+def update_lapw(fday, w2k, dmfe, para, wopt, fh_info):
     """Generate the potential and its matching scalar and optional SOC bands."""
-    lapw0(fday, w2k.case, w2k.WIENROOT, para, fh_info)
+    native = wopt['w2k_steps']
+    lapw0(fday, w2k.case, 'lapw0' in native, dmfe, fh_info)
     fday.flush()
-    lapw1(fday, w2k.case, w2k.WIENROOT, para, p['dftKS'], dmfe, wopt, fh_info)
+    lapw1(fday, w2k.case, w2k.WIENROOT, para, 'lapw1' not in native, dmfe, wopt, fh_info)
     fday.flush()
     if wopt['so']:
-        lapwso(fday, w2k.case, w2k.WIENROOT, para, p['dftKS'], dmfe, fh_info)
+        lapwso(fday, w2k.case, w2k.WIENROOT, para, 'lapwso' not in native, dmfe, fh_info)
         fday.flush()
 
 
@@ -384,7 +416,7 @@ def final_response_pass(fday, w2k, fh_info, dmfe, p, para, wopt, matsubara):
         # mu, then both spin charges and their average before the mixer.
         lattice_charge_step(fday, w2k, fh_info, dmfe, p, para, wopt, matsubara, final_force=final_mode)
     else:
-        dmft2(fday, case, fh_info, dmfe, response_phase='final', final_force=final_mode)
+        dmft2(fday, case, fh_info, dmfe, response_phase='final', final_force=final_mode, w2k_steps=wopt.get('w2k_steps', ()))
     lcore(fday, case, WIEN, wopt, fh_info)
     scf(case, wopt)
     scf1(fday, case, WIEN)
@@ -620,7 +652,7 @@ def combineud(case, ROOT, wopt, fh_info):
         shutil.move(case+'.clmval_aver', case+'.clmvalup')
 
 def SSplit(ROOT, matsubara, p, fh_info, m_extn=''):
-    cmd = [os.path.join(ROOT,'ssplit.py')]
+    cmd = [sys.executable, os.path.join(ROOT, 'ssplit.py')]
     if matsubara:
         tail = p['ntail']
         if tail == 'auto':
@@ -651,16 +683,16 @@ def SSplit(ROOT, matsubara, p, fh_info, m_extn=''):
     subprocess.check_call(cmd,stdout=fh_info,stderr=fh_info)
 
 def SGather(ROOT, fh_info, p, m_extn=''):
-    cmd = ROOT+'/sgather.py' 
-    if p['mix_sigma']<1.0 : 
-        cmd += ' -m '+str(p['mix_sigma'])
-    if m_extn: cmd += ' -l '+m_extn
-    print('#<sgather>: ', cmd, file=fh_info)
-    fh_info.flush()
-    subprocess.check_call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
+    cmd = [sys.executable, os.path.join(ROOT, 'sgather.py')]
+    if p['mix_sigma'] < 1.0:
+        cmd += ['-m', str(p['mix_sigma'])]
+    if m_extn:
+        cmd += ['-l', m_extn]
+    print('#<sgather>: ', shlex.join(cmd), file=fh_info, flush=True)
+    subprocess.check_call(cmd, stdout=fh_info, stderr=fh_info)
 
 def SJoin(ROOT, fh_info, p, m_extn=''):
-    cmd = [os.path.join(ROOT, 'sjoin.py'), '-m', str(p['mix_delta'])]
+    cmd = [sys.executable, os.path.join(ROOT, 'sjoin.py'), '-m', str(p['mix_delta'])]
     if m_extn:
         cmd += ['-l', m_extn, '-a', str(p['EimpAverage'])]
     if p['rCF'] is not None:
@@ -672,26 +704,28 @@ def SJoin(ROOT, fh_info, p, m_extn=''):
 def Prepare_dmft1(dmfe, p, para, wopt, fh_info):
     __updn = '--up'  if wopt['updn'] else ''
     print('--------- Preparing dmft1 calculation ---------', file=fh_info)
-    cmd = dmfe.ROOT+'/x_dmft.py -d' + para + ' dmft1 '+__updn+' >> dmft1_info.out 2>&1'
+    launcher = shlex.join([sys.executable, os.path.join(dmfe.ROOT, 'x_dmft.py')])
+    cmd = launcher+' -d' + para + ' dmft1 '+__updn+' >> dmft1_info.out 2>&1'
     print('#<prep-dmft1>: ', cmd, file=fh_info)
     info=subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
     if wopt['m_extn']:
         __updn = '--dn'  if wopt['updn'] else ''
         print('--------- Preparing dmft1 calculation '+wopt['m_extn']+' ---------', file=fh_info)
-        cmd = dmfe.ROOT+'/x_dmft.py -d' + para + ' dmft1 -l dn '+__updn+' >> dmft1_info.out 2>&1'
+        cmd = launcher+' -d' + para + ' dmft1 -l dn '+__updn+' >> dmft1_info.out 2>&1'
         print('#<prep-dmft1dn>: ', cmd, file=fh_info)
         info=subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
 
 def Prepare_dmft2(dmfe, p, para, wopt, fh_info, recomputeEF, mode='c'):
     print('--------- Preparing dmft2 calculation ---------', file=fh_info)
     __updn = ' --up'  if wopt['updn'] else ''
-    cmd = dmfe.ROOT+'/x_dmft.py -d '+'--mode '+mode+' -m '+str(recomputeEF)+' -x '+str(p['mixEF'])+' -w '+str(p['WL'])+__updn+para+' dmft2 >> dmft2_info.out 2>&1'
+    launcher = shlex.join([sys.executable, os.path.join(dmfe.ROOT, 'x_dmft.py')])
+    cmd = launcher+' -d '+'--mode '+mode+' -m '+str(recomputeEF)+' -x '+str(p['mixEF'])+' -w '+str(p['WL'])+__updn+para+' dmft2 >> dmft2_info.out 2>&1'
     print('#<prep-dmft2>: ', cmd, file=fh_info)
     info=subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
     if wopt['m_extn']:
         print('--------- Preparing dmft2 calculation '+wopt['m_extn']+'---------', file=fh_info)
         __updn = ' --dn'  if wopt['updn'] else ''
-        cmd = dmfe.ROOT+'/x_dmft.py -d '+'--mode '+mode+' -m 0'+__updn+para+' dmft2 -l dn >> dmft2_info.out 2>&1'
+        cmd = launcher+' -d '+'--mode '+mode+' -m 0'+__updn+para+' dmft2 -l dn >> dmft2_info.out 2>&1'
         print('#<prep-dmft2>: ', cmd, file=fh_info)
         info=subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
 
@@ -799,7 +833,7 @@ if __name__ == '__main__':
               'max_dmft_iterations': 1,    # number of iteration of the dmft-loop only
               'max_lda_iterations' : 1,    # number of iteration of the LDA-loop only
               'max_lda_iterations_optimize' : 1000,    # number of iteration of the LDA-loop when structure should be optimized
-              'finish'        : 50,        # number of charge-loop iterations; 0 gives a one-shot non-charge-SC run
+              'finish'        : 50,        # live outer-cycle limit; 0 at startup selects one-shot mode
               'da'            : 0.0,       # experimental
               'wbroad'        : 0.0,       # broadening of sigma on the imaginary axis
               'kbroad'        : 0.0,       # broadening of sigma on the imaginary axis
@@ -819,7 +853,8 @@ if __name__ == '__main__':
               'saver'         : 0.0,       # Average over the last few DMFT self-energies is used for charge. Should be between [0,1]
               'WL'            : 1.0,       # If recomputeEF=2, we look for the pole in the interval [-WL,WL]
               'EimpAverage'   : 1,         # Weather to average impurity levels over up/dn
-              'dftKS'         : True,      # Use internal capabilities to solve the Kohn-Sham problem
+              'dftKS'         : True,      # False selects WIEN2k for all three LAPW steps
+              'w2k_steps'     : [],        # Individual LAPW steps to run with WIEN2k
               'remove_broyd'  : 1000,      # How many dft steps before broyden files are removed
               'Ferro'         : False,     # For ferromagnetic (or ferrimagnetic) metals it should be set to True, so that the chemical potential is properly computed
               'relax'         : False,     # opt-in internal-coordinate and cell optimization
@@ -830,15 +865,15 @@ if __name__ == '__main__':
 
     Ry2eV = utils.Ry_in_eV
 
-    if len(sys.argv)>1 and sys.argv[1] in ['-h', '--help']:
-        help="""
+    parser = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False, epilog="""
         The script runs LDA+DMFT. It is a wrapper, which calls other scripts and executables.
         It executes Wien2K in parallel using dftKS program (mpi parallelization over k-points)
         or it can use Wien2k parallelization. 
         The DMFT part will run in parallel even if DFT part is sequential.
-        Usuall execution goes through the following steps in a loop:
+        Default execution goes through the following steps in a loop:
         
-          x_lapw    lapw0        -- computes LDA potential on current LDA+DMFT charge
+          x_dmft.py lapw0        -- computes LDA potential on current LDA+DMFT charge
           x_dmft.py lapw1        -- solves LDA eigenvalue problem
           [x_dmft.py lapwso]     -- adds spin-orbit
           x_dmft.py  dmft1       -- computes local green's function and hybridization
@@ -851,10 +886,13 @@ if __name__ == '__main__':
 
         name       possible values   default     help
         --------------------------------------------------------------------------------------
-        dftKS          [True|False]  True     # uses internal lapw1 & lapwso rather than w2k equivalent
+        dftKS          [True|False]  True     # False uses WIEN2k for lapw0, lapw1 and lapwso
+        w2k_steps      [list]        []       # e.g. ['lapw0'] selects native potential only
+                                              # allowed: lapw0, lapw1, lapwso; selected at startup
         solver         [CTQMC| OCA ] CTQMC    # impurity solver
         max_iterations [int]         1        # number of iteration of the dmft-loop only
-        finish         [int]         100      # number of charge+dmft iterations; 0 gives a one-shot non-charge-SC run
+        finish         [int]         50       # total outer-cycle limit; reread after each charge-SC cycle
+                                              # 0 at startup selects a one-shot run
         cc             [float]       1e-5,    # the charge density precision to stop the LDA+DMFT run
         ec             [float]       1e-5,    # the energy precision to stop the LDA+DMFT run
         broyd          [True| False] True     # Are we using broyden for charge mixing
@@ -897,9 +935,10 @@ if __name__ == '__main__':
         mixEF          0.0-1.0                # mixing of the chemical potential
         da             [float]       0.0      # experimental - connected with DC scheme
        
-        """
-        print(help)
-        sys.exit(0)
+        """)
+    parser.add_argument('--w2k', action='store_true',
+                        help='use WIEN2k for lapw0, lapw1 and lapwso throughout this run')
+    args = parser.parse_args()
     
     # Decide whether to enter the outer relaxation loop before truncating
     # an active electronic worker's logs. Execute params.dat only once here.
@@ -918,13 +957,15 @@ if __name__ == '__main__':
     w2k = utils.W2kEnvironment()    # W2k filenames and paths
     
     p.refresh()
+    machines = Path('.machines').is_file() and Path('.machines').stat().st_size > 0
+    wopt['w2k_steps'] = native_lapw_steps(p, all_native=args.w2k, machines=machines)
     block = None
     if p['relax'] or 'EDMFT_RELAX_BLOCK' in os.environ:
         from pathlib import Path
         import structure_relaxation as relaxation
         control = {**relaxation.DEFAULTS, **p.p}
         if 'EDMFT_RELAX_BLOCK' not in os.environ:
-            relaxation.run(w2k.case, control, __file__)
+            relaxation.run(w2k.case, control, __file__, script_args=('--w2k',) if args.w2k else ())
             sys.exit(0)
         block = relaxation.ElectronicBlock(w2k.case, Path(os.environ['EDMFT_RELAX_BLOCK']),
                                            relaxation.options(control))
@@ -1006,13 +1047,6 @@ if __name__ == '__main__':
     
 
     
-    para = ''
-    if p['dftKS'] and dmfe.MPI2:
-        para = ' -p'  # Parallel run with internal lapw1. We could use either '-p' to have many vector files, or just '', to have single vector file. Not clear what is faster...
-    if os.path.isfile('.machines') and os.path.getsize('.machines')>0 : 
-        para = ' -p'              # Using w2k parallelization. For not neccessary for SO.
-        p['dftKS'] = False        # Switching off internal lapw1
-
     # Reads structure file
     struct = Struct(inAngs=False)
     struct.ReadStruct(w2k.case+'.struct', fh_info)
@@ -1025,6 +1059,8 @@ if __name__ == '__main__':
         print('Found '+w2k.case+'.in1c file, hence assuming non-centrosymmetric structure. Switching -c switch!', file=fh_info)
         wopt['cmplx']='c'
         
+    para = band_parallel_flag(wopt['w2k_steps'], soc=wopt['so'], mpi=dmfe.MPI2, machines=machines)
+
     # corelated indexes
     cixs = list(inl.siginds.keys())        # all columns for cix
     
@@ -1177,12 +1213,11 @@ if __name__ == '__main__':
     
     shutil.copy2('sig.inp', 'sig.inp.0')
     
-    # finish=0 preserves the one-shot, non-charge-self-consistent calculation.
-    # Every positive value performs that many complete charge-SC cycles and
-    # therefore requires an initial LAPW calculation.
+    # Only charge-self-consistent runs can extend their cycle limit.
+    charge_self_consistent = p['finish'] >= 1
     charge_cycles = builtins.max(1, p['finish'])
 
-    if p['finish']>=1: # Charge self-consistent
+    if charge_self_consistent:
         
         if os.path.isfile(w2k.case+'.clmsum_old') and (block is None or not os.path.isfile(w2k.case+'.clmsum')):
             shutil.copy2(w2k.case+'.clmsum_old', w2k.case+'.clmsum')
@@ -1203,9 +1238,10 @@ if __name__ == '__main__':
         print('\n   start'+(' '*8)+ time.asctime()+' with lapw0 ('+str(1)+'/'+str(p['riter'])+' to go)', file=fday)
         
         # Starting with LAPW
-        update_lapw(fday, w2k, dmfe, p, para, wopt, fh_info)
+        update_lapw(fday, w2k, dmfe, para, wopt, fh_info)
 
-    if para and (not p['dftKS']): convert_processes.convert(wopt['so'], fh_info)
+    if machines:
+        convert_processes.convert(wopt['so'], fh_info)
     
     #####################
     # Major charge loop #
@@ -1339,9 +1375,9 @@ if __name__ == '__main__':
             sigmas.reverse()
             sigmas = sigmas[0:builtins.max(1,int(len(sigmas)*p['saver']))]
             print('Averaging over the following self-energies', sigmas, file=fh_info)
-            cmd = 'saverage.py -o sig.inp ' + (' '.join(sigmas))
-            print('#<saverage>: ', cmd, file=fh_info)
-            subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
+            cmd = [sys.executable, os.path.join(dmfe.ROOT, 'saverage.py'), '-o', 'sig.inp', *sigmas]
+            print('#<saverage>: ', shlex.join(cmd), file=fh_info)
+            subprocess.call(cmd, stdout=fh_info, stderr=fh_info)
 
         (RelaxingStructure, mix_method) = fstc.AreWeRelaxingStructure2(w2k.case)
         if RelaxingStructure:
@@ -1429,7 +1465,7 @@ if __name__ == '__main__':
             # At a cycle boundary, wait for the outer stopping decision. The
             # last potential must be generated with the final LAPW0 mode.
             if not succi and ita < lda_steps[-1]:
-                update_lapw(fday, w2k, dmfe, p, para, wopt, fh_info)
+                update_lapw(fday, w2k, dmfe, para, wopt, fh_info)
 
             if succi : break
             if ita>0 and ita%p['remove_broyd']==0 :
@@ -1445,6 +1481,14 @@ if __name__ == '__main__':
         previous_occupation = (n_imp, nc)
         
         icycle += 1   # END CHARGE LOOP
+        if charge_self_consistent:
+            p.refresh()
+            next_limit = builtins.max(1, p['finish'])
+            if next_limit != charge_cycles:
+                print(f'   cycle {icycle} completed; finish = {p["finish"]} '
+                      f'(previous limit {charge_cycles})', file=fday, flush=True)
+                charge_cycles = next_limit
+
         if RelaxingStructure: # When dmft/impurity loop restarts, we should relax again
             fstc.RelaxAgain(w2k.case, mix_method)
             shutil.copy2(w2k.case+'.struct',w2k.case+'.struct.'+str(icycle-1))
@@ -1460,12 +1504,12 @@ if __name__ == '__main__':
             break
         
         if icycle < charge_cycles:
-            update_lapw(fday, w2k, dmfe, p, para, wopt, fh_info)
+            update_lapw(fday, w2k, dmfe, para, wopt, fh_info)
 
     if istep0 > 0:
         p.refresh()
         with final_lapw0_input(w2k.case, p['force_last'], fh_info):
-            update_lapw(fday, w2k, dmfe, p, para, wopt, fh_info)
+            update_lapw(fday, w2k, dmfe, para, wopt, fh_info)
             if block is not None:
                 def ordinary_measurement(filename):
                     # Same density, self-energy, structure, LAPW states and full

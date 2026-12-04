@@ -54,7 +54,7 @@ def band_dmft_options(step, flags, parser):
         parser.error('expected exactly one calculation step')
     if options.edmft and step not in ('lapw1', 'lapwso'):
         parser.error('--edmft is a DFT-step option')
-    if step != 'dmft2' and (options.execute_only or options.response_config or options.no_response):
+    if step != 'dmft2' and (options.w2k or options.execute_only or options.response_config or options.no_response):
         parser.error('response and --execute-only options require dmft2')
     if options.execute_only and options.def_only:
         parser.error('--execute-only cannot be combined with -d')
@@ -408,7 +408,7 @@ def split_command(root,nom,ntail,extension,tail_tol):
         cmd += ['--tail-tol',str(tail_tol)]
     return cmd
 
-def runExternal(widmf, ROOT, MPI, nom, ntail, dmft_exe='dmft', m_ext='',performSplit=True, response_config=None, no_response=False, tail_tol=None, case=None):
+def runExternal(widmf, ROOT, MPI, nom, ntail, dmft_exe='dmft', m_ext='',performSplit=True, response_config=None, no_response=False, tail_tol=None, case=None, w2k_steps=()):
     "Runs external executable"
     if performSplit:
         cmd = split_command(ROOT,nom,ntail,m_ext,tail_tol)
@@ -421,7 +421,7 @@ def runExternal(widmf, ROOT, MPI, nom, ntail, dmft_exe='dmft', m_ext='',performS
         # and sigma splitting remain the responsibility of this caller.
         import dmft2_step
         return dmft2_step.execute(case, ROOT, MPI, deffile,
-                                 config_path=response_config, disabled=no_response)
+                                 config_path=response_config, disabled=no_response, w2k_steps=w2k_steps)
     
     if MPI: # In parallel mode needs to copy the executable to the current directory
         shutil.copy(ROOT+'/'+dmft_exe, os.getcwd() )
@@ -474,6 +474,8 @@ def command_parser():
     parser = optparse.OptionParser(usage)
     parser.add_option("--edmft", "--emdft", dest="edmft", action="store_true", default=False,
                       help="use the internal DFT implementation (already the default for lapw1 and lapwso)")
+    parser.add_option("--w2k", action="store_true", default=False,
+                      help="use the patched WIEN2k reference exporters for dmft2 response")
     parser.add_option("-f", "--case", dest="case_name", help="WIEN2k case name")
     parser.add_option("--so",             dest="so",       action='store_true', default=False, help="switches on spin-orbit coupling")
     parser.add_option("--up",             dest="up",       action='store_true', default=False, help="magnetic LDA calculation with vector-up first")
@@ -546,7 +548,7 @@ def run_dmft_step(step, options, w2k, dmfe, cmplx, para, updn):
         dmft2_step.execute(w2k.case, dmfe.ROOT, dmfe.MPI2,
                            'dmft2'+options.m_ext+'.def',
                            config_path=options.response_config,
-                           disabled=options.no_response)
+                           disabled=options.no_response, w2k_steps=('lapw0', 'lapw1') if options.w2k else ())
         return
 
     # Processing 'case.indmfl' file
@@ -605,7 +607,8 @@ def run_dmft_step(step, options, w2k, dmfe, cmplx, para, updn):
                 PrepareDefinitionFile_dmft2('2dn', mode, w2k.case, list(down.siginds.keys()), updn, dnup, so, para, w2k.SCRATCH, cmplx, 'dn')
                 PrepareInFile('2dn', mode, w2k.case, updn, 0, 0, options.mixEF, options.WL, Temperature, options.Q_ETOT)
                 subprocess.check_call(split_command(dmfe.ROOT,options.nom,options.ntail,'dn',options.tail_tol))
-            runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft2', options.m_ext, response_config=options.response_config, no_response=options.no_response,tail_tol=options.tail_tol,case=w2k.case)
+            runExternal('dmft'+idmf, dmfe.ROOT, dmfe.MPI2, options.nom, options.ntail, 'dmft2', options.m_ext, response_config=options.response_config, no_response=options.no_response,tail_tol=options.tail_tol,case=w2k.case,
+                        w2k_steps=('lapw0', 'lapw1') if options.w2k else ())
             
     elif step == 'dmftu':
         idmf = 'u'

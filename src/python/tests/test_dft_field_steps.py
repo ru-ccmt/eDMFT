@@ -120,7 +120,9 @@ class FieldSteps(unittest.TestCase):
         Path('test.in2c').write_text('STRF\n-12 12\nTEMPS 0.005\n')
         self.assertIn('/wien/x', self.launch('lapw2'))
         Path('test.in0').write_text('STR XC_PBESOL\nNR2V IFFT\n')
-        self.assertIn('/wien/x', self.launch('lapw0'))
+        self.assertIn('/installed/dft_potential.py', self.launch('lapw0'))
+        for flag in ('--w2k', '--wien2k'):
+            self.assertEqual(self.launch('lapw0', flag), ['/wien/x', 'lapw0', '-f', 'test'])
 
     def test_radial_convention_and_case(self):
         def write_def(native=False, case='test'):

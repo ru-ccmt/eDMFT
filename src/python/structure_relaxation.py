@@ -748,7 +748,7 @@ def advance(case, directory, step, residual, opts):
     )
 
 
-def run_dmft_block(directory, step, pred, script, lock):
+def run_dmft_block(directory, step, pred, script, lock, script_args=()):
     """Start one eDMFT electronic worker and pass its most recent adjoint seed."""
     env = dict(os.environ, EDMFT_RELAX_BLOCK=str(step))
     env.pop("EDMFT_RELAX_INITIAL", None)
@@ -760,14 +760,14 @@ def run_dmft_block(directory, step, pred, script, lock):
     if previous_seed.is_file():
         env["EDMFT_RELAX_INITIAL"] = str(previous_seed)
     subprocess.run(
-        [sys.executable, str(Path(script).resolve())],
+        [sys.executable, str(Path(script).resolve()), *script_args],
         env=env,
         check=True,
         pass_fds=(lock.fileno(),),
     )
 
 
-def run(case, params, script=None, *, dft_measure=None, dft_backend='wien2k'):
+def run(case, params, script=None, *, dft_measure=None, dft_backend='wien2k', script_args=()):
     """Shared fixed-pressure optimizer. Each electronic backend measures one fixed cell."""
     method = "DFT" if dft_measure is not None else "eDMFT"
     if dft_measure is not None and dft_backend == "edmft":
@@ -856,7 +856,7 @@ def run(case, params, script=None, *, dft_measure=None, dft_backend='wien2k'):
                 )
                 try:
                     if dft_measure is None:
-                        run_dmft_block(directory, step, pred, script, lock)
+                        run_dmft_block(directory, step, pred, script, lock, script_args)
                     else:
                         dft_measure(step, opts)
                 except (Exception, KeyboardInterrupt, SystemExit) as error:

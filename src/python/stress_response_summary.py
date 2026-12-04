@@ -424,21 +424,32 @@ def published(case, status, correction, *, components=None, directory="."):
     delta_val = np.asarray(values)
     if delta_val.shape != (3, 3):
         raise ValueError("three publication correction rows required")
-    old = final + delta_val
+    stock = status.get("field_backend") == "edmft"
+    old = (delta_val-final) if stock else (final+delta_val)
     rows = []
     if components is not None:
         rows = [("Density contribution (+D)", components["DENS"]),
-                ("Valence contribution (-V)", -components["VAL"]),
-                ("Core contribution (-C)", -components["CORE"])]
-        old = components["DENS"] - components["VAL"] - components["CORE"]
-    rows.append(("Original total", old))
+                ("Valence contribution (-V)", -components["VAL"])]
+        if "CORE" in components:
+            rows.append(("Core contribution (-C)", -components["CORE"]))
+            old = components["DENS"] - components["VAL"] - components["CORE"]
+        else:
+            old = None
+    if old is not None:
+        rows.append(("Original total", old))
     if "fixed_input_stress_Ry_Bohr3" in report and report.get("stress_approximation") != "fixed-input":
         fixed = np.asarray(report["fixed_input_stress_Ry_Bohr3"], float)
         rows.extend([("Fixed-input STR", fixed), ("Screening (total - STR)", final-fixed)])
-    rows += [("Net response correction", final-old), ("FINAL TOTAL", final)]
+    if old is not None:
+        rows.append(("Net response correction", final-old))
+    rows.append(("FINAL TOTAL", final))
+    note = ("Stock WIEN2k convention: VAL + CORE - DENS = sigma_new." if stock else
+            "sigma_old = D-V-C; appended delta_VAL = sigma_old-sigma_new.")
+    if old is None:
+        note += " LCORE supplied no ordinary core tensor. The analytic total includes core response."
     _append(path, "\nSCF PUBLICATION: ORIGINAL STRESS AND CORRECTION\n" + "-"*78 + "\n" +
             _stress_table([(label, value*RY_BOHR3_TO_GPA) for label,value in rows]) +
-            "sigma_old = D-V-C; appended delta_VAL = sigma_old-sigma_new.\n" +
+            note + "\n" +
             "The extra STR_VAL rows carry a TOTAL replacement, not a pure valence term.\n" +
             f"Published SCF: {status.get('published_scf', 'not recorded')}\n" +
             f"Reference ID: {status.get('reference_id', 'not recorded')}\n" +
@@ -477,7 +488,7 @@ def _rebuild(case, *, directory="."):
         start = text.rfind(":STR_DENS001:", 0, begin_at)
         if start < 0:
             raise ValueError("original density stress missing before publication")
-        components = mixer_components(text[start:begin_at])
+        components = mixer_components(text[start:begin_at], stock=status.get("field_backend") == "edmft")
         correction = text[begin_at:end_at]
     begin(case, status, directory=directory, reconstructed=True)
     finish(case, status, directory=directory)

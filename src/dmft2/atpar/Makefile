@@ -40,7 +40,14 @@ RADIAL_SHARED_LDFLAGS ?= -shared
 .PHONY: response
 response : liblapw_response.so
 
-liblapw_response.so : outwin.o outwin_response.o lapw_radial_response.o lapw_radial_capi.o
-	$(PF90) $(PIC) $(FFLAGS) $(RADIAL_SHARED_LDFLAGS) -o $@ $^
+# Python links its own BLAS/thread runtime. This serial C API needs only
+# the Fortran runtime. Keep its module files separate from the MPI build.
+RADIAL_FFLAGS ?= $(filter-out $(OPENMP) -qopenmp -fopenmp -fiopenmp -openmp,$(FFLAGS))
+RADIAL_SOURCES = outwin.f90 outwin_response.f90 lapw_radial_response.f90 lapw_radial_capi.f90
 
-lapw_radial_capi.o : lapw_radial_response.o
+liblapw_response.so : $(RADIAL_SOURCES) Makefile ../../Makefile.in
+	@set -e; work=$$(mktemp -d ./radial-build.XXXXXXXX); \
+	trap 'rm -rf "$$work"' EXIT; \
+	(cd "$$work" && $(F90) $(PIC) $(RADIAL_FFLAGS) $(RADIAL_SHARED_LDFLAGS) \
+	    -o liblapw_response.so $(addprefix ../,$(RADIAL_SOURCES))); \
+	mv "$$work/liblapw_response.so" "$@"

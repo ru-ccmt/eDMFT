@@ -221,11 +221,16 @@ class TestStructuralRelaxation(unittest.TestCase):
                 header += "".join(f"{v:10.7f}" for v in row) + "\n"
             header += "   2      NUMBER OF SYMMETRY OPERATIONS\n"
             for i, symmetry in enumerate((np.eye(3), -np.eye(3)), 1):
-                for row in symmetry:
-                    header += "".join(f"{int(v):2d}" for v in row) + " 0.00000000\n"
+                for row, translation in zip(symmetry, (1e-8, -1e-8, 0.0)):
+                    header += "".join(f"{int(v):2d}" for v in row) + f"{translation:11.8f}\n"
                 header += f"{i:8d}\n"
             footer = "Precise positions\n" + "".join(
                 "".join(f"{v:20.15f}" for v in row) + "\n" for row in pos)
+            legacy = header.replace("-0.00000001\n", " -0.00000001  # translation\n")
+            path.write_text(legacy + footer)
+            old = Struct(inAngs=False)
+            old.ReadStruct(path)
+            np.testing.assert_array_equal(old.tau, [[1e-8, -1e-8, 0]] * 2)
             path.write_text(header + footer)
             step = root / 'X.relax/0001'
             step.mkdir(parents=True)
@@ -234,10 +239,12 @@ class TestStructuralRelaxation(unittest.TestCase):
             s = Struct(inAngs=False)
             s.ReadStruct(path)
             np.testing.assert_array_equal(s.pos, pos)
+            np.testing.assert_array_equal(s.tau, [[1e-8, -1e-8, 0]] * 2)
             dest = root / 'written.struct'
             s.WriteStruct(dest)
             s.ReadStruct(dest)
             np.testing.assert_array_equal(s.pos, pos)
+            np.testing.assert_array_equal(s.tau, [[1e-8, -1e-8, 0]] * 2)
             displaced = pos.copy()
             displaced[:,0] += [2e-10,-2e-10]
             displaced_struct(path, dest, displaced)

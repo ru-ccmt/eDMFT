@@ -153,7 +153,9 @@ class Struct:
             for j in range(3):
                 line = next(f)
                 self.timat[isym,j,:] = [int(line[0:2]),int(line[2:4]),int(line[4:6])]
-                self.tau[isym,j]     = float(line[6:16])
+                # WIEN writes F11.8; older Python writers also emitted a
+                # leading blank before negative translations.
+                self.tau[isym,j] = float(line[6:].split()[0])
             ii = int(next(f))
             if (ii != isym+1):
                 print('WARNING : issues with reading symmetry operations in struct file at isym=', isym+1, 'ii=', ii, file=log)
@@ -254,7 +256,7 @@ class Struct:
             print('{:4d}      NUMBER OF SYMMETRY OPERATIONS'.format(nsym), file=f)
             for iord in range(nsym):
                 for j in range(3):
-                    print('{:2d}{:2d}{:2d} {:10.8f}'.format(*self.timat[iord,j,:], self.tau[iord,j]), file=f)
+                    print('{:2d}{:2d}{:2d}{:11.8f}'.format(*self.timat[iord,j,:], self.tau[iord,j]), file=f)
                 print('      {:2d}'.format(iord+1), file=f)
 
             f.write(self._precise_footer())
@@ -296,7 +298,7 @@ class Struct:
         lines += '{:4d}      NUMBER OF SYMMETRY OPERATIONS\n'.format(nsym)
         for iord in range(nsym):
             for j in range(3):
-                lines += '{:2d}{:2d}{:2d} {:10.8f}\n'.format(*self.timat[iord,j,:], self.tau[iord,j])
+                lines += '{:2d}{:2d}{:2d}{:11.8f}\n'.format(*self.timat[iord,j,:], self.tau[iord,j])
             lines += '      {:2d}\n'.format(iord+1)
         return lines + self._precise_footer()
         

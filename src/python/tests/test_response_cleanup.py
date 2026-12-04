@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 import response_cleanup as cleanup
@@ -162,6 +163,86 @@ class CleanupTests(unittest.TestCase):
         other.mkdir()
         self.assertNotEqual(cleanup.prepare_workspace("FeSe", self.root, config, "first"),
                             cleanup.prepare_workspace("FeSe", other, config, "other"))
+
+    def test_returned_case_with_changed_structure_starts_a_fresh_generation(self):
+        for dft in (False, True):
+            with self.subTest(dft=dft):
+                old = self.root / ('dft' if dft else 'dmft')
+                old.mkdir()
+                work = cleanup.prepare_workspace('FeSe', old, {}, 'first', dft=dft)
+                (work/'central').mkdir()
+                (work/'central'/'bands').write_text('first solve')
+                returned = old.with_name(old.name+'-returned')
+                shutil.copytree(old, returned)
+                (returned/'FeSe.struct').write_text('new relaxed geometry')
+                copied = returned/work.relative_to(old)
+                with cleanup._lock(copied), self.assertRaisesRegex(cleanup.CleanupError, 'in use'):
+                    cleanup.prepare_workspace('FeSe', returned, {}, 'second', dft=dft)
+                self.assertEqual(cleanup.prepare_workspace('FeSe', returned, {}, 'second', dft=dft), copied)
+                self.assertTrue((work/'central'/'bands').is_file())
+                self.assertFalse((copied/'central').exists())
+                self.assertEqual(list(copied.parent.iterdir()), [copied])
+                cleanup.verify_workspace_generation('FeSe', returned, dict(workspace=str(copied), run_id='second'))
+                with self.assertRaises(cleanup.CleanupError):
+                    cleanup.verify_workspace_generation('FeSe', returned, dict(workspace=str(copied), run_id='first'))
+
+    def test_existing_sge_case_checked_against_local_snapshot(self):
+        work = self.work.parent/'current'
+        reference = work/'reference'
+        reference.mkdir(parents=True)
+        old = Path('/mnt/b34/123haule')
+        old_work = old/self.work.parent.name/'current'
+        owner = dict(schema=1, case='FeSe', directory=str(old), workspace=str(old_work), run_id='first')
+        js(work/cleanup.OWNER, owner)
+        js(work/'prepare.json', dict(case='FeSe', reference=str(old_work/'reference')))
+        live, saved = self.root/'FeSe.struct', reference/'FeSe.struct'
+        live.write_text('relocated structure')
+        saved.write_text('different structure')
+        with self.assertRaisesRegex(cleanup.CleanupError, 'another calculation'):
+            cleanup.prepare_workspace('FeSe', self.root, {}, 'second')
+        saved.unlink()
+        saved.symlink_to(live)
+        with self.assertRaises(cleanup.CleanupError):
+            cleanup.prepare_workspace('FeSe', self.root, {}, 'second')
+        saved.unlink()
+        saved.write_bytes(live.read_bytes())
+        for changes in (dict(case='MnO'), dict(workspace='/elsewhere/current'),
+                        dict(workspace=str(old/'FeSe.dft_response_runs'/'current'))):
+            js(work/cleanup.OWNER, dict(owner, **changes))
+            with self.assertRaisesRegex(cleanup.CleanupError, 'another calculation'):
+                cleanup.prepare_workspace('FeSe', self.root, {}, 'second')
+            self.assertTrue(saved.is_file())
+        js(work/cleanup.OWNER, owner)
+        cleanup.prepare_workspace('FeSe', self.root, {}, 'second')
+        self.assertFalse(reference.exists())
+        self.assertEqual(json.loads((work/cleanup.OWNER).read_text()),
+                         json.loads((self.root/'FeSe.response_owner.json').read_text()))
+
+    def test_different_or_missing_case_receipt_cannot_claim_returned_workspace(self):
+        other = self.root.parent/'elsewhere'
+        other.mkdir()
+        first = cleanup.prepare_workspace('FeSe', other, {}, 'original')
+        copied = self.work.parent/'current'
+        shutil.copytree(first, copied)
+        (copied/'response.log').write_text('keep')
+        for receipt in (None, dict(run_id='wrong')):
+            if receipt is not None:
+                js(self.root/'FeSe.response_owner.json', receipt)
+            with self.assertRaisesRegex(cleanup.CleanupError, 'another calculation'):
+                cleanup.prepare_workspace('FeSe', self.root, {}, 'second')
+        self.assertTrue((copied/'response.log').is_file())
+
+    def test_external_scratch_never_adopts_a_moved_owner(self):
+        config = {'workspace_root': str(self.root.parent/'shared')}
+        work = cleanup.prepare_workspace('FeSe', self.root, config, 'first')
+        marker = work/cleanup.OWNER
+        old = Path('/mnt/b34/123haule')
+        js(marker, dict(schema=1, case='FeSe', directory=str(old),
+                        workspace=str(old/'FeSe.response_runs/current'), run_id='first'))
+        (work/'response.log').write_text('keep')
+        with self.assertRaisesRegex(cleanup.CleanupError, 'another calculation'):
+            cleanup.prepare_workspace('FeSe', self.root, config, 'second')
+        self.assertTrue((work/'response.log').is_file())
 
     def test_no_status_or_unapplied_native_returns_skip(self):
         p=self.root/'FeSe.stress_response.status.json';p.unlink();self.assertEqual(self.call()['reason'],'no_response_status')

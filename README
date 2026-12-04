@@ -13,6 +13,91 @@ DMFT installation instructions:
   2. Execute `setup.py' and you should be guided through installation process.
      Please make sure that you have /usr/bin/time installed.
 
+     Use the same Python environment for setup, run_dft.py and init_dmft.py.
+     For example, invoke your chosen interpreter as "python setup.py". Setup
+     checks for NumPy, SciPy and pybind11. The radial projector requires
+     a C and Fortran compiler and the F2PY provided by that Python's NumPy.
+     With NumPy 2 or Python 3.12 and later, the projector build uses Meson
+     (>=1.1) and Ninja on PATH. Setup uses the tools supplied by the site.
+     If either is missing or Meson is too old, setup prints the pip command
+     for the tools you need. Load them or install them and rerun setup.
+     Install checks cover angular integration and an actual projector radial integral.
+
+     dftPot uses SciPy's Lebedev quadrature and spherical-harmonic derivatives
+     when available. Older SciPy uses the packaged Lebedev-Laikov grids and
+     analytic derivatives in the same angular convention. No extra Python
+     package is needed for this path. The Fe potential, density stress, DFT
+     cycle and projector were checked with SciPy 1.11 and 1.15 on RUPC.
+     The quadrature tables in dftPot/lebedev_rules.npz come from
+     scipy.integrate.lebedev_rule. The archive includes the original notice.
+
+     The compiled w2k_atpar extension has a Python-specific filename. Rebuild
+     for a different Python minor version. To build just this extension after
+     initial configuration, run from src:
+       make install-projector PYTHON=/path/to/python DESTDIR=/path/to/bin
+     A Python 3.11 projector built with NumPy 2.1 was also tested with NumPy
+     1.26. Building with NumPy 1.x targets the 1.x ABI.
+
+     To build and run eDMFT with MPI, use Python 3.9 or later in the 3.x
+     series. On a cluster, load the site's MPI before installing mpi4py.
+     From the top of the checkout run
+
+         python -m pip install -r requirements.txt
+         python setup.py
+
+     requirements.txt lists the tested Python and package versions. For CIF
+     input, plotting, or twisted-bilayer graphene tools, uncomment the
+     corresponding optional packages before running the install command.
+     Use the same Python environment in batch jobs. The MPI launcher for
+     Python workers must match the MPI implementation used by mpi4py.
+
+     make install checks the installed angular grid, radial projector, atomic
+     interaction, exact double counting and vector I/O. To repeat the Python
+     binding checks from a compute node with the same installation staged:
+
+         python "$WIEN_DMFT_ROOT/check_python_bindings.py" "$WIEN_DMFT_ROOT"
+
+     yw_excor ships the Fortran equations in a platform-specific library with
+     a C interface. Python loads it with ctypes. gpoint and rdVec use NumPy.
+     These three packages can serve multiple Python 3 versions on one platform.
+     Other compiled extensions, including gaunt and dpybind, target a CPython
+     version. Use a separate prefix for incompatible builds.
+
+     For screened eDMFT stress and forces, point WIENROOT at a WIEN2k 24
+     installation and WIEN_DMFT_ROOT at the installed eDMFT programs.
+     The internal calculation uses dftPot for the potential, dftKS for
+     the band matrices, dmft2 for the interacting valence state, and stock
+     LCORE plus dftCore for the core response. The usual run_dmft.py final
+     measurement runs the screened response, assembles case.scf, calls the
+     mixer and writes the final tensor to case.scfm. Compression pressure
+     is minus one third of the trace of the tensile stress tensor.
+
+     To measure an existing charge and self-energy using prepared dmft2
+     inputs, select STR in case.in0 and STRT in the active case.in2[c],
+     and run the following in the case directory (replace CASE):
+
+         x_dmft.py lapw0
+         x_dmft.py lapw1
+         x_dmft.py dmft2 --execute-only
+         x lcore -f CASE
+         merge_scf.py -f CASE --mixer
+
+     Match the layout of the prepared dmft2.def. If unit 9 names vector_x
+     and mpi_prefix.dat selects the ranks, use x_dmft.py lapw1 -p. For a
+     single vector file use x_dmft.py lapw1 as above.
+     For spin-orbit bands, include the usual x_dmft.py lapwso step after
+     lapw1 and use the corresponding prepared spinor definitions.
+     case.outputdmf2_response reports the pressure with compression positive.
+     The WIEN mixer line :PRESSURE: uses the mean tensile stress.
+
+     For the patched reference calculation, run_dmft.py --w2k selects
+     WIEN2k fields and bands. For a prepared case, x_dmft.py dmft2 --w2k
+     --execute-only selects the reference field/core exports; the scalar
+     matrix exporter follows the band solver used to create lapw1.def.
+     Native WIEN2k scalar bands require the matching reference matrix
+     exporter. The default internal MPI workflow uses mpi_prefix.dat
+     with dftKS; a WIEN2k .machines band layout selects native bands.
+
   3. Learn how to use the code by reading "http://hauleweb.rutgers.edu/tutorials/"
 
       Please consider citing the basic DFT+DMFT algorithm:

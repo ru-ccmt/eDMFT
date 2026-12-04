@@ -133,9 +133,11 @@ class DFTMeasurement(unittest.TestCase):
 
 
 class CoreStressAssembly(unittest.TestCase):
-    def test_stock_core_tensor_is_only_merged_for_the_native_stress_path(self):
+    def test_density_and_core_tensors_are_only_merged_for_the_native_stress_path(self):
         with TemporaryDirectory() as root:
             case = str(Path(root) / 'example')
+            scf0 = Path(case + '.scf0')
+            scf0.write_text(':DEN  : -27.0 Ry\n:STR_DENS001: 1.0 0.0 0.0\n')
             core = Path(case + '.scfc')
             records = ':FCO001: 1.ATOM 4.0 0.0 0.0 4.0\n:STR_CORE001: 5.0 0.0 0.0\n:1S 001: 1S -10.0 Ry\n'
             core.write_text(records)
@@ -145,6 +147,9 @@ class CoreStressAssembly(unittest.TestCase):
                     dft.scf(case, dict(field_backend=backend, updn='', m_extn=''), outfile=suffix)
                     merged = Path(case + suffix).read_text()
                     self.assertEqual(':STR_CORE001:' in merged, backend == 'wien2k')
+                    self.assertEqual(':STR_DENS001:' in merged, backend == 'wien2k')
+                    self.assertIn(':DEN  : -27.0 Ry', merged)
+                    self.assertIn(':STR_DENS001:', scf0.read_text())
                     self.assertIn(':FCO001: 1.ATOM 4.0', merged)
                     self.assertIn(':1S 001: 1S -10.0 Ry', merged)
                     self.assertEqual(core.read_text(), records)

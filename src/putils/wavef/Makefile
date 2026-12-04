@@ -1,11 +1,17 @@
 include ../../Makefile.in
 
-all : w2k_atpar.so
+PYTHON ?= python3
+# Existing Makefile.in files set CMP to f2py followed by distutils compiler flags.
+F2PY_FLAGS ?= $(if $(filter f2py% %/f2py,$(firstword $(CMP))),$(wordlist 2,$(words $(CMP)),$(CMP)))
+LEGACY_FLAGS = $(F2PY_FLAGS) $(F2PL)
+BUILD = FC="$(F90)" CC="$(CC)" "$(PYTHON)" build_projector.py
 
-w2k_atpar.so : w2k_atpar.f90
-	$(CMP) $(F2PL) -c $? -m w2k_atpar
-	mv w2k_atpar.*so w2k_atpar.so
+.PHONY: all install clean
+all:
+	$(BUILD) --install . -- $(LEGACY_FLAGS)
 
-clean :
-	rm -rf *.so *.o *.a *.mod
-	rm -rf *.dSYM
+install:
+	$(BUILD) --install "$(DESTDIR)" -- $(LEGACY_FLAGS)
+
+clean:
+	rm -rf build *.so *.o *.a *.mod *.dSYM

@@ -6,14 +6,14 @@ SCF loop. The configured physical ensemble determines whether DMFT2/fermif first
 updates the common chemical potential. Fixed-mu exports then record both spin
 branches. Preparation metadata retains the original response ensemble. Parent files are copied, never linked or modified.
 
-The independent pure-DFT path executes dftPot and dftKS, reads the ordinary
+The independent path executes dftPot and dftKS, reads the ordinary
 stock LCORE charge, and reconstructs its eigenstates from the spherical
 potential. dftKS supplies H and O for each k point using its own radial
-quadrature. All files are created in the isolated workspace.
+quadrature. The electronic model selects dftRho (DFT) or dmft2 (eDMFT)
+for the valence state.
 
-For patched-WIEN and interacting response the configured lapw0_worker/lapw1_worker/lcore_worker
-must support the native response exports; dmft2 is the response-enabled worker.
-Stock executables without these exports fail validation. The native workers
+The WIEN2k reference path uses separate response-enabled executables for
+its field exports. The native workers
 are separate from ordinary production executables, and all their scratch
 outputs live under the new workspace. native_mpi distributes the two DMFT2
 passes. lapw1_mpi runs the unchanged serial WIEN worker in independent k-point
@@ -71,16 +71,19 @@ def prepare(config):
         required -= {"lapw0_worker", "lcore_worker"}
         allowed |= {"lapw0_worker", "lcore_worker"}
     field_backend = config.get("field_backend", "wien2k")
-    if field_backend not in ("wien2k", "edmft") or (field_backend == "edmft" and electronic_model != "dft"):
+    if field_backend not in ("wien2k", "edmft"):
         raise ValueError("invalid field backend for " + electronic_model)
     own_fields = field_backend == "edmft"
     allowed.update(("field_backend", "scalar_band_solver"))
     band_solver = config.get("scalar_band_solver", "dftKS" if own_fields or soc else "wien2k24")
-    if band_solver not in {"wien2k24", "dftKS"} or ((own_fields or soc) and band_solver != "dftKS"):
+    if band_solver not in {"wien2k24", "dftKS"} or (
+        (soc or (own_fields and electronic_model == "dft")) and band_solver != "dftKS"
+    ):
         raise ValueError(f"invalid scalar band solver for this preparation: {band_solver}")
     if own_fields:
-        required.remove("lapw0_worker")
-        required.add("field_library")
+        required.discard("lapw0_worker")
+        if electronic_model == "dft":
+            required.add("field_library")
         allowed.add("field_fft")
     if set(config) - allowed != required:
         raise ValueError("preparation config keys must be " + str(sorted(required)))
@@ -212,7 +215,7 @@ def prepare(config):
 
     for program in ([] if captured is not None else (["lcore"] if own_fields else ["lapw0", "lcore"])):
         run(program + "_definition", x, [program, "-f", case, "-d"])
-    if own_fields:
+    if own_fields and captured is None:
         fft = config.get("field_fft")
         if fft is not None and (len(fft)!=3 or any(type(n) is not int or n<1 for n in fft)):
             raise ValueError("invalid dftPot FFT shape")
@@ -277,7 +280,7 @@ def prepare(config):
             raise ValueError("ordinary SOC FOR did not export its spinor moments")
         for exported in captured.glob("response.*"):
             shutil.move(str(exported),work / exported.name)
-    elif own_fields:
+    elif electronic_model == "dft" and own_fields:
         complex_vectors = entries((work / "lapw1.def").read_text())[5].endswith(".in1c")
         run_field("dftRho", "dft_density.py", ["--case", case, "--output", case+".clmval",
                   "--fermi-record", case+".dftRho.json", "--library", config["field_library"],

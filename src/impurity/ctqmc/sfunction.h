@@ -163,7 +163,7 @@ protected:
   funProxy<T> *f;
   int N0, Nd0, N, Nd;
 public:
-  function2D() : memory(NULL), N0(0), Nd0(0), N(0), Nd(0) {};
+  function2D() : memory(NULL), data(NULL), f(NULL), N0(0), Nd0(0), N(0), Nd(0) {};
   function2D(int N_, int Nd_);
   ~function2D();
   void ReleaseMemory();
@@ -195,6 +195,16 @@ public:
   function2D& operator=(const T& u);
   function2D& operator*=(const T& x);
   void SetEqual(const function2D& m);
+  // Exchange complete owning matrices without reallocating or copying rows.
+  // Do not use this on function2DProxy views.
+  void Swap(function2D& other) noexcept {
+    std::swap(memory,other.memory);
+    std::swap(data,other.data);
+    std::swap(f,other.f);
+    std::swap(N0,other.N0); std::swap(Nd0,other.Nd0);
+    std::swap(N,other.N); std::swap(Nd,other.Nd);
+  }
+
   
   template <class functor>
   void Set(functor& functn);

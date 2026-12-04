@@ -1,11 +1,16 @@
-include ../../Makefile.in 
-#CC = g++-12
-#PYBIND = `python3 -m pybind11 --includes` -undefined dynamic_lookup
+include ../../Makefile.in
+.DEFAULT_GOAL := all
+include ../../python_extension.mk
 
-all : cakw.so
+CAKW = $(PY_BUILD)/cakw$(PY_SUFFIX)
+all: $(CAKW)
 
-cakw.so : cakw.cc
-	$(C++) $(PYBND) -O3 -fopenmp cakw.cc -o cakw.so
+$(CAKW): cakw.cc Makefile ../../Makefile.in ../../python_extension.mk | $(PY_BUILD)
+	$(C++) $(PYBIND_INCLUDES) $(PYBND) $(OPENMP) -O3 $< -o "$@"
 
-clean :
-	rm -f cakw.so
+install: all
+	mkdir -p "$(DESTDIR)"
+	install -m 755 "$(CAKW)" "$(DESTDIR)/"
+
+clean:
+	rm -rf build cakw*.so

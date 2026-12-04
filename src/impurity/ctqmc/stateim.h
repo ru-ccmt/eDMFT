@@ -130,7 +130,7 @@ inline void NState::Print(ostream& out) const
   }
 }
 
-inline Number NState::TraceProject(const NState& s){
+inline Number NState::TraceProject(const NState& s) const{
   if (s.istate!=istate) return 0.0;
   if (M.size_N()!=M.size_Nd()){cerr<<"Non quadratic state in TraceProject!"<<endl;}
   double sum=0;
@@ -138,7 +138,7 @@ inline Number NState::TraceProject(const NState& s){
   return Number(sum,exponent+s.exponent);
 }
 
-inline Number NState::Project_to_Pra(const NState& s, functionb<Number>& Proj){
+inline Number NState::Project_to_Pra(const NState& s, functionb<Number>& Proj) const{
   if (s.istate!=istate) {
     for (int i=0; i<M.size_N(); i++) Proj[i]=0;
     return 0.0;

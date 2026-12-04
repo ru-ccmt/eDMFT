@@ -78,8 +78,6 @@ def _potential_options(case, complex_case, options, strict):
     from dftPot.dftpot_geometry import unsupported_in0
     records = Path(case+'.in0').read_text().splitlines()
     reason = unsupported_in0(records)
-    if not strict and records and records[0].upper().split()[:1] == ['STR']:
-        reason = 'standalone WIEN2k potential-stress records'
     _, _, mode = _in2_mode(case, complex_case)
     flags = ['--wien-output', '.', '--scf', case+'.scf0', *_force_options(mode)]
     if options.field_fft:
@@ -131,7 +129,7 @@ def _parse_options(argv):
     parser.add_argument('--case')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--edmft', action='store_true')
-    group.add_argument('--wien2k', action='store_true')
+    group.add_argument('--w2k', '--wien2k', dest='w2k', action='store_true')
     parser.add_argument('--field-fft', nargs=3, type=int)
     parser.add_argument('--band-solver', choices=('dftKS', 'wien2k24'))
     # No short options are registered with argparse. Let WIEN2k interpret its
@@ -158,10 +156,10 @@ def _run_field(step, script, prepare_inputs, argv):
     strict = args.edmft or args.field_fft is not None or args.band_solver is not None
     if (step == 'lapw0' and args.band_solver) or (step == 'lapw2' and args.field_fft):
         raise ValueError('--field-fft is for lapw0 and --band-solver is for lapw2')
-    if args.wien2k and strict:
-        raise ValueError('eDMFT worker options cannot be used with --wien2k')
+    if args.w2k and strict:
+        raise ValueError('eDMFT worker options cannot be used with --w2k')
     if '--help' in native:
-        print(f'x_dmft.py {step} [-f CASE] [-c] [-p] [--edmft | --wien2k]\n'
+        print(f'x_dmft.py {step} [-f CASE] [-c] [-p] [--edmft | --w2k]\n'
               'Standard scalar SCF fields use eDMFT; WIEN2k handles native options.\n'
               'Use -h for native option help. --edmft requires the independent worker.\n'
               'lapw0 accepts --field-fft NX NY NZ; lapw2 accepts --band-solver dftKS|wien2k24.\n'
@@ -176,8 +174,8 @@ def _run_field(step, script, prepare_inputs, argv):
     reason = None
     mpi_file = Path('mpi_prefix.dat')
     parallel = '-p' in native or '-P' in native
-    if extras or args.wien2k:
-        reason = 'WIEN2k options '+shlex.join(extras) if extras else 'explicit --wien2k'
+    if extras or args.w2k:
+        reason = 'WIEN2k options '+shlex.join(extras) if extras else 'explicit --w2k'
     elif parallel and (not _nonempty(mpi_file) or _nonempty('.machines')):
         reason = 'WIEN2k parallel configuration'
     elif any(_nonempty(case+ext) for ext in ('.clmup', '.clmdn', '.incup', '.incdn')):
@@ -193,7 +191,7 @@ def _run_field(step, script, prepare_inputs, argv):
         command = [str(Path(os.environ['WIENROOT'])/'x'), step, *native]
         if case:
             command.extend(['-f', case])
-            if (not args.wien2k and not native_help and step == 'lapw2' and '-c' not in native
+            if (not args.w2k and not native_help and step == 'lapw2' and '-c' not in native
                     and not _nonempty(case+'.in2') and _nonempty(case+'.in2c')):
                 command.append('-c')
         print(f'{step}: WIEN2k ({reason})', flush=True)

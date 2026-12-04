@@ -3,7 +3,8 @@
 from numpy import *
 import os
 
-def scf(case, wopt, outfile='.scf'):
+def current_scf(case, wopt):
+    """Assemble one eDMFT iteration, including the mean of the two spin mappings."""
     def SearchScf(ist,KEY,dat):
         for i in range(ist,len(dat)):
             line=dat[i].strip()
@@ -209,17 +210,22 @@ def scf(case, wopt, outfile='.scf'):
             dat += '\n------- '+case+'.scf'+i+' --------\n'
             dat += open(case+'.scf'+i,'r').readlines()
 
+    return "".join(dat)
+
+
+def scf(case, wopt, outfile='.scf'):
     # Publish only after valence, density and fresh core parts are assembled.
     # The helper replaces their total and verifies the exact response snapshot.
     from stress_response_publish import response_rows, mark_published
-    current_iteration = ''.join(dat)
+    current_iteration = current_scf(case, wopt)
     correction = response_rows(case, current_iteration)
-    dat += correction
     with open(case+outfile, 'a') as fs:
-        fs.writelines(dat)
+        fs.write(current_iteration + correction)
     mark_published(case, correction, case+outfile, current_iteration=current_iteration)
 
 def scfm(fday, case, WIEN):
+    from stress_response_publish import finalize_mixer_stress
+    finalize_mixer_stress(case)
     dat=[]
     for i in ['m']:
         dat += '\n------- '+case+'.scf'+i+' --------\n'

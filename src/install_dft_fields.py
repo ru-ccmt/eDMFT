@@ -48,6 +48,8 @@ def install(source, destination):
             package = stage / name
             package.mkdir()
             (package / "__init__.py").write_text(f'"""eDMFT {name} algorithms."""\n')
+            if name == "dftPot":
+                shutil.copy2(source / name / "lebedev_rules.npz", package)
             for src in files:
                 shutil.copy2(src, package / src.name)
                 if src.name == "__init__.py":

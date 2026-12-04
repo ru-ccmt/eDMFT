@@ -1,10 +1,9 @@
 #!/usr/bin/env python
 # @Copyright 2007 Kristjan Haule
-from scipy import *
+from numpy import arctan, array, exp, hstack, pi, sqrt, tan, zeros
 from scipy import integrate, interpolate
 import brd
 import time
-from numba import njit
 
 def MakeTanMesh(N, tanc, tanw, b0, b1):
     if not(b0<b1): print("Relation must hold: b0<b1!")
@@ -30,8 +29,8 @@ def Broad(width, kwidth, om, fw):
             x3 = om[im]-eps
             tw = (2*w**2)
             gs = exp(-x3**2/tw)/(sqrt(2*pi)*w)
-            norm = integrate.trapz(gs,x=x3)
-            yn = integrate.trapz(fwi(eps) * gs, x=eps)/abs(norm)
+            norm = integrate.trapezoid(gs,x=x3)
+            yn = integrate.trapezoid(fwi(eps) * gs, x=eps)/abs(norm)
         else:
             yn = fw[im]
         fwn[im] = yn

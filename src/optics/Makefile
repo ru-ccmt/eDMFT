@@ -11,6 +11,8 @@ $(EXEC): $(OBJS)
 	$(PF90) $(FFLAGS) $(debug) -o $(EXEC) $(OBJS) $(WLDFLAGS) $(WLIBS)
 
 
+optmain.o: mod_mpi.o
+
 clean :
 	rm -f $(OBJS) $(EXEC) *.mod mod_mpi.f90
 

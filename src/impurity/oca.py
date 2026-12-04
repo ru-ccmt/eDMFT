@@ -2,6 +2,7 @@
 # @Copyright 2007 Kristjan Haule
 # 
 import sys, re, os, glob, shutil, types
+import shlex
 from numpy import *
 from utils import DmftEnvironment
 
@@ -185,7 +186,7 @@ class IMP_OCA(object):
                 atom_arg = self.atom_arg + ' \"Eimp='+str(Eimps)+'\" \"n='+str(self.spr['n'])+'\" \"Ncentral='+str(self.spr['Ncentral'])+'\" \"qOCA='+str(self.spr['qOCA'])+'\"'+' \"para='+str(self.spr['para'])+'\"'
 
                 print('atom_arg=', atom_arg, file=self.fh_info)
-                cmd = 'cd '+ self.dir + '; ' + self.atom_exe +' ' +atom_arg+' > nohup.out 2>&1'
+                cmd = 'cd '+ self.dir + '; ' + shlex.join([sys.executable, self.atom_exe]) +' ' +atom_arg+' > nohup.out 2>&1'
                 print('command: ', cmd, file=self.fh_info)
                 
                 # runs ED for the atom

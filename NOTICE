@@ -20,3 +20,8 @@ Kristjan Haule. Exact double counting in combining the dynamical mean field theo
 
 More general citation for DFT+DMFT:
 G. Kotliar, S. Y. Savrasov, K. Haule, V. S. Oudovenko, O. Parcollet, and C. A. Marianetti. Electronic structure calculations with dynamical mean-field theory. Rev. Mod. Phys., 78:865–951, 2006. URL http://link.aps.org/doi/10.1103/RevModPhys.78.865.
+
+Lebedev-Laikov quadrature tables bundled with dftPot
+
+V. I. Lebedev and D. N. Laikov, Doklady Mathematics 59, 477-481 (1999).
+The tables were obtained from scipy.integrate.lebedev_rule.

@@ -43,6 +43,7 @@ FIXED_INPUT_STRESS = {"STR", "STRF"}
 ALIASES = {"STRT": "STR", "STRFT": "STRF", "FORT": "FOR", "PRES": "TOT"}
 SOLVER_KEYS = {
     "backend",
+    "field_backend",
     "physical_policy",
     "stress_ensemble",
     "lapw0_worker",
@@ -353,6 +354,55 @@ def soc_operator_scope(case, files):
     return "the central scalar output does not identify dftKS"
 
 
+def analytic_workers(case, req, root, wi, solver, spinor, direct_soc):
+    """Replay the potential and scalar-band conventions selected for this measurement."""
+    from dft_field_steps import _band_inputs
+
+    native_steps = req.get("w2k_steps", ())
+    # User-provided reference workers predate the backend option.
+    reference_fields = "lapw0" in native_steps or "lapw0_worker" in solver or "lcore_worker" in solver
+    field = solver.get("field_backend", "wien2k" if reference_fields else "edmft")
+    if "lapw0" in native_steps:
+        field = "wien2k"
+    if field not in {"edmft", "wien2k"}:
+        raise ValueError("solver.field_backend must be edmft or wien2k")
+    if field == "edmft" and "lapw0_worker" in solver:
+        raise ValueError("solver.lapw0_worker requires field_backend=wien2k")
+    complex_bands = entries(Path("lapw1.def").read_text())[5].endswith(".in1c")
+    bands, reason = _band_inputs(case, complex_bands, None)
+    if reason:
+        raise ValueError(f"cannot identify the parent scalar bands: {reason}")
+    if spinor and bands != "dftKS":
+        raise ValueError("analytic spinor response requires scalar bands from dftKS")
+    if bands != "dftKS" and field == "edmft" and "lapw1" not in native_steps and "lapw1_worker" not in solver:
+        raise ValueError("lapw1.def uses WIEN2k bands. Run x_dmft.py lapw1 for internal bands "
+                         "or select --w2k for the patched reference calculation.")
+    band = "lapw1c" if complex_bands else "lapw1"
+    paths = {"lapw1_worker": Path(root) / (band if bands == "dftKS" else band + "_response"),
+             "library": Path(root) / "liblapw_response.so"}
+    if spinor:
+        paths["lapwso_worker"] = Path(root) / "lapwso"
+    solver = dict(solver, field_backend=field, scalar_band_solver=bands)
+    if not direct_soc:
+        if field == "wien2k":
+            paths.update(lapw0_worker=Path(root) / "lapw0_response", lcore_worker=Path(root) / "lcore_response")
+        else:
+            paths["lcore_worker"] = wi / "lcore"
+            scf0 = Path(case + ".scf0")
+            text = scf0.read_text() if scf0.is_file() else ""
+            grid = re.search(r"^:DFTPOT: FFT (\d+) (\d+) (\d+)$", text, re.M)
+            if not grid:
+                raise ValueError(f"{scf0} has no dftPot FFT grid. Run x_dmft.py lapw0 and lapw1 "
+                                 "for internal fields or select --w2k for the reference calculation.")
+            solver["field_fft"] = list(map(int, grid.groups()))
+    for key, default in paths.items():
+        path = Path(solver.get(key, default)).expanduser().resolve()
+        if not path.is_file() or (key != "library" and not os.access(path, os.X_OK)):
+            raise ValueError(f"missing analytic response worker: {path}")
+        solver[key] = str(path)
+    return solver
+
+
 def preflight(case, req, root, mpi):
     """Reject unsupported physics before starting an expensive response."""
     import numpy as np
@@ -525,7 +575,10 @@ def preflight(case, req, root, mpi):
     from response_mpi import resolve_launches
     launch, native_launch = resolve_launches(mpi, solver, analytic=backend == "analytic")
     direct_soc = req["mode"] == "FOR" and soc_analytic
-    for p in ([exe] if direct_soc else [wi / "x", wi / "lapw1", wi / "lapw1c", exe]):
+    executables = [exe] if direct_soc else [wi / "x", exe]
+    if backend != "analytic":
+        executables.extend([wi / "lapw1", wi / "lapw1c"])
+    for p in executables:
         if not p.is_file() or not os.access(p, os.X_OK):
             raise ValueError(f"missing executable: {p}")
     for name in [case + ".clmsum", "EF.dat", "projectorw.dat"]:
@@ -576,40 +629,9 @@ def preflight(case, req, root, mpi):
 
         if not pressure:
             invariant_strains(s)
-        names = {
-            "lapw0_worker": "lapw0_response",
-            "lcore_worker": "lcore_response",
-            "lapw1_worker": (
-                "lapw1c_response" if req["files"][5].endswith("c") else "lapw1_response"
-            ),
-            "library": "liblapw_response.so",
-        }
-        if req["mode"] in FIXED_INPUT_STRESS and not spinor:
-            from dft_field_steps import _band_inputs
-            complex_bands = entries(Path("lapw1.def").read_text())[5].endswith(".in1c")
-            band_solver, reason = _band_inputs(case, complex_bands, None)
-            if reason:
-                raise ValueError(f"cannot select the scalar stress derivative: {reason}")
-            binary = "lapw1c" if complex_bands else "lapw1"
-            names["lapw1_worker"] = binary if band_solver == "dftKS" else binary + "_response"
-            solver = dict(solver, scalar_band_solver=band_solver)
-        if direct_soc:
-            # The native force already supplied its potential and electronic
-            # moments. Neither potential nor core response is used here.
-            del names["lapw0_worker"], names["lcore_worker"]
-        if soc_analytic:
-            names["lapw1_worker"] = scalar_worker
-            names["lapwso_worker"] = "lapwso"
-        solver = dict(solver)
+        solver = analytic_workers(case, req, root, wi, solver, spinor, direct_soc)
         if force_requested:
             solver["force_source"] = force_source
-        for key, name in names.items():
-            path = Path(solver.get(key, str(Path(root) / name))).expanduser().resolve()
-            if not path.is_file() or (
-                key != "library" and not os.access(path, os.X_OK)
-            ):
-                raise ValueError(f"missing analytic response worker: {path}")
-            solver[key] = str(path)
     return solver | {
         "backend": backend,
         "physical_policy": policy.record(),
@@ -639,6 +661,8 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
         print("RESPONSE ..... WARNING:", warning, file=output, flush=True)
         progress(journal, "WARNING: " + warning)
     if solver.get("backend") == "analytic":
+        progress(journal, f"Response inputs: {solver['field_backend']} fields, "
+                          f"{solver['scalar_band_solver']} bands, dmft2 valence")
         for label, key in [("Python", "mpi"), ("native", "native_mpi")]:
             command = solver.get(key, [])
             print("RESPONSE ..... " + label + " MPI: " +
@@ -709,7 +733,7 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
         str(Path(root) / "dmft2"): sha256(Path(root) / "dmft2"),
         solver["dmft2"]: sha256(solver["dmft2"]),
     }
-    for name in ([] if direct_soc else ["lapw0", "lapw1", "lapw1c", "lcore"]):
+    for name in (["lapw0", "lapw1", "lapw1c", "lcore"] if solver["backend"] != "analytic" else []):
         p = Path(solver["wien_root"]) / name
         if p.is_file():
             identities[str(p)] = sha256(p)
@@ -742,6 +766,7 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
         "lapw_total_stress_driver",
         "lapw_total_stress",
         "lapw_klein_functional",
+        "dftPot.dft_potential", "dftPot.dftpot_geometry",
         "dftPot.lapw_density_functional",
         "lapw_energy_response",
         "lapw_radial_energy_policy",
@@ -818,6 +843,9 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
         central_dir = Path(captured_soc).resolve() / "central" if captured_soc else work / "central"
         cfg = {
             "case": case,
+            "electronic_model": "dmft",
+            "field_backend": solver["field_backend"],
+            "scalar_band_solver": solver["scalar_band_solver"],
             "physical_policy": solver["physical_policy"],
             "fermif": str(Path(root)/"fermif"),
             "reference": str(snapshot),
@@ -832,8 +860,8 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             "dmft2_definition": str(snapshot / "dmft2.def"),
             **{k: solver[k] for k in ("lapw0_worker", "lapw1_worker", "lcore_worker") if k in solver},
         }
-        if fixed_input and not spinor:
-            cfg["scalar_band_solver"] = solver["scalar_band_solver"]
+        if "field_fft" in solver:
+            cfg["field_fft"] = solver["field_fft"]
         if solver["physical_policy"]["magnetic"]:
             cfg["dmft2dn_definition"] = str(snapshot/"dmft2dn.def")
         if req["mode"] in {"STR", "STRF", "STRT", "STRFT", "PRES"}:
@@ -1024,6 +1052,7 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
         }
         return {
             "backend": "analytic",
+            "field_backend": solver["field_backend"],
             "reference_id": ref,
             "workspace": str(work),
             "report": str(path),
@@ -1095,6 +1124,7 @@ def execute(
     final_force=False,
     config_path=None,
     disabled=False,
+    w2k_steps=(),
     output=None,
 ):
     """Run the native measurement and any enabled force or stress terms.
@@ -1108,6 +1138,7 @@ def execute(
     output = output or sys.stdout
     scheduled = final_force if phase == "final" else False
     req = request(case, definition, config_path, disabled, final_force=scheduled)
+    req["w2k_steps"] = w2k_steps
     is_charge = charge_mode(req["files"][2]) == "c"
     # FOR includes the explicit SOC operator on its actual charge pass.
     # The screened charge adjoint remains final-only. A private TOT -> FOR

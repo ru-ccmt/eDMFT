@@ -36,14 +36,12 @@ class Pybind11(framework.Framework):
         self.dmft     = dmft
         self.dmft.verbose = 1
         
-        #if self.config.pybind11 == "" or self.config.pybind11 is None:  # just trying default:
-            #self.config.pybind11='`python -m pybind11 --includes` -shared -std=c++11 -fPIC'
-        from sysconfig import get_paths
-        DIR = os.path.abspath(os.path.dirname(__file__))
-        include_dir = os.path.normpath(os.path.join(DIR, "../src/includes"))
-        extra_config = '-I'+include_dir             # pybind11 includes
-        extra_config+= ' -I'+get_paths()['include'] # python includes
-        extra_config+= ' -shared -std=c++11 -fPIC '
+        import pybind11
+        import shlex
+        import sysconfig
+        extra_config = ('-I' + shlex.quote(pybind11.get_include()) +
+                        ' -I' + shlex.quote(sysconfig.get_path("include")) +
+                        ' -shared -std=c++11 -fPIC ')
         if self.config.pybind11 is not None:
             self.config.pybind11 = extra_config+self.config.pybind11
         else:
@@ -78,7 +76,7 @@ class Pybind11(framework.Framework):
         void st(py::array_t<double>& data, const std::vector<int>& ext)
         {
           auto dat = data.mutable_unchecked<2>();
-          int i0 = ext[0], i1=ext[1];
+          dat(ext.at(0), ext.at(1)) = 7.0;
         }
         
         PYBIND11_MODULE(simple,m){
@@ -108,9 +106,11 @@ class Pybind11(framework.Framework):
                 return -1   
                 #sys.exit()
         print(" cmpile yes; ", end='')
-        comm = 'python -c "import simple;"'
+        comm = [sys.executable, "-c", "import simple, numpy as np; "
+                "a=np.zeros((2, 2)); simple.simple(a, [0, 1]); "
+                "np.testing.assert_array_equal(a, [[0, 7], [0, 0]])"]
         #(output, error, retz) = shellcmd(comm)
-        retz=subprocess.call(comm,shell=True,stdout=sys.stdout,stderr=sys.stderr)
+        retz=subprocess.call(comm,stdout=sys.stdout,stderr=sys.stderr)
         if(retz != 0):
             if self.dmft.verbose:
                 print('\n\npybind11: provided pybind11 cannot be used! aborting...')

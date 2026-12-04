@@ -2,11 +2,11 @@
 # @Copyright 2007 Kristjan Haule
 # 
 import sys, re, os, glob, shutil, types
+import shlex
 from numpy import *
 from scipy import interpolate
 from utils import DmftEnvironment
 from cmpEimp2 import GiveImpFunctional, ReadBoldCix, BoldAtomicEnergy
-import brod  # should be replaced by system call
 import subprocess
 import dmft_DC
 import builtins
@@ -352,7 +352,7 @@ class IMP_CTQMC:
                     
                     print('atom_d.py arguments=', atom_arg, file=self.fh_info)
                     # runs ED for the atom
-                    cmd = 'cd '+ self.dir + '; ' + self.atom_exe +' ' +atom_arg+' > nohup.out 2>&1'
+                    cmd = 'cd '+ self.dir + '; ' + shlex.join([sys.executable, self.atom_exe]) +' ' +atom_arg+' > nohup.out 2>&1'
                     print('.... running ..', cmd, file=self.fh_info)
                     ret = subprocess.call(cmd,shell=True,stdout=self.fh_info,stderr=self.fh_info)
                     print('ret=', ret, file=self.fh_info)
@@ -729,13 +729,13 @@ class IMP_CTQMC:
         print('atom_arg=', atom_arg, file=self.fh_info)
         print(atom_arg)
         # runs ED for single site DMFT
-        cmd = 'cd '+ self.dir + '; ' + self.atom_exe +' ' +atom_arg+' >> nohup.out 2>&1'
+        cmd = 'cd '+ self.dir + '; ' + shlex.join([sys.executable, self.atom_exe]) +' ' +atom_arg+' >> nohup.out 2>&1'
         print('.... running ..', cmd, file=self.fh_info)
         print('.... running ..', cmd)
         ret = subprocess.call(cmd,shell=True,stdout=self.fh_info,stderr=self.fh_info)
         # runs link.py to compute cix file for 2-site cluster
         link_arg=' -U '+str(params['Ud'][0])+' -E "'+str(Eimps)+'"'
-        cmd = 'cd '+ self.dir + '; ' + self.env.ROOT + '/link.py' +' ' +link_arg+' >> nohup.out 2>&1'
+        cmd = 'cd '+ self.dir + '; ' + shlex.join([sys.executable, os.path.join(self.env.ROOT, 'link.py')]) +' ' +link_arg+' >> nohup.out 2>&1'
         print('.... running ..', cmd, file=self.fh_info)
         print('.... running ..', cmd)
         ret = subprocess.call(cmd,shell=True,stdout=self.fh_info,stderr=self.fh_info)
@@ -870,9 +870,6 @@ class IMP_CTQMC:
         savetxt(self.dir+'S1.dat', vstack((om,  Sigo.real,  Sigo.imag )).T )
         savetxt(self.dir+'S2.dat', vstack((om1, Sigma.real, Sigma.imag)).T )
 
-        #for ib in range(len(Sigma)):
-        #    Sigma[ib] = brod.Broad(wbroad, kbroad, om1, Sigma[ib])
-        #savetxt(self.dir+'S3.dat', vstack( (om1, Sigma.real, Sigma.imag ) ).T )
         if kbroad>0.0 or wbroad>0.0:
             bexe = self.env.ROOT + '/broad'
             broad_cmd = 'cd '+self.dir+'; '+bexe+' -w '+str(wbroad)+' -k '+str(kbroad)+' S2.dat  > S3.dat'

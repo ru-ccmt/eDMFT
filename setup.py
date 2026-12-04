@@ -55,48 +55,45 @@ def main(argv):
   fp.write(cmd)
   fp.close()
 
-  try:
-    py_ver = sys.version_info
-    print(("\nDetected Python version %s" % ".".join(["%s" % i for i in py_ver])))
-    if py_ver < (3, 0) or py_ver >= (4, 0):
-        print("Python version 3.0+ required. Download and install the necessary "
-              "python version from http://www.python.org/download/.")
-        sys.exit(-1)
-  except:
-    print("\n Python version 3.0+ required. Download and install the necessary "
-          "python version from http://www.python.org/download/.")
-    sys.exit(-1)
+  if not (3, 9) <= sys.version_info < (4,):
+    sys.exit(f"eDMFT requires Python 3.9 or later in the 3.x series. Found {sys.version}.")
 
-  try:
-    import numpy
-    #from numpy.distutils.misc_util import get_numpy_include_dirs
-    print(("Detected numpy  version {}".format(numpy.__version__)))
-  except ImportError:
-    print("numpy.distutils.misc_util cannot be imported. Please install ...")
-    #subprocess.call(["pip", "install", "-q", "numpy>=1.8.0"])
-    #from numpy.distutils.misc_util import get_numpy_include_dirs
+  # These packages are required by the existing build. Report the interpreter
+  # so dependencies get installed into the same environment as the wrappers.
+  from importlib import import_module
+  from shlex import quote
+  for dependency in ("numpy", "scipy", "pybind11"):
+    try:
+      module = import_module(dependency)
+    except ImportError as exc:
+      sys.exit(f"Setup requires {dependency} for {sys.executable}: {exc}\n"
+               f"Install it in this environment (for example, "
+               f"{quote(sys.executable)} -m pip install {dependency}) and repeat setup.")
+    print(f"Detected {dependency} version {module.__version__}")
 
-
-  try:
-    import scipy
-    #from numpy.distutils.misc_util import get_numpy_include_dirs
-    print(("Detected scipy  version {}".format(scipy.__version__)))
-  except ImportError:
-    print("scipy module cannot be imported. Please install ...")
-    subprocess.call(["pip", "install", "-q", "scipy>=0.14.0"])
-    #from numpy.distutils.misc_util import get_numpy_include_dirs
-
-  try:
-    import pybind11
-    #from numpy.distutils.misc_util import get_numpy_include_dirs
-    print(("Detected pybind11  version {}".format(pybind11.__version__)))
-  except ImportError:
-    print("pybind11 module cannot be imported. Please install pybind11...")
-    subprocess.call(["pip", "install", "pybind11"])
-    #from numpy.distutils.misc_util import get_numpy_include_dirs
-
-
-  #print("\n")
+  import shutil
+  import numpy
+  import pybind11
+  if int(numpy.__version__.split(".")[0]) >= 2 and pybind11.version_info < (2, 12):
+    sys.exit(f"NumPy 2 builds require pybind11 >= 2.12 in {sys.executable}")
+  if int(numpy.__version__.split(".")[0]) >= 2 or sys.version_info >= (3, 12):
+    missing = []
+    try:
+      version = subprocess.check_output(["meson", "--version"], text=True,
+                                        stderr=subprocess.STDOUT).strip()
+      meson_ok = numpy.lib.NumpyVersion(version) >= "1.1.0"
+    except (OSError, subprocess.CalledProcessError, ValueError):
+      meson_ok = False
+    if not meson_ok:
+      missing.append("meson>=1.1")
+    if not shutil.which("ninja"):
+      missing.append("ninja")
+    if missing:
+      packages = " ".join(quote(package) for package in missing)
+      sys.exit(f"This F2PY build needs {', '.join(missing)} on PATH. "
+               f"Load the corresponding site tools or run:\n"
+               f"  {quote(sys.executable)} -m pip install {packages}\n"
+               f"Then make sure the tools are on PATH and rerun setup.")
 
   config = configure.Config((VERSION_MAJOR, VERSION_MINOR, VERSION_MICRO))
   dmft_install = Dmft_install(argv, config)

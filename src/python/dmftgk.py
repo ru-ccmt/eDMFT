@@ -10,7 +10,6 @@ from mpi4py import MPI
 import time
 comm = MPI.COMM_WORLD
 
-import pylab as plt
 
 Ry2eV = 13.60569193
 

@@ -8,6 +8,7 @@ from stress_response_publish import (
     response_rows,
     mixer_accumulator,
     mark_published,
+    finalize_mixer_stress,
 )
 
 
@@ -58,6 +59,48 @@ class PublicationTests(unittest.TestCase):
                 sigma,
                 reference_id="x",
             )
+
+    def test_internal_replaces_stock_total_when_relativistic_core_tensor_is_absent(self):
+        ledger = "\n".join(line for line in fixture().splitlines() if "CORE" not in line)
+        ledger += "\n        1.ATOM      Fe                    4 CORE STATES\n"
+        sigma = np.diag([-.001, .002, .003])
+        rows = replacement_rows(ledger, sigma, reference_id="stock", stock=True)
+        np.testing.assert_allclose(mixer_accumulator(ledger + rows, stock=True), sigma, atol=1e-12)
+        with self.assertRaisesRegex(ValueError, "complete DENS"):
+            replacement_rows(ledger + ":STR_CORE001: 0 0 0\n", sigma, reference_id="stock", stock=True)
+        with self.assertRaisesRegex(ValueError, "complete DENS"):
+            replacement_rows(ledger.split("1.ATOM")[0], sigma, reference_id="stock", stock=True)
+
+    def test_internal_checks_the_measured_mixer_result_before_normalizing_its_sign(self):
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            sigma = np.diag([-.002, .001, -.003])
+            report = d / "report.json"
+            report.write_text(json.dumps(dict(stress_Ry_Bohr3=sigma.tolist())))
+            scf, scfm = d/"sample.scf", d/"sample.scfm"
+            scf.write_text("current iteration")
+            status = dict(field_backend="edmft", status="complete", stress_applied=True,
+                          published_scf=str(scf.resolve()), published_scf_size=scf.stat().st_size,
+                          report=str(report), report_sha256=hashlib.sha256(report.read_bytes()).hexdigest())
+            (d/"sample.stress_response.status.json").write_text(json.dumps(status))
+            for sign in (1, -1, 2):
+                text = ":DIS  : 0.00001\n"
+                for tag in ("RY", "GPa"):
+                    for i, row in enumerate(sign*sigma, 1):
+                        text += f":STRESS_{tag}{i:03d}:" + "".join(f"{v:20.10f}" for v in row) + "\n"
+                scfm.write_text(text + ":PRESSURE: 0.00 GPa total\n")
+                if sign == 2:
+                    with self.assertRaisesRegex(ValueError, "disagrees"):
+                        finalize_mixer_stress("sample", d)
+                    continue
+                finalize_mixer_stress("sample", d)
+                lines = scfm.read_text().splitlines()
+                actual = [list(map(float, line.split()[1:])) for line in lines if ":STRESS_RY" in line]
+                np.testing.assert_allclose(actual, sigma, atol=1e-10)
+                self.assertEqual(sum(line.startswith(":PRESSURE:") for line in lines), 1)
+            scf.write_text("different iteration")
+            with self.assertRaisesRegex(ValueError, "just-assembled"):
+                finalize_mixer_stress("sample", d)
 
     def test_snapshot_and_report_must_match_then_publication_is_recorded(self):
         with tempfile.TemporaryDirectory() as folder:

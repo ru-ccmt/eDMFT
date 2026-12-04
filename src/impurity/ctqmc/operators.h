@@ -28,7 +28,7 @@ public:
   pair<int,int> Try_Add_Cd_C(int fls, double t_start, int fle, double t_end);
   
   void Remove_C_Cd(int ipe, int ips);
-  bool Try_Remove_C_Cd_(int fle, int ie, int fls, int is, int& ipe, int& ips, const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right, int istep);
+  bool Try_Remove_C_Cd_(int fle, int ie, int fls, int is, int& ipe, int& ips, const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right, int istep, int known_ipe=-1, int known_ips=-1);
   void Try_Remove_C_Cd(int ipe, int ips);
   
   void Move(int ip_old, int ip_new);
@@ -51,6 +51,8 @@ public:
   int tr_typ(int i) const {return type[tr_index[i]];}
   int size() const {return index.size()-Empty.size();}
   bool full() const {return Empty.size()<=6;}
+  // TryAdd_basic reserves a new entry and a copied neighbor per operator.
+  bool full_for_trial(int added_operators) const {return Empty.size()<2*added_operators;}
   int max_size() const {return index.size();}
   int mini(){return mini_;}
   int maxi(){return maxi_;}
@@ -70,10 +72,38 @@ public:
   int FindIndex(int opera, double tc, int lo, int istep) const;
   int FindIndexSlow(int opera, double tc) const;
   int FindExactTime(double tc, int lo) const;
+  int UpperTime(double t,int lo=0) const {
+    int hi=size();
+    while(lo<hi){int mid=lo+(hi-lo)/2;if(time[index[mid]]<=t)lo=mid+1;else hi=mid;}
+    return lo;
+  }
+
+  // A prefix known to annihilate a sector cannot contribute to a trial
+  // whose earliest edit is after that prefix. Preserve the sector order.
+  void InvalidatePrefixCandidates() { prefix_candidates_valid=false; }
+  const vector<int>& PrefixCandidates(int prefix, const function2D<NState>& left) {
+    if (!prefix_candidates_valid) {
+      for (auto& bucket: prefix_candidates) bucket.clear();
+      const int lengths[4]={1,4,16,64};
+      for (int i=0;i<cluster.size();++i) {
+        prefix_candidates[0].push_back(i);
+        for (int b=0;b<4;++b) {
+          int n=lengths[b];
+          if (left[i].size()>=n && left[i][n-1].istate!=0)
+            prefix_candidates[b+1].push_back(i);
+        }
+      }
+      prefix_candidates_valid=true;
+    }
+    int b=prefix>=64?4:prefix>=16?3:prefix>=4?2:prefix>=1?1:0;
+    return prefix_candidates[b];
+  }
   void Resize(int newNmax);
   void ReleaseSomeTempMemory();
 private:
   vector<unsigned char> used_after_move;
+  vector<int> prefix_candidates[5];
+  bool prefix_candidates_valid=false;
   void ChangeEntry(int isort, double time_, int type_, double dt, int new_place, function1D<int>& x_index, const IntervalIndex& p_ifl_);
   void Add(int op, double t, int& is, int& count, const IntervalIndex& iflx);
   int Remove(int to_remove);
@@ -303,10 +333,8 @@ inline bool NOperators::Try_Add_Cd_C_(int fls, double& t_start, int fle, double&
     op0 = 2*fle+1;
   }
   int nsize = size();
-  int i0=0;
-  while (i0<nsize && time[index[i0]]<=t0) i0++;
-  int i1=i0;
-  while (i1<nsize && time[index[i1]]<=t1) i1++;
+  int i0=UpperTime(t0);
+  int i1=UpperTime(t1,i0);
 
   if (i0>0 && time[index[i0-1]]==t0){
     // Happens very rearly that the new time is equal an old time. But it needs to be avoided
@@ -320,8 +348,8 @@ inline bool NOperators::Try_Add_Cd_C_(int fls, double& t_start, int fle, double&
     else t_start += common::smallest_dt;
     //    clog<<"Found a case of equal times!"<<endl;
   }
-  bool succn;
-  for (int i=0; i<cluster.size(); i++){
+  bool succn=false;
+  for (int i: PrefixCandidates(i0,state_evolution_left)){
     int st0 = cluster.praState(i);
     succn = true;
     int stn=st0;
@@ -374,13 +402,13 @@ inline void NOperators::Remove_C_Cd(int ipe, int ips)
   time_order_sign = 1-2*((count1+count2)%2);
 }
 
-inline bool NOperators::Try_Remove_C_Cd_(int fle, int ie, int fls, int is, int& ipe, int& ips, const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right, int istep)
+inline bool NOperators::Try_Remove_C_Cd_(int fle, int ie, int fls, int is, int& ipe, int& ips, const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right, int istep, int known_ipe, int known_ips)
 {// Only trial step // migh succeed or might not. This step should not modify the status of the system
   // This is very optimized routine which is called at every trial move when removing a kink.
   // With simple lookups in the table tries to determin if the matrix element is zero or not.
    
-  ipe = FindSuccessive(2*fle+1, ie);
-  ips = FindSuccessive(2*fls,   is);
+  ipe = known_ipe>=0 ? known_ipe:FindSuccessive(2*fle+1,ie);
+  ips = known_ips>=0 ? known_ips:FindSuccessive(2*fls,is);
   int i0, i1;
   if (ips<ipe){
     i0 = ips;
@@ -390,10 +418,10 @@ inline bool NOperators::Try_Remove_C_Cd_(int fle, int ie, int fls, int is, int& 
     i0 = ipe;
   }
   int nsize = size();
-  bool succn = true;
+  bool succn = false;
   int st0;
 
-  for (int i=0; i<cluster.size(); i++){
+  for (int i: PrefixCandidates(i0,state_evolution_left)){
     st0 = cluster.praState(i);
     succn=true;
     int stn=st0;
@@ -463,8 +491,7 @@ inline bool NOperators::Try_Move_(int opera, double t_old, int i_old, double& t_
   if (time[index[ip_old]]!=t_old) cerr<<"TryMove_basic failed, did not find the right time "<<t_old<<" "<<time[index[ip_old]]<<endl;
   
   int nsize = size();
-  int in=0;
-  while (in<nsize && time[index[in]]<=t_new) in++;
+  int in=UpperTime(t_new);
 
   if (in>0 && time[index[in-1]]==t_new){// Change March 2013
     // Happens very rearly that the new time is equal an old time. But it needs to be avoided
@@ -472,9 +499,9 @@ inline bool NOperators::Try_Move_(int opera, double t_old, int i_old, double& t_
     t_new += common::smallest_dt;
   }
 
-  bool succn;
+  bool succn=false;
   if (t_new>t_old){
-    for (int i=0; i<cluster.size(); i++){
+    for (int i: PrefixCandidates(ip_old,state_evolution_left)){
       int st0 = cluster.praState(i);
       succn = true;
       int stn=st0;
@@ -497,7 +524,7 @@ inline bool NOperators::Try_Move_(int opera, double t_old, int i_old, double& t_
     loops_out1:;
     }
   }else{
-    for (int i=0; i<cluster.size(); i++){
+    for (int i: PrefixCandidates(in,state_evolution_left)){
       int st0 = cluster.praState(i);
       succn = true;
       int stn=st0;

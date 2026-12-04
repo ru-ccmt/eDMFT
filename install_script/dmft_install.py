@@ -57,6 +57,7 @@ class Dmft_install(framework.Framework):
 #===========================================================================
 # Please set environment variable WIEN_DMFT_ROOT (in ~/.bashrc) to the same path as DESTDIR in this Makefile
 DESTDIR = """+self.config.prefix+"""
+PYTHON = """+sys.executable+"""
 #------------- SERIAL VERSION ----------------------------------------------
 F90 = """+self.config.fc+"""
 F77 = """+self.config.fc+"""
@@ -92,10 +93,20 @@ LLIBS = $(LALIB)
 PLIBS = $(LLIBS) $(GSLLIB)
 
 #
-CMP = f2py """+self.config.f2pyflag+"""  # fortran to python converter
+F2PY_FLAGS = """+self.config.f2pyflag+"""
+CMP = "$(PYTHON)" -m numpy.f2py $(F2PY_FLAGS)
 CMPLIBS  = """+self.config.f2pylib+""" """+self.config.f2pylapack+"""
 CMPLIBS2 = --f90flags=' $(OPENMP) ' $(CMPLIBS)
 #
+# Modern F2PY invokes Meson in a temporary directory. Pass native compiler
+# and linker options through its environment rather than distutils switches.
+ifeq ($(shell "$(PYTHON)" -c "import sys,numpy; print(int(int(numpy.__version__.split('.')[0]) >= 2 or sys.version_info >= (3,12)))"),1)
+F2PY_FLAGS =
+CMP = FC="$(F90)" CC="$(CC)" LDFLAGS="$(LDFLAGS) $(LALIB)" "$(PYTHON)" -m numpy.f2py --backend meson
+F2PY_LAPACK =
+CMPLIBS =
+CMPLIBS2 = --f90flags="$(OPENMP)"
+endif
 PYBND = """+self.config.pybind11+"""
 #============================================================================
 """
@@ -136,7 +147,7 @@ PYBND = """+self.config.pybind11+"""
             print('\n\nDMFT: error building DMFT')
             #print 'stderr:\n','*'*50,'\n',error,'\n','*'*50
             #writefile(os.path.join(savecwd,'log/dmft.log'), output+error)
-            sys.exit()
+            sys.exit(retz)
 
         #liblog = os.path.join(savecwd,'log/dmft.log')
         #writefile(liblog, output+error)
@@ -161,7 +172,7 @@ PYBND = """+self.config.pybind11+"""
            print('... You might type make in directory src, to retry the compilation')
            #print 'stderr:\n','*'*50,'\n',error,'\n','*'*50
            #writefile(liblog, output+error)
-           sys.exit()
+           sys.exit(retz)
 
 
 

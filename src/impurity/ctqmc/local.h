@@ -338,13 +338,12 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
     if (op_i>0 && (state_evolution_left[ist].size()<op_i || state_evolution_left[ist][op_i-1].empty())) continue;// this product matrix element is zero
     int ip = op_i;
     
-    if (ip==0) nstate = praStates[ist];// we need to start from scratch because op_i iz zero
-    else nstate = state_evolution_left[ist][ip-1];// we start from the previous operator and update from there on
-    if (nstate.empty()) continue;
+    const NState* current = ip==0 ? &praStates[ist] : &state_evolution_left[ist][ip-1];
+    if (current->empty()) continue;
       
     bool empty=false;
     for (; ip<Operators.size(); ip++){        // go over the rest of the operators
-      mstate.Evolve(nstate, cluster, Operators.exp_(ip)); // state evolution due to local Hamiltonian (is diagonal)
+      mstate.Evolve(*current, cluster, Operators.exp_(ip)); // state evolution due to local Hamiltonian (is diagonal)
       int iop = Operators.typ(ip);
       nstate.apply(cluster.FM(iop), cluster.Fi(iop), mstate);        // the next operator is applied
       if (nstate.empty()) {
@@ -376,8 +375,8 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 		N_updated++;
 	      }
 	    }else{
-	      for (int iip=ip; iip<state_evolution_left[ist].size(); iip++){
-		state_evolution_left[ist][iip].SetEqual(state_evolution_left[ist][iip-dsize]);
+	      for (int iip=ip; iip<state_evolution_left[ist].size()+dsize; iip++){
+		state_evolution_left[ist][iip].Swap(state_evolution_left[ist][iip-dsize]);
 		state_evolution_left[ist][iip].exponent += log_ratio;
 		if (cm<0) state_evolution_left[ist][iip].M *= -1.0;
 		N_updated++;
@@ -385,7 +384,6 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 	      state_evolution_left[ist].resize(state_evolution_left[ist].size()+dsize); // we have stored state evolution, remember the new size
 	    }
 	    empty = state_evolution_left[ist].size()<=nsize;
-	    if (!empty) mstate = state_evolution_left[ist].last();
 	    goto loops_out;
 	  }
 	}else{
@@ -401,7 +399,7 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 	    double log_ratio = log_r + nstate.exponent - state_evolution_copy[ip-dsize].exponent;
 	    {
 	      for (int iip=state_evolution_left[ist].size()-1+dsize; iip>=ip+dsize; --iip){
-		state_evolution_left[ist][iip].SetEqual(state_evolution_left[ist][iip-dsize]);
+		state_evolution_left[ist][iip].Swap(state_evolution_left[ist][iip-dsize]);
 		state_evolution_left[ist][iip].exponent += log_ratio;
 		if (cm<0) state_evolution_left[ist][iip].M *= -1.0;
 		N_updated++;
@@ -415,20 +413,20 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 	      state_evolution_left[ist].resize(state_evolution_left[ist].size()+dsize); // we have stored state evolution, remember the new size
 	    }
 	    empty = state_evolution_left[ist].size()<=nsize;
-	    if (!empty) mstate = state_evolution_left[ist].last();
 	    goto loops_out;
 	  }
 	}
       }
       if (dsize>0 && ip > op_f+1){ // we need these states later on to see if proportional, and we should store them
-	state_evolution_copy[ip].SetEqual(state_evolution_left[ist][ip]);
+	state_evolution_copy[ip].Swap(state_evolution_left[ist][ip]);
       }
 #endif      
-      state_evolution_left[ist][ip].SetEqual(nstate);      // it is not, store it for next time
+      state_evolution_left[ist][ip].Swap(nstate);
+      current=&state_evolution_left[ist][ip]; // read this cached state next
     }
     if (!empty){ // from the last operator to beta
-      mstate.Evolve(nstate, cluster, Operators.exp_last()); // The last evolution of the state due to H_loc.
-      state_evolution_left[ist][ip++].SetEqual(mstate); // store it
+      mstate.Evolve(*current, cluster, Operators.exp_last()); // The last evolution of the state due to H_loc.
+      state_evolution_left[ist][ip++].Swap(mstate); // store it
     }
     if (ip>state_evolution_left.fullsize_Nd()) {cerr<<"Trying to resize to "<<ip<<" op_size="<<Operators.size()<<endl;}
     state_evolution_left[ist].resize(ip); // we have stored state evolution, remember the new size
@@ -436,7 +434,7 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
   loops_out:;
     
     Number mm=0;
-    if (!empty) mm = mstate.Project_to_Pra(praStates[ist], Projection[ist]);
+    if (!empty) mm = state_evolution_left[ist].last().Project_to_Pra(praStates[ist], Projection[ist]);
     Trace[ist] = mm;
     ms += mm;
   }
@@ -446,25 +444,27 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
     int nsize = Operators.size();
     int ip = nsize-1-op_f;
     if (ip>0 && (state_evolution_right[ist].size()<ip || state_evolution_right[ist][ip-1].empty())) continue;// this product matrix element is zero
-    if (ip==0) nstate = praStates[ist];// we need to start from scratch because op_i iz zero
-    else nstate = state_evolution_right[ist][ip-1];// we start from the previous operator and update from there on
-    if (nstate.empty()) continue;
+    const NState* current = ip==0 ? &praStates[ist] : &state_evolution_right[ist][ip-1];
+    if (current->empty()) continue;
     
     bool empty=false;
     if (!empty && ip<nsize){ // from the last operator to beta
-      if (ip>0) mstate.Evolve(nstate, cluster, Operators.exp_(nsize-ip)); // The last evlution of the state due to H_loc.
-      else 	mstate.Evolve(nstate, cluster, Operators.exp_last()); // The last evlution of the state due to H_loc.
+      if (ip>0) mstate.Evolve(*current, cluster, Operators.exp_(nsize-ip)); // The last evlution of the state due to H_loc.
+      else 	mstate.Evolve(*current, cluster, Operators.exp_last()); // The last evlution of the state due to H_loc.
       int iop = Operators.typ_transpose(nsize-1-ip);// HERE iop==-1 !!!!
       nstate.apply(cluster.FM(iop), cluster.Fi(iop), mstate);        // the next operator is applied
       if (nstate.empty()) {
 	empty=true;
 	state_evolution_right[ist][ip].istate=0;
       }// maybe matrix element is zero
-      if (!empty) state_evolution_right[ist][ip++].SetEqual(nstate); // store it
+      if (!empty) {
+        state_evolution_right[ist][ip].Swap(nstate);
+        current=&state_evolution_right[ist][ip++];
+      }
     }
     if (!empty){
       for (; ip<Operators.size(); ip++){        // go over the rest of the operators
-	mstate.Evolve(nstate, cluster, Operators.exp_(nsize-ip)); // state evolution due to local Hamiltonian (is diagonal)
+	mstate.Evolve(*current, cluster, Operators.exp_(nsize-ip)); // state evolution due to local Hamiltonian (is diagonal)
 	int iop = Operators.typ_transpose(nsize-1-ip);
 	nstate.apply(cluster.FM(iop), cluster.Fi(iop), mstate);        // the next operator is applied
 	if (nstate.empty()) {
@@ -495,8 +495,8 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 		  N_updated++;
 		}
 	      }else{
-		for (int iip=ip; iip<state_evolution_right[ist].size(); ++iip){
-		  state_evolution_right[ist][iip].SetEqual(state_evolution_right[ist][iip-dsize]);
+		for (int iip=ip; iip<state_evolution_right[ist].size()+dsize; ++iip){
+		  state_evolution_right[ist][iip].Swap(state_evolution_right[ist][iip-dsize]);
 		  state_evolution_right[ist][iip].exponent += log_ratio;
 		  if (cm<0) state_evolution_right[ist][iip].M *= -1.0;
 		  N_updated++;
@@ -504,7 +504,6 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 		state_evolution_right[ist].resize(state_evolution_right[ist].size()+dsize); // we have stored state evolution, remember the new size
 	      }
 	      empty = state_evolution_right[ist].size()<=nsize;
-	      if (!empty) mstate = state_evolution_right[ist].last();
 	      goto loops_out2;
 	    }
 	  }else{
@@ -520,7 +519,7 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 	      double log_ratio = log_r + nstate.exponent - state_evolution_copy[ip-dsize].exponent;
 	      {
 		for (int iip=state_evolution_right[ist].size()-1+dsize; iip>=ip+dsize; --iip){
-		  state_evolution_right[ist][iip].SetEqual(state_evolution_right[ist][iip-dsize]);
+		  state_evolution_right[ist][iip].Swap(state_evolution_right[ist][iip-dsize]);
 		  state_evolution_right[ist][iip].exponent += log_ratio;
 		  if (cm<0) state_evolution_right[ist][iip].M *= -1.0;
 		  N_updated++;
@@ -534,21 +533,21 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 		state_evolution_right[ist].resize(state_evolution_right[ist].size()+dsize); // we have stored state evolution, remember the new size
 	      }
 	      empty = state_evolution_right[ist].size()<=nsize;
-	      if (!empty) mstate = state_evolution_right[ist].last();
 	      goto loops_out2;
 	    }
 	  }
 	}
 	if (dsize>0 && ip>nsize-op_i+1){ // we need these states later on to see if proportional, and we should store them
-	  state_evolution_copy[ip].SetEqual(state_evolution_right[ist][ip]);
+	  state_evolution_copy[ip].Swap(state_evolution_right[ist][ip]);
 	}
 #endif 	
-	state_evolution_right[ist][ip].SetEqual(nstate);      // it is not, store it for next time
+	state_evolution_right[ist][ip].Swap(nstate);
+	current=&state_evolution_right[ist][ip]; // read this cached state next
       }
     }
     if (!empty){
-      mstate.Evolve(nstate, cluster, Operators.exp_(0)); // The last evlution of the state due to H_loc.
-      state_evolution_right[ist][ip++].SetEqual(mstate); // store it
+      mstate.Evolve(*current, cluster, Operators.exp_(0)); // The last evlution of the state due to H_loc.
+      state_evolution_right[ist][ip++].Swap(mstate); // store it
     }
     if (ip>state_evolution_right.fullsize_Nd()) {cerr<<"Trying to resize to "<<ip<<" op_size="<<Operators.size()<<endl;}
     state_evolution_right[ist].resize(ip); // we have stored state evolution, remember the new size
@@ -556,7 +555,7 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
   loops_out2:;
     
     Number mm=0;
-    if (!empty) mm = mstate.TraceProject(praStates[ist]); // need the trace. The last state needs to be projected to the first state
+    if (!empty) mm = state_evolution_right[ist].last().TraceProject(praStates[ist]); // need the trace. The last state needs to be projected to the first state
     ms_right += mm;
   }
   
@@ -581,7 +580,7 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
 
   // This does not need to be done every time. You should only do it when we meassure!!!
   if (common::PreciseP && cmp_P){ // computes probability more precisely
-    ComputePreciseProbability(Prob, ms, state_evolution_left, state_evolution_right, Operators, praStates, cluster, istep);
+    // Deferred until the current configuration is actually measured.
   }else{
     double sum=0;
     for (int ist=0; ist<praStates.size(); ist++){
@@ -828,7 +827,7 @@ void ComputeMoments(const ClusterData& cluster, const mesh1D& omi, int iom_start
 
 double ComputeExponentSum(int ist, const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right, int op_i, int op_f, const NOperators& Operators, const function1D<NState>& praStates, const ClusterData& cluster, int dsize)
 {
-  NState nstate = (op_i == 0) ? praStates[ist] : state_evolution_left[ist][op_i-1];
+  const NState& nstate = (op_i == 0) ? praStates[ist] : state_evolution_left[ist][op_i-1];
   int istate = nstate.istate;  // istate index superstates from 1 (vacuum = 0)
   double exp_sum = nstate.exponent;
 
@@ -865,13 +864,13 @@ double ComputeExponentSum(int ist, const function2D<NState>& state_evolution_lef
       if (_exps_[j]>max_elem) max_elem = _exps_[j];
     exp_sum += max_elem;
     
-    nstate = state_evolution_right[ist][last_op-op_f-1];
-    exp_sum += nstate.exponent;
+    const NState& rstate = state_evolution_right[ist][last_op-op_f-1];
+    exp_sum += rstate.exponent;
 
     double mants=0;
-    for (int i=0; i<nstate.M.size_N(); i++)
-      for (int j=0; j<nstate.M.size_Nd(); j++)
-	mants += fabs(nstate.M(i,j));
+    for (int i=0; i<rstate.M.size_N(); i++)
+      for (int j=0; j<rstate.M.size_Nd(); j++)
+	mants += fabs(rstate.M(i,j));
     exp_sum += log(mants);
     
   }else{
@@ -895,7 +894,7 @@ bool keep_superstate(int ist, const function2D<NState>& state_evolution_left, co
   // check if this superstate has survived to point in time (op_i) where we want to insert first operator
   if (op_i>0 && (state_evolution_left[ist].size()<op_i || state_evolution_left[ist][op_i-1].empty())) return false;
   // superstate has survived to first operator insertion -- get evolution of praState up to this point
-  NState nstate = (op_i == 0) ? praStates[ist] : state_evolution_left[ist][op_i-1];
+  const NState& nstate = (op_i == 0) ? praStates[ist] : state_evolution_left[ist][op_i-1];
 
   // check if state will survive until second operator insertion = end of modified time segment
   int evolved_state = nstate.istate;  // evolved_state index superstates from 1 (vacuum = 0)

@@ -1,4 +1,5 @@
 """Regression tests for mixing impurity baths across lattice frequency meshes."""
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -77,8 +78,8 @@ class BathMixingTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             join = Path(tmp) / 'sjoin.py'
-            join.write_text('#!/bin/sh\nexit 17\n')
-            join.chmod(0o755)
+            join.write_text(f'import sys\nassert sys.executable == {sys.executable!r}\n'
+                            'raise SystemExit(17)\n')
             with (Path(tmp) / 'info').open('w') as log:
                 with self.assertRaises(subprocess.CalledProcessError) as error:
                     SJoin(tmp, log, {'mix_delta': 0.3, 'rCF': None})

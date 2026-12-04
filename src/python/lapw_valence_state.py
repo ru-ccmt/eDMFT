@@ -446,6 +446,20 @@ def scalar_angular_cutoffs(in1, headers, *, dftks):
     return wave, nonspherical
 
 
+def _inversion_at_origin(structure):
+    """Verify the inversion used by real scalar LAPW, including centered cells."""
+    lattice = NativeLattice.from_structure(structure)
+    inversion = -np.eye(3, dtype=int)
+    if not any(np.array_equal(r, inversion) and lattice.equivalent_displacement(t)
+               for r, t in zip(structure.timat, structure.tau)):
+        return False
+    for orbit in np.split(structure.pos, np.cumsum(structure.mult)[:-1]):
+        if not all(any(lattice.equivalent_displacement(p + q) for q in orbit)
+                   for p in orbit):
+            return False
+    return True
+
+
 def _lapw2_density_lmax(scf2, wave_lmax):
     """WIEN2k LAPW2 reports its own compiled limit when it truncates IN1."""
     if not scf2.is_file():
@@ -888,6 +902,12 @@ def _prepare_representation(case, central, mat, records, k_coordinates, bases,
             assembled += np.einsum(
                 "min,mip->np", op.z.conj(), op.sz[..., :nret], optimize=True
             )
+    # Real scalar LAPW1 forms O from the real part of each plane-wave
+    # matrix element. A rounded inversion translation can leave a small
+    # imaginary term in the complex reconstruction. In a real band gauge
+    # projection onto that same real matrix commutes with the contraction.
+    if not complex_vectors and not np.any(c.imag) and _inversion_at_origin(s):
+        assembled = assembled.real
     assembled[:nret] -= np.eye(nret)
     overlap_error = float(np.linalg.norm(assembled) / np.sqrt(nret))
     if overlap_error > 5e-9:

@@ -1,12 +1,61 @@
 """Generate the LAPW angular quadrature and its real-harmonic derivatives."""
 
 import re
+from pathlib import Path
+from scipy import integrate, special
 import numpy as np
 
 
-def angular_grid(lm, cutoff, cubic, gga):
-    from scipy.integrate import lebedev_rule
-    from scipy.special import sph_harm_y
+def _tabulated_lebedev(order):
+    """Cartesian nodes and solid-angle weights in native SciPy/WIEN order."""
+    with np.load(Path(__file__).with_name("lebedev_rules.npz"), allow_pickle=False) as rules:
+        table = rules[str(order)]
+    return table[:3], table[3]
+
+
+def _harmonic_recurrence(ell, m, theta, phi):
+    """Y and its first two angular derivatives, including at the poles.
+
+    Differentiate the normalized associated-Legendre recurrence in theta.
+    The azimuthal derivatives follow directly from exp(i*m*phi).
+    """
+    order = abs(m)
+    sine, cosine = np.sin(theta), np.cos(theta)
+    value = np.ones_like(theta) / np.sqrt(4 * np.pi)
+    first = np.zeros_like(theta)
+    second = np.zeros_like(theta)
+    for k in range(1, order + 1):
+        # Fully normalized sectoral harmonics include the Condon-Shortley phase.
+        scale = -np.sqrt((2*k + 1) / (2*k))
+        value, first, second = (
+            scale * sine * value,
+            scale * (cosine * value + sine * first),
+            scale * (sine * (second - value) + 2*cosine * first),
+        )
+
+    previous = np.zeros_like(theta)
+    previous_first = np.zeros_like(theta)
+    previous_second = np.zeros_like(theta)
+    for k in range(order + 1, ell + 1):
+        scale = np.sqrt((4*k*k - 1) / (k*k - m*m))
+        back = 0.0 if k == order + 1 else np.sqrt(
+            (2*k + 1) * ((k-1)**2 - m*m) / ((2*k - 3) * (k*k - m*m)))
+        v = scale * cosine * value - back * previous
+        d = scale * (cosine * first - sine * value) - back * previous_first
+        dd = scale * (cosine * (second - value) - 2*sine * first) - back * previous_second
+        previous, previous_first, previous_second = value, first, second
+        value, first, second = v, d, dd
+
+    phase = np.exp(1j * m * phi)
+    if m < 0:
+        phase *= (-1)**order
+    value, first, second = value * phase, first * phase, second * phase
+    return value, first, second, 1j*m*value, -m*m*value, 1j*m*first
+
+
+def angular_grid(lm, cutoff, cubic, gga, *, with_directions=False):
+    lebedev_rule = getattr(integrate, "lebedev_rule", _tabulated_lebedev)
+    sph_harm_y = getattr(special, "sph_harm_y", None)
     from lapw_cubic_harmonics import cubic_maps
 
     # The default LAPW0 grid is the largest tabulated rule fitting 2(l+1)^2
@@ -43,7 +92,11 @@ def angular_grid(lm, cutoff, cubic, gga):
     tables = np.zeros((6 if gga else 1, len(weights), len(lm)))
     for i, (ell, m) in enumerate(lm):
         l = abs(ell)
-        if gga:
+        if sph_harm_y is None:
+            terms = _harmonic_recurrence(l, m, theta, phi)
+            if not gga:
+                terms = terms[:1]
+        elif gga:
             val, grad, hess = sph_harm_y(l, m, theta, phi, diff_n=2)
             terms = (
                 val,
@@ -70,6 +123,8 @@ def angular_grid(lm, cutoff, cubic, gga):
         tables.fill(0.0)
         tables[:, :, : len(compress)] = compact
     data = dict(angular=tables[0], weights=weights)
+    if with_directions:
+        data["directions"] = np.column_stack((x, y, z))
     if gga:
         data.update(sine=sine, cosine=z, angular_derivatives=tables[1:])
     return data
@@ -135,7 +190,7 @@ def unsupported_in0(lines):
     return None
 
 
-def case_geometry(directory, case, fft):
+def case_geometry(directory, case, fft, *, stress=False):
     from dftPot.lapw_native_potential_export import _pseudocharge_ncon
     from lapw_lattice import native_structure
     from lapw_charge_response import native_mixer_inversion
@@ -175,5 +230,6 @@ def case_geometry(directory, case, fft):
     angular = []
     for a in range(s.nat):
         lm = [(l, m) for aa, l, m in density.rad if aa == a]
-        angular.append(angular_grid(lm, cutoff, s.iatnr[a] > 0, functional != "LDA"))
+        angular.append(angular_grid(lm, cutoff, s.iatnr[a] > 0, functional != "LDA",
+                                    with_directions=stress))
     return meta, density, s, angular

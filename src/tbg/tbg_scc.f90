@@ -1,7 +1,7 @@
 
 subroutine inv2(B, Am)
   IMPLICIT NONE
-  !! Performs a direct calculation of the inverse of a 2×2 matrix.
+  !! Performs a direct calculation of the inverse of a 2x2 matrix.
   complex*16, intent(in) :: Am(2,2)   !! Matrix
   complex*16, intent(out):: B(2,2)   !! Inverse matrix
   complex*16             :: detinv
@@ -16,7 +16,7 @@ end subroutine inv2
 
 subroutine inv3(B, A)
   IMPLICIT NONE
-  !! Performs a direct calculation of the inverse of a 3×3 matrix.
+  !! Performs a direct calculation of the inverse of a 3x3 matrix.
   complex*16, intent(in) :: A(3,3)   !! Matrix
   complex*16, intent(out):: B(3,3)   !! Inverse matrix
   complex*16             :: detinv
@@ -40,7 +40,7 @@ end subroutine inv3
 
 subroutine inv4(B, A)
   IMPLICIT NONE
-  !! Performs a direct calculation of the inverse of a 4×4 matrix.
+  !! Performs a direct calculation of the inverse of a 4x4 matrix.
   complex*16, intent(in) :: A(4,4)   !! Matrix
   complex*16, intent(out):: B(4,4)   !! Inverse matrix
   complex*16             :: detinv

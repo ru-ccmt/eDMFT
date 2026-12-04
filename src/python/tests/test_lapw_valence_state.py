@@ -14,6 +14,20 @@ from test_frozen_sigma_tangent import complex_model
 
 
 class ValenceStateTests(unittest.TestCase):
+    def test_real_overlap_requires_inversion_about_the_wien_origin(self):
+        from lapw_valence_state import _inversion_at_origin
+        s = SimpleNamespace(lattyp="H", a=4.66, b=4.66, c=7.48,
+            alpha=90.0, beta=90.0, gamma=120.0,
+            timat=np.array([np.eye(3), -np.eye(3)]), tau=np.zeros((2, 3)),
+            pos=np.array([[.33333333,.66666667,.25],[.666666663333333,.333333336666667,.75]]),
+            mult=[2])
+        self.assertTrue(_inversion_at_origin(s))
+        s.pos[1, 2] += 1e-4
+        self.assertFalse(_inversion_at_origin(s))
+        s.pos[1, 2] -= 1e-4
+        s.tau[1, 2] = 0.5
+        self.assertFalse(_inversion_at_origin(s))
+
     def _files(self, path):
         names = [
             "case" + s

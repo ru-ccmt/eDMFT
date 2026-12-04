@@ -38,6 +38,8 @@ def Step(cmd, fday, *, record_launch=True, temporary_input=None):
     )
     print(f">   {name:<8}  {display_flags:<24}  ({time.strftime('%H:%M:%S')})",
           file=fday, flush=True)
+    if launcher == 'x_dmft.py':
+        args.insert(0, sys.executable)
     run_command(args, parent_reports=launcher == 'x_dmft.py')
 
 
@@ -98,7 +100,13 @@ def scf(case, wopt, outfile='.scf'):
     for i in scfs:
         if os.path.exists(case+'.scf'+i):
             dat += '\n------- '+case+'.scf'+i+' --------\n'
-            dat += open(case+'.scf'+i,'r').readlines()
+            with open(case+'.scf'+i) as contribution:
+                if i == '0' and wopt.get('field_backend') == 'edmft':
+                    # dftRho's independent DFT driver publishes the complete
+                    # tensor separately. A lone DENS term would trigger MIXER.
+                    dat.extend(line for line in contribution if not line.startswith(':STR_DENS'))
+                else:
+                    dat.extend(contribution)
     
     # case.scf2 is complicated when both up & dn are present
     # We need to average over case.scf2 and case.scf2dn

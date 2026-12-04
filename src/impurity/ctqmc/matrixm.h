@@ -92,6 +92,18 @@ public:
   double AddDetRatio(function2D<double>& MD, int Nk, int btype_s1, double t_start1, int btype_e1, double t_end1, 
 		     int btype_s2, double t_start2, int btype_e2, double t_end2, const nIntervals& interval);
 
+  // Joint updates never invert a one-pair intermediate. The ratio returned
+  // through sorted_ratio includes the permutations into interval time order.
+  bool AddTwoUpdateMatrix(function2D<double>& MD, int Nk,
+                         int bs1, double ts1, int be1, double te1,
+                         int bs2, double ts2, int be2, double te2,
+                         const nIntervals& interval, double& sorted_ratio);
+  bool RemoveTwoUpdateMatrix(function2D<double>& MD, int Nk,
+                            int is1, int ie1, int is2, int ie2,
+                            double& sorted_ratio);
+  Number RebuildMatrix(function2D<double>& MD, int Nk,
+                       const nIntervals& interval, function2D<double>& scratch);
+
   
   double GlobalFlipDetRatio(const nIntervals& interval, const function2D<double>& MD, const function2D<spline1D<double>* >& Delta_flipped, /*function2D<double>& C,*/ function2D<double>& mD);
   void ComputeGtau(const function2D<double>& MD, const nIntervals& interval, function2D<double>& Gtau);
@@ -108,6 +120,8 @@ public:
   void ComputeG_svd_debug(function2D<double>& gl, function2D<double>& Gtau, double tsign, const SVDFunc& svd, const function2D<double>& MD, const nIntervals& interval);
   
 private:
+  double two_schur[4];
+  static bool InvertTwo(const double a[4], double inverse[4]);
   void AddComputeGs(int Nk, double t_start, int btype_s, double t_end, int btype_e, const nIntervals& interval);
   void AddComputeGs(int Nk, double t_start, int btype_s, double t_end, int btype_e, const nIntervals& interval, function1D<double>& d_ln, function1D<double>& d_nl, double& dnn);
   friend void swapGf(MatrixM& m1, MatrixM& m2, vector<function2D<dcomplex> >& Mv);
@@ -659,7 +673,9 @@ inline double MatrixM::RemoveDetRatio(const function2D<double>& MD, int Nk, int 
 inline double MatrixM::RemoveDetRatio(const function2D<double>& MD, int Nk, int is1, int ie1, int is2, int ie2)
 {
   ratio = MD(ie1,is1)*MD(ie2,is2)-MD(ie2,is1)*MD(ie1,is2);
-  return ratio*(1-2*((is1+ie1+is2+ie2)%2));
+  // Ordered minor: the reverse of appending the two labeled pairs. Keep
+  // row/column sorting parities out of the MC configuration-sign ratio.
+  return ratio;
 }
 inline double MatrixM::RemoveUpdateMatrixSlow(function2D<double>& MD, int Nk, int is, int ie, const nIntervals& interval)
 {
@@ -1061,14 +1077,17 @@ inline double MatrixM::AddDetRatio(function2D<double>& MD, int Nk,
     double sumL1=0;
     double sumR1=0;
     double sumL2=0;
+    double sumR2=0;
     for (int l=0; l<Nk; l++){
       sumL1 += MD(i,l)*d_ln[l];
       sumR1 += d_nl[l]*MD(l,i);
       sumL2 += MD(i,l)*d_lm[l];
+      sumR2 += d_ml[l]*MD(l,i);
     }
     Lt[i] = sumL1;
     Rt[i] = sumR1;
     Lt2[i] = sumL2;
+    Rt2[i] = sumR2;
   }
   double sumL_mn=0;
   double sumR_nm=0;
@@ -1080,8 +1099,113 @@ inline double MatrixM::AddDetRatio(function2D<double>& MD, int Nk,
     sumL_nn += d_nl[l]*Lt[l];
     sumL_mm += d_ml[l]*Lt2[l];
   }
-  ratio = (d_nn - sumL_nn)*(d_mm - sumL_mm) - (sumL_mn - d_mn)*(sumR_nm - d_nm);
+  two_schur[0] = d_nn - sumL_nn;
+  two_schur[1] = d_nm - sumR_nm;
+  two_schur[2] = d_mn - sumL_mn;
+  two_schur[3] = d_mm - sumL_mm;
+  ratio = two_schur[0]*two_schur[3]-two_schur[1]*two_schur[2];
   return ratio;
+}
+
+bool MatrixM::InvertTwo(const double a[4], double inverse[4])
+{
+  // Scaling avoids overflowing a*d or b*c. No division by a diagonal pivot:
+  // [[0,b],[c,0]] is a valid nonsingular joint update.
+  double scale=0;
+  for (int i=0; i<4; ++i) scale=std::max(scale,std::fabs(a[i]));
+  if (!(scale>0) || !std::isfinite(scale)) return false;
+  long double v[4];
+  for (int i=0; i<4; ++i) v[i]=static_cast<long double>(a[i])/scale;
+  long double det=v[0]*v[3]-v[1]*v[2];
+  if (det==0) return false;
+  const long double adj[4]={v[3],-v[1],-v[2],v[0]};
+  for (int i=0; i<4; ++i){
+    inverse[i]=static_cast<double>((adj[i]/det)/scale);
+    if (!std::isfinite(inverse[i])) return false;
+  }
+  return true;
+}
+
+bool MatrixM::AddTwoUpdateMatrix(function2D<double>& MD, int Nk,
+                                int bs1, double ts1, int be1, double te1,
+                                int bs2, double ts2, int be2, double te2,
+                                const nIntervals& interval, double& sorted_ratio)
+{
+  double raw=AddDetRatio(MD,Nk,bs1,ts1,be1,te1,bs2,ts2,be2,te2,interval);
+  vector<pair<double,int> > rows,cols;
+  int parity=(ts1>ts2)+(te1>te2);
+  for (int i=0; i<Nk; ++i){
+    rows.push_back(make_pair(interval.time_s(i),i));
+    cols.push_back(make_pair(interval.time_e(i),i));
+    parity+=(interval.time_s(i)>ts1)+(interval.time_s(i)>ts2);
+    parity+=(interval.time_e(i)>te1)+(interval.time_e(i)>te2);
+  }
+  rows.push_back(make_pair(ts1,Nk)); rows.push_back(make_pair(ts2,Nk+1));
+  cols.push_back(make_pair(te1,Nk)); cols.push_back(make_pair(te2,Nk+1));
+  sort(rows.begin(),rows.end()); sort(cols.begin(),cols.end());
+  sorted_ratio=raw*(1-2*(parity%2));
+  double si[4];
+  if (!InvertTwo(two_schur,si)) return false;
+  function2D<double> appended(Nk+2,Nk+2), updated(Nk+2,Nk+2);
+  for (int i=0; i<Nk; ++i){
+    double x0=Lt[i]*si[0]+Lt2[i]*si[2];
+    double x1=Lt[i]*si[1]+Lt2[i]*si[3];
+    for (int j=0; j<Nk; ++j) appended(i,j)=MD(i,j)+x0*Rt[j]+x1*Rt2[j];
+    appended(i,Nk)=-x0; appended(i,Nk+1)=-x1;
+    appended(Nk,i)=-(si[0]*Rt[i]+si[1]*Rt2[i]);
+    appended(Nk+1,i)=-(si[2]*Rt[i]+si[3]*Rt2[i]);
+  }
+  for (int i=0; i<2; ++i)
+    for (int j=0; j<2; ++j) appended(Nk+i,Nk+j)=si[2*i+j];
+  // D has start rows and end columns; its inverse has the opposite indices.
+  for (int i=0; i<Nk+2; ++i)
+    for (int j=0; j<Nk+2; ++j){
+      updated(i,j)=appended(cols[i].second,rows[j].second);
+      if (!std::isfinite(updated(i,j))) return false;
+    }
+  MD=updated;
+  return true;
+}
+
+bool MatrixM::RemoveTwoUpdateMatrix(function2D<double>& MD, int Nk,
+                                   int is1, int ie1, int is2, int ie2,
+                                   double& sorted_ratio)
+{
+  double block[4]={MD(ie1,is1),MD(ie1,is2),MD(ie2,is1),MD(ie2,is2)}, bi[4];
+  double raw=block[0]*block[3]-block[1]*block[2];
+  int parity=(1-2*((is1+is2+ie1+ie2)%2))*(is1<is2 ? 1:-1)*(ie1<ie2 ? 1:-1);
+  sorted_ratio=raw*parity;
+  if (!InvertTwo(block,bi)) return false;
+  vector<int> rows,cols;
+  for (int i=0; i<Nk; ++i){
+    if (i!=ie1 && i!=ie2) rows.push_back(i);
+    if (i!=is1 && i!=is2) cols.push_back(i);
+  }
+  function2D<double> updated(Nk-2,Nk-2);
+  for (int i=0; i<Nk-2; ++i){
+    double x0=MD(rows[i],is1)*bi[0]+MD(rows[i],is2)*bi[2];
+    double x1=MD(rows[i],is1)*bi[1]+MD(rows[i],is2)*bi[3];
+    for (int j=0; j<Nk-2; ++j){
+      updated(i,j)=MD(rows[i],cols[j])-x0*MD(ie1,cols[j])-x1*MD(ie2,cols[j]);
+      if (!std::isfinite(updated(i,j))) return false;
+    }
+  }
+  MD=updated;
+  return true;
+}
+
+Number MatrixM::RebuildMatrix(function2D<double>& MD, int Nk,
+                              const nIntervals& interval, function2D<double>& scratch)
+{
+  if (Nk==0){ MD.resize(0,0); return Number(1.); }
+  SetMatrix_(Nk,interval,scratch,vfun);
+  Number det=logDet(scratch);
+  if (Inverse(scratch,MD,ipiv)!=0)
+    throw std::runtime_error("CTQMC: singular final bath matrix");
+  for (int i=0; i<Nk; ++i)
+    for (int j=0; j<Nk; ++j)
+      if (!std::isfinite(MD(i,j))) throw std::runtime_error("CTQMC: nonfinite final bath inverse");
+  return det;
 }
 
 double MatrixM::GlobalFlipDetRatio(const nIntervals& interval, const function2D<double>& MD, const function2D<spline1D<double>* >& Delta_flipped, /*function2D<double>& C,*/ function2D<double>& mD)

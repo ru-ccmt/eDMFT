@@ -19,6 +19,7 @@
 //  Frequency dependent interaction
 //
 #include <cstdlib>
+#include <stdexcept>
 #include <cmath>
 #include <iostream>
 #include <iomanip>
@@ -55,6 +56,38 @@ using namespace std;
 
 typedef list<pair<double,double> > seg_typ;
 ostream* xout, *yout;
+
+// Independent full-configuration sign, used for restarts and optional checks.
+// The determinant uses time-sorted start rows and end columns. Its operator
+// reference order is (start_0,end_0,start_1,end_1,...) in each bath block.
+int DeterminantOperatorSign(const vector<nIntervals>& intervals)
+{
+  vector<pair<double,int> > order;
+  for (size_t b=0; b<intervals.size(); ++b)
+    for (int i=0; i<intervals[b].size()/2; ++i){
+      int n=order.size();
+      order.push_back(make_pair(intervals[b].time_s(i),n));
+      order.push_back(make_pair(intervals[b].time_e(i),n+1));
+    }
+  sort(order.begin(),order.end());
+  vector<bool> seen(order.size(),false);
+  int sign=1;
+  for (size_t i=0; i<order.size(); ++i) if (!seen[i]){
+    int length=0;
+    for (size_t j=i; !seen[j]; j=order[j].second){ seen[j]=true; ++length; }
+    if (length%2==0) sign=-sign;
+  }
+  return sign;
+}
+
+bool VerifyTwoPairs()
+{
+  static const bool enabled=[](){
+    const char* value=getenv("CTQMC_VERIFY_TWO_PAIRS");
+    return value && string(value)=="1";
+  }();
+  return enabled;
+}
 
 template <class Rand>
 class CTQMC{
@@ -193,18 +226,25 @@ private:
   void Add_One_Kink(long long istep, int ifl);
   void Remove_One_Kink(long long istep, int ifl);
   void Move_A_Kink(long long istep, int ifl);
-  void Add_Two_Kinks(long long istep, int ifl);
-  void Remove_Two_Kinks(long long istep, int ifl);
+  void Add_Two_Kinks(long long istep, int ifl1, int ifl2);
+  void Remove_Two_Kinks(long long istep, int ifl1, int ifl2);
+  void VerifyTwoPairState(long long istep);
+  long long two_pair_attempts[2][2] = {};
+  long long two_pair_accepted[2][2] = {};
+  long long two_pair_zero_intermediate = 0, two_pair_empty_removals = 0;
   // Segment traces cache the running product through each completed block.
   // A generic matrix update (including a restart or global flip) builds the
   // trace independently and invalidates those checkpoints.
   vector<vector<Number>> segment_prefix;
   bool averages_dirty = true;
   bool segment_probabilities_dirty = false;
+  bool precise_probabilities_dirty = false;
   void InvalidateAverages(bool updated_segment_trace = false) {
+    Operators.InvalidatePrefixCandidates();
     if (!updated_segment_trace) segment_prefix.clear();
     averages_dirty = true;
     segment_probabilities_dirty = updated_segment_trace;
+    precise_probabilities_dirty = common::PreciseP && !common::Segment;
   }
   void ComputeAverage();
   void CleanUpdate(long long istep);
@@ -877,7 +917,7 @@ void CTQMC<Rand>::Remove_One_Kink(long long istep, int ifl)
   int fls = cluster.fl_from_ifl[ifl][bfls];
   int ipe, ips;
   bool ssc1;
-  ssc1 = Operators.Try_Remove_C_Cd_(fle, iop_e, fls, iop_s, ipe, ips, state_evolution_left, state_evolution_right, istep);
+  ssc1 = Operators.Try_Remove_C_Cd_(fle, iop_e, fls, iop_s, ipe, ips, state_evolution_left, state_evolution_right, istep, Operators.FindByTimeOrOrdinal(2*fle+1, intervals[ifl].time_e(ie), iop_e), Operators.FindByTimeOrOrdinal(2*fls, intervals[ifl].time_s(is), iop_s));
   
   t_trial1.stop();
   t_rm.stop();
@@ -1693,6 +1733,7 @@ void CTQMC<Rand>::Segment_Move_A_Kink(long long istep, int ifl)
 template <class Rand>
 void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
 {
+  if (g_exchange.empty()) return;
   int ir = static_cast<int>(rand()*g_exchange.size());
   int fla = g_exchange[ir].first;
   int flb = g_exchange[ir].second;
@@ -1839,158 +1880,174 @@ void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
 }
 
 
+// A two-pair move is accepted using only its final bath determinant and local
+// trace. In particular, a zero-weight one-pair intermediate is never rejected
+// or normalized. Both records may be committed sequentially, but neither its
+// inverse nor its trace is updated between those bookkeeping operations.
 template <class Rand>
-void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl)
+void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl1, int ifl2)
 {
-  if (Operators.full()){
-    int newNmax = static_cast<int>(Operators.max_size()*1.2+20);
-    //cout<<"Increasing Nmax to "<<newNmax<<endl;
-    Resize(newNmax); // always resize for at least 20 percent + 20 more entries
-    //return;
+  const bool same=ifl1==ifl2;
+  ++two_pair_attempts[0][same ? 0:1];
+  if (Operators.full_for_trial(4)) Resize(static_cast<int>(Operators.max_size()*1.2+20));
+  const int dim1=cluster.ifl_dim[ifl1], dim2=cluster.ifl_dim[ifl2];
+  const int k1=intervals[ifl1].size()/2, k2=intervals[ifl2].size()/2;
+  int bs1=static_cast<int>(dim1*rand()), be1=static_cast<int>(dim1*rand());
+  int bs2=static_cast<int>(dim2*rand()), be2=static_cast<int>(dim2*rand());
+  double ts1=common::beta*rand(), te1=common::beta*rand();
+  double ts2=common::beta*rand(), te2=common::beta*rand();
+  const double times[4]={ts1,te1,ts2,te2};
+  for (int i=0; i<4; ++i){
+    if (Operators.FindExactTime(times[i])>=0) return;
+    for (int j=0; j<i; ++j) if (times[i]==times[j]) return;
   }
-  int dim = cluster.ifl_dim[ifl];
-  int kn = intervals[ifl].size()/2;
-  int bfls1 = static_cast<int>(dim*rand());
-  int bfle1 = static_cast<int>(dim*rand());
-  int bfls2 = static_cast<int>(dim*rand());
-  int bfle2 = static_cast<int>(dim*rand());
-  int fls1 = cluster.fl_from_ifl[ifl][bfls1];
-  int fle1 = cluster.fl_from_ifl[ifl][bfle1];
-  int fls2 = cluster.fl_from_ifl[ifl][bfls2];
-  int fle2 = cluster.fl_from_ifl[ifl][bfle2];
-
-  double t_start1 = common::beta*rand();
-  double t_end1 = common::beta*rand();
-  double t_start2 = common::beta*rand();
-  double t_end2 = common::beta*rand();
-	  
-  bool ssc1 = Operators.Try_Add_2_Cd_2_C_(fls1, t_start1, fle1, t_end1, fls2, t_start2, fle2, t_end2, state_evolution_left, state_evolution_right);
-
-  if (t_start1==t_end1 || t_start2==t_end2 || t_start1==t_start2 || t_end1==t_end2) return;
-  
-  if (ssc1){
-    double ratioD = TMD[ifl].AddDetRatio(MD[ifl], kn, bfls1, t_start1, bfle1, t_end1, bfls2, t_start2, bfle2, t_end2, intervals[ifl]);
-
-    pair<int,int> opt = Operators.Try_Add_2_Cd_2_C(fls1, t_start1, fle1, t_end1, fls2, t_start2, fle2, t_end2);
-    int op_i = min(opt.first, opt.second), op_f = max(opt.first, opt.second);
-    Number matrix_element_new = ComputeTrace(state_evolution_left, state_evolution_right, op_i, op_f, Operators, npraStates, cluster, 4);
-    double ms = fabs(divide(matrix_element_new, matrix_element));
-    double P = sqr(common::beta*dim/(kn+1.))*sqr(common::beta*dim/(kn+2.))*(fabs(ratioD)*ms);
-    if (1-rand()<P && ms>ratio_minM){
-      int is1, ie1;
-      intervals[ifl].Find_is_ie(t_start1, is1, t_end1, ie1);
-      double ratioD1 = TMD[ifl].AddUpdateMatrix(MD[ifl], kn, t_start1, is1, bfls1, t_end1, ie1, bfle1, intervals[ifl],istep);
-      pair<int,int> ipl1 = intervals[ifl].InsertExponents(t_start1, is1, bfls1, t_end1, ie1, bfle1);
-      if (!common::Qsvd) TMD[ifl].AddUpdate_Gf(intervals[ifl], Mv,istep);
-      
-      pair<int,int> opt1 = Operators.Add_Cd_C(fls1, t_start1, fle1, t_end1, IntervalIndex(ifl, nIntervals::cd, ipl1.first), IntervalIndex(ifl, nIntervals::c, ipl1.second));
-      
-      int op_i1 = min(opt1.first, opt1.second);
-      int op_f1 = max(opt1.first, opt1.second);
-      Number new_matrix_element1 = UpdateStateEvolution(state_evolution_left, state_evolution_right, state_evolution_copy, op_i1, op_f1, Operators, npraStates, cluster, Trace, Prob, 2, istep);
-      
-      int is2, ie2;
-      intervals[ifl].Find_is_ie(t_start2, is2, t_end2, ie2);
-      double ratioD2 = TMD[ifl].AddUpdateMatrix(MD[ifl], kn+1, t_start2, is2, bfls2, t_end2, ie2, bfle2, intervals[ifl],istep);
-      pair<int,int> ipl2 = intervals[ifl].InsertExponents(t_start2, is2, bfls2, t_end2, ie2, bfle2);
-      if (!common::Qsvd) TMD[ifl].AddUpdate_Gf(intervals[ifl], Mv,istep);
-      
-      pair<int,int> opt2 = Operators.Add_Cd_C(fls2, t_start2, fle2, t_end2, IntervalIndex(ifl, nIntervals::cd, ipl2.first), IntervalIndex(ifl, nIntervals::c, ipl2.second));
-	
-      int op_i2 = min(opt2.first, opt2.second);
-      int op_f2 = max(opt2.first, opt2.second);
-      Number new_matrix_element2 = UpdateStateEvolution(state_evolution_left, state_evolution_right, state_evolution_copy, op_i2, op_f2, Operators, npraStates, cluster, Trace, Prob, 2, istep);
-      
-      double ms_new = divide(new_matrix_element2,matrix_element);
-      if (fabs(fabs(ms)-fabs(ms_new))>1e-6) cerr<<"Matrix element not the same a2!"<<endl;
-      double ratioD_new = ratioD1*ratioD2;
-      if (fabs(fabs(ratioD_new)-fabs(ratioD))>1e-6) cerr<<"ratioD not the same!"<<endl;
-	      
-      detD[ifl] *= ratioD1*ratioD2;
-      matrix_element = new_matrix_element2;
-      successful++;
-      successfullC[ifl]++;
-	    
-      InvalidateAverages();
-    }
+  int fs1=cluster.fl_from_ifl[ifl1][bs1], fe1=cluster.fl_from_ifl[ifl1][be1];
+  int fs2=cluster.fl_from_ifl[ifl2][bs2], fe2=cluster.fl_from_ifl[ifl2][be2];
+  bool zero_intermediate=false;
+  if (VerifyTwoPairs()){
+    Operators.Try_Add_Cd_C(fs1,ts1,fe1,te1);
+    zero_intermediate=ComputeTrace(state_evolution_left,state_evolution_right,0,
+                                  Operators.size()+1,Operators,npraStates,cluster,2).mantisa==0;
   }
+  Operators.Try_Add_2_Cd_2_C(fs1,ts1,fe1,te1,fs2,ts2,fe2,te2);
+  Number trial=ComputeTrace(state_evolution_left,state_evolution_right,0,
+                            Operators.size()+3,Operators,npraStates,cluster,4);
+  if (trial.mantisa==0) return;
+  double r1,r2=1.;
+  if (same) r1=TMD[ifl1].AddDetRatio(MD[ifl1],k1,bs1,ts1,be1,te1,bs2,ts2,be2,te2,intervals[ifl1]);
+  else {
+    r1=TMD[ifl1].AddDetRatio(MD[ifl1],k1,ts1,bs1,te1,be1,intervals[ifl1]);
+    r2=TMD[ifl2].AddDetRatio(MD[ifl2],k2,ts2,bs2,te2,be2,intervals[ifl2]);
+  }
+  if (!std::isfinite(r1) || !std::isfinite(r2)) throw std::runtime_error("CTQMC: nonfinite two-pair insertion ratio");
+  if (r1==0 || r2==0) return;
+  double log_q=same ? 4*log(common::beta*dim1)-2*log(k1+1.)-2*log(k1+2.)
+                    : 2*log(common::beta*dim1/(k1+1.))+2*log(common::beta*dim2/(k2+1.));
+  double log_p=log(fabs(r1))+log(fabs(r2))+trial.exp_dbl()-matrix_element.exp_dbl()+log_q;
+  if (!(log(1-rand())<log_p)) return;
+
+  Number old_trace=matrix_element;
+  double sorted1=1.,sorted2=1.;
+  bool rebuild=false;
+  if (same) rebuild=!TMD[ifl1].AddTwoUpdateMatrix(MD[ifl1],k1,bs1,ts1,be1,te1,bs2,ts2,be2,te2,intervals[ifl1],sorted1);
+  int is,ie;
+  intervals[ifl1].Find_is_ie(ts1,is,te1,ie);
+  if (!same) sorted1=TMD[ifl1].AddUpdateMatrix(MD[ifl1],k1,ts1,is,bs1,te1,ie,be1,intervals[ifl1],istep);
+  pair<int,int> p1=intervals[ifl1].InsertExponents(ts1,is,bs1,te1,ie,be1);
+  Operators.Add_Cd_C(fs1,ts1,fe1,te1,IntervalIndex(ifl1,nIntervals::cd,p1.first),IntervalIndex(ifl1,nIntervals::c,p1.second));
+  int op_sign=Operators.sign();
+  intervals[ifl2].Find_is_ie(ts2,is,te2,ie);
+  if (!same) sorted2=TMD[ifl2].AddUpdateMatrix(MD[ifl2],k2,ts2,is,bs2,te2,ie,be2,intervals[ifl2],istep);
+  pair<int,int> p2=intervals[ifl2].InsertExponents(ts2,is,bs2,te2,ie,be2);
+  Operators.Add_Cd_C(fs2,ts2,fe2,te2,IntervalIndex(ifl2,nIntervals::cd,p2.first),IntervalIndex(ifl2,nIntervals::c,p2.second));
+  op_sign*=Operators.sign();
+  if (rebuild) TMD[ifl1].RebuildMatrix(MD[ifl1],k1+2,intervals[ifl1],tMD);
+  matrix_element=UpdateStateEvolution(state_evolution_left,state_evolution_right,state_evolution_copy,
+                                      0,Operators.size()-1,Operators,npraStates,cluster,Trace,Prob,4,istep);
+  gsign*=sigP<0>(r1)*sigP<0>(r2)*sigP<0>(static_cast<double>(op_sign))*sigP<0>(matrix_element.mantisa)*sigP<0>(old_trace.mantisa);
+  detD[ifl1]*=sorted1;
+  if (!same) detD[ifl2]*=sorted2;
+  if (!common::Qsvd){
+    TMD[ifl1].CleanUpdateGf(MD[ifl1],intervals[ifl1].size()/2,intervals[ifl1],Mv,istep);
+    if (!same) TMD[ifl2].CleanUpdateGf(MD[ifl2],intervals[ifl2].size()/2,intervals[ifl2],Mv,istep);
+  }
+  ++successful; ++successfullC[ifl1];
+  ++two_pair_accepted[0][same ? 0:1];
+  if (zero_intermediate) ++two_pair_zero_intermediate;
+  InvalidateAverages();
+  if (VerifyTwoPairs()) VerifyTwoPairState(istep);
 }
 
 template <class Rand>
-void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl)
+void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl1, int ifl2)
 {
-  int kn = intervals[ifl].size()/2;
-  if (kn<=1) return;
-  int dim = cluster.ifl_dim[ifl];
-  int ie1 = static_cast<int>(kn*rand());
-  int is1 = static_cast<int>(kn*rand());
-  int bfle1 = intervals[ifl].btype_e(ie1);
-  int bfls1 = intervals[ifl].btype_s(is1);
-  int ie2, bfle2;
-  do{
-    ie2 = static_cast<int>(kn*rand());
-    bfle2 = intervals[ifl].btype_e(ie2);
-  } while(ie2==ie1);
-  int is2, bfls2;
-  do{
-    is2 = static_cast<int>(kn*rand());
-    bfls2 = intervals[ifl].btype_s(is2);
-  } while (is2==is1);
-  
-  int fle1 = cluster.fl_from_ifl[ifl][bfle1];
-  int fls1 = cluster.fl_from_ifl[ifl][bfls1];
-  int fle2 = cluster.fl_from_ifl[ifl][bfle2];
-  int fls2 = cluster.fl_from_ifl[ifl][bfls2];
-	  
-  int iop_s1 = intervals[ifl].FindSuccessive(0, is1, bfls1);
-  int iop_e1 = intervals[ifl].FindSuccessive(1, ie1, bfle1);
-  int iop_s2 = intervals[ifl].FindSuccessive(0, is2, bfls2);
-  int iop_e2 = intervals[ifl].FindSuccessive(1, ie2, bfle2);
-  
-  int ipe1, ips1, ipe2, ips2;
-  bool ssc1 = Operators.Try_Remove_2_C_2_Cd_(fle1, iop_e1, fls1, iop_s1, fle2, iop_e2, fls2, iop_s2, ipe1, ips1, ipe2, ips2, state_evolution_left, state_evolution_right);
-    
-  if (ssc1){
-    double ratioD = TMD[ifl].RemoveDetRatio(MD[ifl], kn, is1, ie1, is2, ie2);
-    int op_i = Operators.mini();
-    int op_f = Operators.maxi()-2;
-    Operators.Try_Remove_C_Cd(ipe1, ips1, ipe2, ips2);
-    Number matrix_element_new = ComputeTrace(state_evolution_left, state_evolution_right, op_i, op_f, Operators, npraStates, cluster, -4);
-    double ms = fabs(divide(matrix_element_new,matrix_element));
-    double P = (fabs(ratioD)*ms)*sqr(kn/(common::beta*dim))*sqr((kn-1)/(common::beta*dim));
-    //	    cout<<"r "<<setw(5)<<i<<" "<<setw(10)<<P<<" "<<setw(10)<<ms<<" "<<setw(10)<<ratioD<<endl;
-    if (1-rand()<P && ms>ratio_minM){
-      //      cout<<"r2 "<<setw(5)<<i<<" "<<setw(10)<<P<<" "<<setw(10)<<ms<<" "<<setw(10)<<ratioD<<" "<<kn<<endl;
-      Operators.Remove_C_Cd(ipe1, ips1);
-      int op_i = min(ipe1, ips1);
-      int op_f = ipe1>ips1 ? ipe1-2 : ips1-1;
-      Number new_matrix_element1 = UpdateStateEvolution(state_evolution_left, state_evolution_right, state_evolution_copy, op_i, op_f, Operators, npraStates, cluster, Trace, Prob, -2, istep);
-      if (!common::Qsvd) TMD[ifl].RemoveUpdate_Gf(MD[ifl], kn, is1, ie1, intervals[ifl], Mv);
-      double ratioD1 = TMD[ifl].RemoveUpdateMatrix(MD[ifl], kn, is1, ie1, intervals[ifl]);
-      intervals[ifl].RemoveExponents(is1,ie1);
+  const bool same=ifl1==ifl2;
+  ++two_pair_attempts[1][same ? 0:1];
+  const int k1=intervals[ifl1].size()/2, k2=intervals[ifl2].size()/2;
+  if (k1<(same ? 2:1) || k2==0) return; // reject; never resample a nonempty block
+  const int dim1=cluster.ifl_dim[ifl1], dim2=cluster.ifl_dim[ifl2];
+  int is1=static_cast<int>(k1*rand()), ie1=static_cast<int>(k1*rand());
+  int is2=static_cast<int>((same ? k2-1:k2)*rand());
+  int ie2=static_cast<int>((same ? k2-1:k2)*rand());
+  if (same){ if (is2>=is1) ++is2; if (ie2>=ie1) ++ie2; }
+  // Keep deletion indices in the order expected by TryRemove_basic and by
+  // the two bookkeeping Remove_C_Cd calls (annihilation before creation).
+  int ip[4]={Operators.FindExactTime(intervals[ifl1].time_e(ie1)),
+             Operators.FindExactTime(intervals[ifl1].time_s(is1)),
+             Operators.FindExactTime(intervals[ifl2].time_e(ie2)),
+             Operators.FindExactTime(intervals[ifl2].time_s(is2))};
+  for (int i=3; i>=0; --i){
+    if (ip[i]<0) throw std::runtime_error("CTQMC: missing operator in two-pair removal");
+    const int original=ip[i];
+    for (int j=0; j<i; ++j) if (ip[j]<original) --ip[i];
+  }
+  Operators.Try_Remove_C_Cd(ip[0],ip[1],ip[2],ip[3]);
+  Number trial=ComputeTrace(state_evolution_left,state_evolution_right,0,
+                            Operators.size()-5,Operators,npraStates,cluster,-4);
+  if (trial.mantisa==0) return;
+  double r1=same ? TMD[ifl1].RemoveDetRatio(MD[ifl1],k1,is1,ie1,is2,ie2):MD[ifl1](ie1,is1);
+  double r2=same ? 1.:MD[ifl2](ie2,is2);
+  if (!std::isfinite(r1) || !std::isfinite(r2)) throw std::runtime_error("CTQMC: nonfinite two-pair removal ratio");
+  if (r1==0 || r2==0) return;
+  double log_q=same ? 2*log(static_cast<double>(k1))+2*log(k1-1.)-4*log(common::beta*dim1)
+                    : 2*log(k1/(common::beta*dim1))+2*log(k2/(common::beta*dim2));
+  double log_p=log(fabs(r1))+log(fabs(r2))+trial.exp_dbl()-matrix_element.exp_dbl()+log_q;
+  if (!(log(1-rand())<log_p)) return;
 
-      Operators.Remove_C_Cd(ipe2, ips2);
-      op_i = min(ipe2, ips2);
-      op_f = ipe2>ips2 ? ipe2-2 : ips2-1;
-      Number new_matrix_element2 = UpdateStateEvolution(state_evolution_left, state_evolution_right, state_evolution_copy, op_i, op_f, Operators, npraStates, cluster, Trace, Prob, -2, istep);
-      if (is1<is2) is2--;
-      if (ie1<ie2) ie2--;
-      if (!common::Qsvd) TMD[ifl].RemoveUpdate_Gf(MD[ifl], kn-1, is2, ie2, intervals[ifl], Mv);
-      double ratioD2 = TMD[ifl].RemoveUpdateMatrix(MD[ifl], kn-1, is2, ie2, intervals[ifl]);
-      intervals[ifl].RemoveExponents(is2,ie2);
-		
-      double ms_new = divide(new_matrix_element2,matrix_element);
-      if (fabs(fabs(ms)-fabs(ms_new))>1e-6) cerr<<"Matrix element not the same r2!"<<endl;
-      double ratioD_new = ratioD1*ratioD2;
-      if (fabs(fabs(ratioD_new)-fabs(ratioD))>1e-6) cerr<<"ratioD not the same!"<<endl;
-		
-      detD[ifl] *= ratioD1*ratioD2;
-      matrix_element = new_matrix_element2;
-      successful++;
-      successfullC[ifl]++;
-	    
-      InvalidateAverages();
-    }
+  Number old_trace=matrix_element;
+  double sorted1=1.,sorted2=1.;
+  bool rebuild=false;
+  if (same) rebuild=!TMD[ifl1].RemoveTwoUpdateMatrix(MD[ifl1],k1,is1,ie1,is2,ie2,sorted1);
+  else {
+    sorted1=TMD[ifl1].RemoveUpdateMatrix(MD[ifl1],k1,is1,ie1,intervals[ifl1]);
+    sorted2=TMD[ifl2].RemoveUpdateMatrix(MD[ifl2],k2,is2,ie2,intervals[ifl2]);
+  }
+  Operators.Remove_C_Cd(ip[0],ip[1]);
+  int op_sign=Operators.sign();
+  Operators.Remove_C_Cd(ip[2],ip[3]);
+  op_sign*=Operators.sign();
+  intervals[ifl1].RemoveExponents(is1,ie1);
+  if (same){ if (is1<is2) --is2; if (ie1<ie2) --ie2; }
+  intervals[ifl2].RemoveExponents(is2,ie2);
+  if (rebuild) TMD[ifl1].RebuildMatrix(MD[ifl1],k1-2,intervals[ifl1],tMD);
+  matrix_element=UpdateStateEvolution(state_evolution_left,state_evolution_right,state_evolution_copy,
+                                      0,Operators.size()-1,Operators,npraStates,cluster,Trace,Prob,-4,istep);
+  gsign*=sigP<0>(r1)*sigP<0>(r2)*sigP<0>(static_cast<double>(op_sign))*sigP<0>(matrix_element.mantisa)*sigP<0>(old_trace.mantisa);
+  detD[ifl1]*=sorted1;
+  if (!same) detD[ifl2]*=sorted2;
+  if (!common::Qsvd){
+    TMD[ifl1].CleanUpdateGf(MD[ifl1],intervals[ifl1].size()/2,intervals[ifl1],Mv,istep);
+    if (!same) TMD[ifl2].CleanUpdateGf(MD[ifl2],intervals[ifl2].size()/2,intervals[ifl2],Mv,istep);
+  }
+  ++successful; ++successfullC[ifl1];
+  ++two_pair_accepted[1][same ? 0:1];
+  if (Operators.size()==0) ++two_pair_empty_removals;
+  InvalidateAverages();
+  if (VerifyTwoPairs()) VerifyTwoPairState(istep);
+}
+
+template <class Rand>
+void CTQMC<Rand>::VerifyTwoPairState(long long istep)
+{
+  Number ref_trace=ComputeTraceFromScratch(Operators,npraStates,cluster);
+  if (ref_trace.mantisa==0 || fabs(divide(ref_trace,matrix_element)-1)>1e-8)
+    throw std::runtime_error("CTQMC two-pair check: signed local trace differs from full recomputation");
+  int reference_sign=DeterminantOperatorSign(intervals)*(ref_trace.mantisa>0 ? 1:-1);
+  for (int b=0; b<common::N_ifl; ++b){
+    function2D<double> reference,scratch;
+    Number det=TMD[b].RebuildMatrix(reference,intervals[b].size()/2,intervals[b],scratch);
+    reference_sign*=det.mantisa>0 ? 1:-1;
+    for (int i=0; i<reference.size_N(); ++i)
+      for (int j=0; j<reference.size_Nd(); ++j)
+        if (fabs(reference(i,j)-MD[b](i,j))>1e-8*(1+fabs(reference(i,j))))
+          throw std::runtime_error("CTQMC two-pair check: inverse differs from full recomputation");
+  }
+  if (reference_sign!=gsign){
+#ifdef AS
+    throw std::runtime_error("ctqmcf (-DAS) ignores negative weights; use ctqmc for this sign-changing problem");
+#else
+    throw std::runtime_error("CTQMC two-pair check: configuration sign differs from full recomputation");
+#endif
   }
 }
 
@@ -2251,6 +2308,11 @@ void CTQMC<Rand>::StoreCurrentStateFast(function1D<double>& aver_observables, lo
   // several accepted configurations may have come and gone; only the one
   // actually being sampled contributes to the estimator.
   if (averages_dirty) {
+    if (precise_probabilities_dirty) {
+      ComputePreciseProbability(Prob,matrix_element,state_evolution_left,state_evolution_right,
+                                Operators,npraStates,cluster,istep);
+      precise_probabilities_dirty=false;
+    }
     if (segment_probabilities_dirty) {
       Segment_FillProb(state_evolution_left, Operators, cluster, Trace, matrix_element, Prob);
       segment_probabilities_dirty = false;
@@ -2851,7 +2913,12 @@ double CTQMC<Rand>::sample(long long max_steps)
   for (long long i=0; i<max_steps; i++){
     if (common::PChangeOrder>rand() || i<common::warmup/2){// change order, in warmup one should reach average order
       int ifl = BathP.ifl(rand());
-      if (rand()>0.5){
+      // Do not consume an extra RNG value when TwoKinks=0.
+      if (common::TwoKinks>0 && rand()<common::TwoKinks){
+        int ifl2=BathP.ifl(rand());
+        if (rand()>0.5) Add_Two_Kinks(i,ifl,ifl2);
+        else Remove_Two_Kinks(i,ifl,ifl2);
+      } else if (rand()>0.5){
 	LOG(TRACE, i<<" Trying to add a kink: "<<ifl);
 	if (common::Segment) Segment_Add_One_Kink(i, ifl);
 	else Add_One_Kink(i, ifl);
@@ -2982,7 +3049,7 @@ double CTQMC<Rand>::sample(long long max_steps)
   }
   //outv.close();
 
-  double succM=0, succAR;
+  double succM=0, succAR=0;
   for (int ifl=0; ifl<common::N_ifl; ifl++){
     succM += successfullM[ifl];
     succAR += successfullC[ifl];
@@ -3003,6 +3070,19 @@ double CTQMC<Rand>::sample(long long max_steps)
     if (common::SampleVertex>0) (*xout)<<" t_vh="<<t_vh.elapsed();
     (*xout)<<endl;
 #endif  
+  }
+  if (common::TwoKinks>0){
+    (*yout)<<"Two-pair attempts: insert_same="<<two_pair_attempts[0][0]
+           <<" insert_cross="<<two_pair_attempts[0][1]
+           <<" remove_same="<<two_pair_attempts[1][0]
+           <<" remove_cross="<<two_pair_attempts[1][1]<<endl;
+    (*yout)<<"Two-pair accepted: insert_same="<<two_pair_accepted[0][0]
+           <<" insert_cross="<<two_pair_accepted[0][1]
+           <<" remove_same="<<two_pair_accepted[1][0]
+           <<" remove_cross="<<two_pair_accepted[1][1]
+           <<" empty_removals="<<two_pair_empty_removals<<endl;
+    if (VerifyTwoPairs()) (*yout)<<"Two-pair verification passed; zero-trace intermediates="
+                               <<two_pair_zero_intermediate<<endl;
   }
   // HERE YOU SHOULD CHECK GTAU VARIATION
   return aver_observables[0];
@@ -3053,73 +3133,54 @@ int Nmax_from_StatusFiles(int my_rank)
 template <class Rand>
 bool CTQMC<Rand>::RetrieveStatus(int my_rank, long long istep)
 {
-  string str;
   ifstream inp(NameOfFile("status",my_rank).c_str());
   if (!inp) return false;
-  getline(inp,str); // comment
-  int tN_ifl;
-  inp>>tN_ifl;
+  string str;
   getline(inp,str);
-  if (!inp) return false;
-
-  for (size_t ifl=0; ifl<intervals.size(); ifl++){
-    int dim = cluster.ifl_dim[ifl];
-    int nt;
-    inp>>nt;
+  int nblocks;
+  if (!(inp>>nblocks) || nblocks!=static_cast<int>(intervals.size()))
+    throw std::runtime_error("CTQMC: checkpoint bath-block count does not match cix");
+  getline(inp,str);
+  for (int b=0; b<nblocks; ++b){
+    int count;
+    if (!(inp>>count) || count<0) throw std::runtime_error("CTQMC: invalid checkpoint order");
     getline(inp,str);
-    if (!inp) {clog<<"Only partly restored file status."<<my_rank<<endl; break;}
-    if (nt<0 || nt>=intervals[ifl].fullsize()/2){cerr<<"Too many input times. Skipping...."<<endl; continue;}
-    for (int it=0; it<nt; it++){
-      double t_start, t_end;
-      inp>>t_start>>t_end;
-      if (t_start<0 || t_start>common::beta || t_end<0 || t_end>common::beta) {cerr<<"The times from starting file are wrong. Skipping..."<<endl; continue;}
-      int bfls, bfle;
-      inp>>bfls>>bfle;
-      if (bfls<0 || bfls>dim || bfle<0 || bfle>dim) {cerr<<"The baths from starting file are wrong. Skipping..."<<endl; continue;}
+    for (int i=0; i<count; ++i){
+      double ts,te;
+      int bs,be;
+      if (!(inp>>ts>>te>>bs>>be)) throw std::runtime_error("CTQMC: incomplete checkpoint");
       getline(inp,str);
-      
-      int kn = intervals[ifl].size()/2;// should be same as it!
-      int fls = cluster.fl_from_ifl[ifl][bfls];
-      int fle = cluster.fl_from_ifl[ifl][bfle];
-      
-      int is, ie;      
-      intervals[ifl].Find_is_ie(t_start, is, t_end, ie);// shoule be same as it
-      double ratioD = TMD[ifl].AddUpdateMatrix(MD[ifl], kn, t_start, is, bfls, t_end, ie, bfle, intervals[ifl],-1);
-
-      //if (isnan(ratioD)){
-      //	cout<<"ratioD="<<ratioD<<" t_start"<<t_start<<" t_end="<<t_end<<" bls="<<bfls<<" bfle="<<bfle<<" is="<<is<<" ie="<<ie<<" kn="<<kn<<endl;
-      //}
-      
-      pair<int,int> ipl = intervals[ifl].InsertExponents(t_start, is, bfls, t_end, ie, bfle);
-      
-      if (!common::Qsvd) TMD[ifl].AddUpdate_Gf(intervals[ifl], Mv,-1);
-      
-      pair<int,int> opt = Operators.Add_Cd_C(fls, t_start, fle, t_end, IntervalIndex(ifl, nIntervals::cd, ipl.first), IntervalIndex(ifl, nIntervals::c, ipl.second));
-      
-      int op_i = min(opt.first, opt.second);
-      int op_f = max(opt.first, opt.second);
-
-      Number new_matrix_element = UpdateStateEvolution(state_evolution_left, state_evolution_right, state_evolution_copy, op_i, op_f, Operators, npraStates, cluster, Trace, Prob, 2, istep, false);
-
-      gsign *= sigP<0>(ratioD*Operators.sign());
-      
-      detD[ifl] *= ratioD;
-      matrix_element = new_matrix_element;
+      if (!(ts>=0 && ts<=common::beta && te>=0 && te<=common::beta) || ts==te ||
+          bs<0 || bs>=cluster.ifl_dim[b] || be<0 || be>=cluster.ifl_dim[b] ||
+          Operators.FindExactTime(ts)>=0 || Operators.FindExactTime(te)>=0)
+        throw std::runtime_error("CTQMC: invalid checkpoint time or subflavor");
+      if (Operators.full()) Resize(static_cast<int>(Operators.max_size()*1.2+20));
+      int is,ie;
+      intervals[b].Find_is_ie(ts,is,te,ie);
+      pair<int,int> slots=intervals[b].InsertExponents(ts,is,bs,te,ie,be);
+      Operators.Add_Cd_C(cluster.fl_from_ifl[b][bs],ts,cluster.fl_from_ifl[b][be],te,
+                         IntervalIndex(b,nIntervals::cd,slots.first),IntervalIndex(b,nIntervals::c,slots.second));
     }
   }
-  gsign *= sigP<0>(matrix_element.mantisa);
-  
-  (*yout)<<"Old status retrieved with sign="<<gsign<<" and determinants ";
-  for (int ifl=0; ifl<common::N_ifl; ifl++){
-    (*yout)<<ifl<<":"<<detD[ifl]<<" ";
-    if (isnan(detD[ifl])) detD[ifl]=1.0;
-    // It can happen that detD is nan, because we set up the matrix through a series of steps adding two kinks at a time. If we have a configuration, which can not be reached in
-    // such steps (non-ergodic configuration for two kinks addition), than we will get ratio=0 at some step, and finally ratio=nan at the next step. Here we reset it, because
-    // for MC evolution, it is irrelevant.
+  // A legal checkpoint need not be reachable through finite-weight single-pair
+  // intermediates. Reconstruct its complete matrices and trace directly.
+  gsign=sigP<0>(static_cast<double>(DeterminantOperatorSign(intervals)));
+  for (int b=0; b<nblocks; ++b){
+    Number det=TMD[b].RebuildMatrix(MD[b],intervals[b].size()/2,intervals[b],tMD);
+    detD[b]=det.dbl();
+    gsign*=sigP<0>(det.mantisa);
+    if (!common::Qsvd) TMD[b].CleanUpdateGf(MD[b],intervals[b].size()/2,intervals[b],Mv,istep);
   }
+  matrix_element=UpdateStateEvolution(state_evolution_left,state_evolution_right,state_evolution_copy,
+                                      0,Operators.size()-1,Operators,npraStates,cluster,Trace,Prob,0,0,false);
+  if (matrix_element.mantisa==0 || !std::isfinite(matrix_element.exp_dbl()))
+    throw std::runtime_error("CTQMC: checkpoint has zero or nonfinite final local trace");
+  gsign*=sigP<0>(matrix_element.mantisa);
+  (*yout)<<"Old status retrieved with sign="<<gsign<<" and determinants ";
+  for (int b=0; b<nblocks; ++b) (*yout)<<b<<":"<<detD[b]<<" ";
   (*yout)<<endl;
   InvalidateAverages();
-  CleanUpdate(0);
+  if (VerifyTwoPairs()) VerifyTwoPairState(istep);
   return true;
 }
 
@@ -3776,7 +3837,7 @@ int main(int argc, char *argv[])
   double minD     = 0.0;         // determinant of hybrodization should always be larger than this number when accepting the step
   int    Ncout    = 500000;      // screen output for basic information every Ncout steps
   long long  Naver= 50000000000; // much more information about simulation every Naver steps
-  double TwoKinks = 0.;          // probability to add two kinks
+  double TwoKinks = 0.;          // fraction of order changes proposing two hybridization pairs
   int    GlobalFlip= -1;         // global flip is tried after GlobalFlip qmc steps
   double treshold = 1e-10;       // energy to throw away atomic states when creating new.cix for next iteration
   int  SampleGtau = -1;          // How often to sample for Gtau (if at all)
@@ -3963,6 +4024,14 @@ int main(int argc, char *argv[])
     cluster.BcastClusterData(my_rank, Master);
   }
 
+  if (!(TwoKinks>=0 && TwoKinks<1)){
+    cerr<<"TwoKinks must satisfy 0 <= TwoKinks < 1 (retain single-pair updates)."<<endl;
+    return 1;
+  }
+  if (TwoKinks>0){
+    Segment=0;
+    (*yout)<<"Two-pair updates use the general matrix trace (Segment=0)."<<endl;
+  }
   if (Segment<0){    // Segment was not yet initialized
     if (cluster.max_size==1) Segment=1; //Segment can be used
     else Segment=0;                     // otherwise it can not be used

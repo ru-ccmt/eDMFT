@@ -32,6 +32,36 @@ def case_directory(mode="STRT", charge="c"):
             os.chdir(old)
 
 
+class ResponseWorkerTests(unittest.TestCase):
+    def test_internal_fields_use_the_parent_fft_and_stock_core(self):
+        with case_directory() as directory:
+            root = directory / "dbin"
+            wi = directory / "stock"
+            root.mkdir()
+            wi.mkdir()
+            for path in (root/"lapw1", root/"liblapw_response.so", wi/"lcore"):
+                path.touch(mode=0o755)
+            files = {4:"sample.klist", 5:"sample.in1", 6:"sample.output1",
+                     10:"sample.vector", 11:"sample.energy", 18:"sample.vsp",
+                     19:"sample.vns", 20:"sample.struct", 21:"sample.scf1",
+                     55:"sample.vec", 71:"sample.nsh"}
+            Path("lapw1.def").write_text("".join(f"{k}, '{v}', 'old', 'formatted', 0\n"
+                                                 for k, v in files.items()))
+            Path("sample.scf0").write_text(":DFTPOT: FFT 21 22 31\n")
+            req = step.request("sample")
+            settings = step.analytic_workers("sample", req, root, wi, {}, False, False)
+            self.assertEqual(settings["field_fft"], [21,22,31])
+            self.assertEqual(settings["field_backend"], "edmft")
+            self.assertEqual(settings["scalar_band_solver"], "dftKS")
+            self.assertEqual(Path(settings["lcore_worker"]), (wi/"lcore").resolve())
+            self.assertNotIn("lapw0_worker", settings)
+            with self.assertRaisesRegex(ValueError, "lapw0_response"):
+                step.analytic_workers("sample", dict(req, w2k_steps=("lapw0",)), root, wi, {}, False, False)
+            Path("sample.scf0").write_text("native fields\n")
+            with self.assertRaisesRegex(ValueError, "FFT grid"):
+                step.analytic_workers("sample", req, root, wi, {}, False, False)
+
+
 class ExecutionTests(unittest.TestCase):
     def test_total_charge_only_does_not_respond(self):
         with case_directory("TOT"), patch.object(

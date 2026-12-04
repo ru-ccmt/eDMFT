@@ -44,6 +44,7 @@ class Potential:
             )
 
         parallel.root_call(prepare_hartree)
+        self.directions = [a.get("directions") for a in angular]
         self.atoms = []
         for a in range(s.nat):
             keys = [k for k in self.density.rad if k[0] == a]
@@ -55,7 +56,7 @@ class Potential:
                 functional=m["functional"],
                 harmonics=lm,
                 cubic=s.iatnr[a] > 0,
-                **angular[a],
+                **{k: v for k, v in angular[a].items() if k != "directions"},
             )
             self.atoms.append((keys, grid))
 
@@ -107,7 +108,7 @@ class Potential:
             )
         return d
 
-    def coulomb(self, d):
+    def coulomb(self, d, *, save_stars=False):
         """Electron and nuclear multipoles share the same periodic Poisson solve."""
         h, s = self.hartree, self.structure
         radial, stars = h._split(d.vector())
@@ -119,6 +120,8 @@ class Potential:
             ]
         )
         p = h.diagonal * stars + h.A @ (h.S @ (nuclei - moments) + h.D @ stars)
+        if save_stars:
+            self.coulomb_stars = p
         boundary = (h.B @ p).real
         mt = []
         for (a, l, m), op, c, b in zip(h.keys, h.radial, radial, boundary):
@@ -128,24 +131,39 @@ class Potential:
             mt.append(value)
         return np.concatenate(mt + [h.reanalysis.action(p).view(float)])
 
-    def evaluate(self, d, *, energy=False):
+    def evaluate(self, d, *, energy=False, stress=False):
         par = self.parallel
         t = perf_counter()
-        coulomb = par.root_call(lambda: self.coulomb(d))
+        if stress and (not energy or any(v is None for v in self.directions)):
+            raise ValueError("density stress requires case geometry, angular directions and SCF energy")
+        coulomb = par.root_call(lambda: self.coulomb(d, save_stars=stress))
+        if stress:
+            from dftPot.dftpot_stress import (sphere_virial, crystal_sphere_sum,
+                                              interstitial_coulomb)
+            sphere_terms = np.zeros((self.structure.nat, 3, 3))
+            coulomb_field = d.from_vector(coulomb)
         t1 = perf_counter()
         quantity = "both" if energy else "potential"
         mt = {}
         mt_energy = {}
-        for keys, grid in self.atoms:
+        for a, (keys, grid) in enumerate(self.atoms):
             rows = slab(grid.nr, par.rank, par.size)
             rho = np.column_stack([d.rad[k] for k in keys])
-            points = grid.central_slab(rho, rows, quantity=quantity)
+            fields = grid.fields(rho, rows)
+            if stress:
+                v = np.column_stack([coulomb_field.rad[k] for k in keys])
+                sphere_terms[a] = sphere_virial(grid, self.directions[a], fields, v,
+                                                self.structure.Znuc[a], rows)
+            points = grid._point(fields, rows, quantity)
+            del fields
             values = points[..., 0] if energy else points
             coeff = all_rows(par, grid.coefficients(values, rows), grid.nr)
             mt.update(zip(keys, coeff.T))
             if energy:
                 coeff = all_rows(par, grid.coefficients(points[..., 1], rows), grid.nr)
                 mt_energy.update(zip(keys, coeff.T))
+        if stress:
+            sphere_terms = par.sum(sphere_terms)
         t2 = perf_counter()
         # FFT and small multipole solve run once. The expensive nine-gradient
         # stencil and XC evaluation are distributed over three-dimensional tiles.
@@ -166,15 +184,18 @@ class Potential:
             return getattr(ir, "fit", None), ir.offsets
 
         fit, offsets = par.root_call(prepare_fft)
-        points = interstitial_points(
+        need_metric = stress and m["functional"] in PBE_PARAMETERS
+        result = interstitial_points(
             par,
             ir.density if par.root else None,
             m["fft_shape"],
             offsets,
             fit,
             m["functional"],
-            quantity,
+            "both_metric" if need_metric else quantity,
+            mask=ir.reanalysis.mask_real if need_metric and par.root else None,
         )
+        points, xc_metric = result if need_metric else (result, None)
         ir_coeff = par.root_call(
             lambda: ir.reanalysis.action(
                 ir.select(ir.average(points[..., 0] if energy else points))
@@ -200,6 +221,17 @@ class Potential:
                     self.hartree, self.structure, coulomb
                 )
                 n = pair.density_vector(d)
+                if stress:
+                    tensor = crystal_sphere_sum(self.structure, sphere_terms)
+                    tensor += interstitial_coulomb(self.hartree, self.coulomb_stars,
+                                                    np.array(list(d.pw.values())))
+                    tensor += np.eye(3) * pair.value(n, exc - xc)
+                    tensor /= self.lattice.volume
+                    if xc_metric is not None:
+                        tensor -= xc_metric
+                    if not np.isfinite(tensor).all():
+                        raise ValueError("nonfinite density stress")
+                    self.stress = (tensor + tensor.T) / 2
                 return pair.value(n, exc - xc - reg / 2) + boundary @ reg + constant
 
             self.energy_ry = float(par.root_call(density_energy))
@@ -251,7 +283,7 @@ def main():
     parser.add_argument("--struct", type=Path, help="structure belonging to --charge")
     parser.add_argument("--mpi", action="store_true")
     parser.add_argument(
-        "--scf", type=Path, help="write a charge-only SCF0 energy record for MIXER"
+        "--scf", type=Path, help="write SCF0 energy and the density stress when case.in0 requests STR"
     )
     parser.add_argument("--forces", action="store_true", help="include the electrostatic force at each nucleus in SCF0")
     args = parser.parse_args()
@@ -262,16 +294,20 @@ def main():
     if bool(args.charge) != bool(args.struct):
         parser.error("--charge and --struct must be supplied together")
     par = ResponseParallel.world() if args.mpi else ResponseParallel()
+    stress = False
     if args.case:
         from dftPot.dftpot_geometry import case_geometry
 
-        pot = Potential(case_geometry(args.directory, args.case, args.fft), par)
+        if args.scf:
+            header = (args.directory / (args.case + ".in0")).read_text().splitlines()[0]
+            stress = header.split()[0].upper() == "STR"
+        pot = Potential(case_geometry(args.directory, args.case, args.fft, stress=stress), par)
     else:
         if args.fft or args.wien_output:
             parser.error("--fft and --wien-output require --case")
         pot = Potential.from_archive(args.potential_core, par)
     d = pot.read_charge(args.charge, args.struct) if args.charge else pot.density
-    coulomb, xc, times = pot.evaluate(d, energy=bool(args.scf))
+    coulomb, xc, times = pot.evaluate(d, energy=bool(args.scf), stress=stress)
     if par.root:
         if not np.all(np.isfinite(coulomb + xc)):
             raise ValueError("nonfinite total Kohn-Sham potential")
@@ -287,7 +323,9 @@ def main():
                     last = int(match[1])
             iteration = last % 999 + 1
             rows = ""
-            if args.forces:
+            # Native LAPW0 also reports the dipole field for a TOT header.
+            # A scheduled DMFT force measurement can use a private IN2.
+            if args.forces or any(abs(l) == 1 for _, l, _ in d.rad):
                 from lapw_force_io import force_rows
 
                 # Near a nucleus V_coul contains its electric field in the
@@ -301,9 +339,14 @@ def main():
                         if (a, l, m) in field.rad:
                             force[a, j] = scale * field.rad[a, l, m][0]
                 rows = force_rows("FHF", force)
+            if stress:
+                rows += ":STRESS (Ry/Bohr^3)\n"
+                for i, row in enumerate(pot.stress, 1):
+                    rows += f":STR_DENS{i:03d}:  " + "".join(f"{v:20.12f}" for v in row) + "\n"
             args.scf.write_text(
                 f":ITE{iteration:03d}:{iteration:3d}. ITERATION\n"
                 f":DFTPOT: FFT {' '.join(map(str, pot.metadata['fft_shape']))}\n"
+                f":IFFT  : FFT-parameters: {' '.join(map(str, pot.metadata['fft_shape']))}\n"
                 f":NATO : {pot.structure.nat:4d} INDEPENDENT ATOMS\n"
                 f":VOL  : UNIT CELL VOLUME = {pot.lattice.volume:16.8f}\n"
                 f":DEN  : DENSITY INTEGRAL  =   {pot.energy_ry:20.10f}   (Ry)\n" + rows

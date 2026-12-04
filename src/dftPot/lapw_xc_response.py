@@ -56,7 +56,9 @@ def unpolarized_xc(
     low-density fallbacks; replacing them by another library's PBE would
     differentiate a different implemented map. Supports the standard LDA, PBE and PBEsol choices.
     """
-    if quantity not in ("potential", "energy_per_electron", "both"):
+    # both_metric returns the usual (potential, energy) array and the
+    # gradient coefficient separately so only the first two fields are gathered.
+    if quantity not in ("potential", "energy_per_electron", "both", "metric", "both_metric"):
         raise ValueError("invalid XC quantity")
     if functional != "LDA" and functional not in PBE_PARAMETERS:
         raise NotImplementedError("only native LDA, PBE and PBEsol supported")
@@ -66,6 +68,8 @@ def unpolarized_xc(
     lda_x = -2 * (3 / np.pi * np.where(rho.real >= 2e-12, rho, 2e-12)) ** (1 / 3)
     lda_e = 0.75 * lda_x
     if functional == "LDA":
+        if quantity == "metric":
+            return np.zeros_like(rho)
         rs = (0.75 / (np.pi * rho)) ** (1 / 3)
         ec, ecrs = _gcor(rs)
         if quantity != "potential":
@@ -74,6 +78,8 @@ def unpolarized_xc(
                 return energy
         vc = ec - rs * ecrs / 3
         potential = np.where(active, lda_x + np.where(rho.real > charge_cut, 2 * vc, 0), 0)
+        if quantity == "both_metric":
+            return np.stack((potential, energy), axis=-1), np.zeros_like(rho)
         return np.stack((potential, energy), axis=-1) if quantity == "both" else potential
     kf = (29.6088132032680758565 * rho) ** (1 / 3)
     rs = 1.91915829267751300662 / kf
@@ -111,6 +117,15 @@ def unpolarized_xc(
     bec = b * b * (delta / b + 1) / beta
     q8 = q5 * q5 + delta * q4 * q5 * t2
     q9 = 1 + 2 * b * t2
+    if quantity in ("metric", "both_metric"):
+        # Twice d[n epsilon_xc (Ry)]/d|grad n|^2 on the same active
+        # branch as VXCLM2. PBE exchange is spin scaled, n_up=n_dn=n/2.
+        exchange = ex * mu / ((2 * kf)**2 * rho * p0**2)
+        correlation = beta * q9 / (q8 * twoks**2 * rho)
+        enabled = active & ~cut & (rho.real > 2 * charge_cut) & (rho.real >= 4e-9)
+        metric = np.where(enabled, 4 * (exchange + correlation), 0)
+        if quantity == "metric":
+            return metric
     hb = -beta * b * t4 * t2 * (2 + b * t2) / q8
     hrs = -rs / 3 * hb * bec * ecrs
     hbt = (
@@ -152,6 +167,8 @@ def unpolarized_xc(
     result = np.where(rho.real <= 2 * charge_cut, lda_x + 2 * vc, result)
     result = np.where(rho.real < 4e-9, lda_x + 2 * vc, result)
     potential = np.where(active, result, 0)
+    if quantity == "both_metric":
+        return np.stack((potential, energy), axis=-1), metric
     return np.stack((potential, energy), axis=-1) if quantity == "both" else potential
 
 

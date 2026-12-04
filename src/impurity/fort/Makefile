@@ -31,9 +31,9 @@ symmetr.so : symmetr.f90 rot_mat0.f90 rot_mat1.f90
 	$(CMP) $(F2PL) -c symmetr.f90 rot_mat1.f90 rot_mat0.f90 -m symmetr $(F2PY_LAPACK) -L. -linalg
 	mv symmetr.*so symmetr.so
 
-strns.so : strns.f90
-	$(CMP) $(F2PL) -c $? -m strns -L. -lclebsch
-	mv strns.*so strns.so
+strns.so : strns.f90 libclebsch.a
+	$(CMP) $(F2PL) -c $< -m strns -L"$(CURDIR)" -lclebsch
+	mv strns.*.so strns.so
 
 transb.so : transb.f90
 	$(CMP) $(F2PL) -c $? -m transb  $(F2PY_LAPACK) -L. -lSk -linalg -lminim
@@ -66,9 +66,9 @@ mix.so : mix.f90
 	$(CMP) $(F2PL) -c mix.f90 -m mix $(F2PY_LAPACK)
 	mv mix.*so mix.so 
 
-ldau.so : ldau.f90
-	$(CMP) $(F2PL) -c ldau.f90 -m ldau -L. -lclebsch
-	mv ldau.*so ldau.so
+ldau.so : ldau.f90 libclebsch.a
+	$(CMP) $(F2PL) -c ldau.f90 -m ldau -L"$(CURDIR)" -lclebsch
+	mv ldau.*.so ldau.so
 
 brd.so : brd.f90
 	$(CMP) $(F2PL) -c brd.f90 -m brd

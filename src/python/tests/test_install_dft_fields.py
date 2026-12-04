@@ -20,6 +20,7 @@ class FieldInstallTests(unittest.TestCase):
                 directory = src / package
                 directory.mkdir(parents=True)
                 (directory / f"{entry}.py").write_text("def main():\n    print(__name__)\n")
+            (src / "dftPot" / "lebedev_rules.npz").write_bytes(b"grid data")
             (src / "dftCore").mkdir()
             (src / "dftCore" / "dft_core_states.py").write_text("current = True\n")
             installer_copy = src / installer.name
@@ -35,6 +36,7 @@ class FieldInstallTests(unittest.TestCase):
             for _ in range(2):
                 subprocess.run([sys.executable, installer_copy, dest], check=True)
 
+            self.assertEqual((dest / "dftPot" / "lebedev_rules.npz").read_bytes(), b"grid data")
             self.assertEqual(list(old.iterdir()), [])
             env = dict(os.environ, PYTHONPATH=str(dest))
             subprocess.run(

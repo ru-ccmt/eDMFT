@@ -13,9 +13,11 @@ writes the newly mixed density to ``case.clmsum``.  Use ``--replace`` to create
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -144,7 +146,20 @@ def merge(case: str, components: list[Path], replace: bool) -> Path:
     destination = Path(f"{case}.scf")
     old_mode = destination.stat().st_mode if destination.exists() else None
     from stress_response_publish import response_rows, mark_published
-    current_iteration = '\n'.join(p.read_text() for p in components)
+    # A magnetic DMFT channel is a complete spin mapping. Use exactly the
+    # same averaged extensive quantities as run_dmft.py in this manual path.
+    state = Path(case + ".stress_response.status.json")
+    status = json.loads(state.read_text()) if state.is_file() else {}
+    magnetic = status.get("status") == "complete" and status.get("physical_policy", {}).get("magnetic")
+    if magnetic:
+        from scf_merge import current_scf
+        if not nonempty(Path(case + ".scf2dn")):
+            raise ValueError("missing second magnetic DMFT charge output " + case + ".scf2dn")
+        current_iteration = current_scf(case, dict(updn=detect_spin_polarized(case), m_extn="dn"))
+    else:
+        current_iteration = ''.join(
+            f"\n------- {label(p, case)} --------\n" + p.read_text().rstrip("\n") + "\n" for p in components)
+
     correction = response_rows(case, current_iteration)
 
     fd, temporary_name = tempfile.mkstemp(
@@ -162,17 +177,7 @@ def merge(case: str, components: list[Path], replace: bool) -> Path:
                         if previous.read(1) != b"\n":
                             output.write(b"\n")
 
-            for component in components:
-                header = f"\n------- {label(component, case)} --------\n"
-                output.write(header.encode("utf-8"))
-                with component.open("rb") as source:
-                    shutil.copyfileobj(source, output)
-                if component.stat().st_size:
-                    with component.open("rb") as source:
-                        source.seek(-1, os.SEEK_END)
-                        if source.read(1) != b"\n":
-                            output.write(b"\n")
-
+            output.write(current_iteration.encode("utf-8"))
             output.write(correction.encode('utf-8'))
             output.flush()
             os.fsync(output.fileno())
@@ -237,6 +242,8 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="show the detected case and input order without writing case.scf",
     )
+    parser.add_argument("--mixer", action="store_true",
+                        help="run WIEN mixer and append its validated output to case.scf")
     return parser.parse_args()
 
 
@@ -269,7 +276,14 @@ def main() -> int:
     print("Prepared mixer history:")
     for source, backup in backups:
         print(f"  {source} -> {backup}")
-    print(f"Now run: x mixer -f {case}")
+    if options.mixer:
+        from scf_merge import scfm
+        root = os.environ.get("WIENROOT")
+        executable = str(Path(root) / "x") if root else "x"
+        subprocess.run([executable, "mixer", "-f", case], check=True)
+        scfm(None, case, root)
+    else:
+        print(f"Now run: x mixer -f {case}")
     return 0
 
 
