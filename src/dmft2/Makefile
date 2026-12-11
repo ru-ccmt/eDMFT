@@ -78,6 +78,7 @@ adaptive_matsubara.o: splines.o
 l2main.o cmp_dmft_weights.o: adaptive_matsubara.o
 # The self-energy embedding routines and the Fermi module live in l2mainSubs.
 l2main.o cmp_dmft_weights.o: l2mainSubs.o
+mod_mpi.o: dmfts.o
 init_energy_file.o l2mainSubs.o dmft2.o: mod_mpi.o
 
 # Scalar-relativistic stress operators share the lifetime of the ATPAR basis.
@@ -104,3 +105,10 @@ check-rela-operator: dmft2
 	done
 
 structure.o: ../includes/read_precise_positions.inc
+
+# Workers have no local indmf2. Exercise a charge, EF and insulating-mode switch.
+.PHONY: check-indmf2-mpi
+check-indmf2-mpi: mod_mpi.o dmfts.o modules.o structure.o angle.o outerr.o
+	@set -e; trial_dir=$$(mktemp -d); trap 'rm -rf "$$trial_dir"' EXIT; \
+	$(FORT) $(FFLAGS) -o "$$trial_dir/check" tests/test_indmf2_mpi.f90 $^; \
+	cd "$$trial_dir"; mpirun -n 4 ./check

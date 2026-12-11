@@ -14,7 +14,7 @@ public:
   void SetIstate(int istate_){istate=istate_;}
   void Evolve(const NState& C0, const ClusterData& cluster, const funProxy<double>& exp_);
   void apply(const functionb<function2D<double> >& FM, const functionb<int>& Fi, const NState& C);
-  bool empty() const;
+  bool empty(double cutoff=common::minF) const;
   void Print(ostream& out) const;
   Number TraceProject(const NState& s) const;
   Number Project_to_Pra(const NState& s, functionb<Number>& Proj) const;

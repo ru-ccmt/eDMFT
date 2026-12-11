@@ -64,19 +64,24 @@ MODULE dmfts
   LOGICAL :: Q_ETOT
   INTEGER :: recomputeEF
 CONTAINS
-  SUBROUTINE Read_indmf2(fh)
+  SUBROUTINE Read_indmf2(fh, ios, message)
     ! Reads input file case.indmf2
     IMPLICIT NONE
-    INTEGER, intent(in) :: fh  ! should be 2
+    INTEGER, intent(in) :: fh
+    INTEGER, intent(out) :: ios
+    CHARACTER(*), intent(out) :: message
     ! locals
     REAL*8,PARAMETER       :: Ry2eV= 13.60569253d0
     
-    READ(fh,*) ! comment: mode and the current chemical potential
-    READ(fh,*) mode, DM_EF, recomputeEF, mixEF, Q_ETOT, Temperature
+    READ(fh,*,iostat=ios,iomsg=message) ! comment: mode and the current chemical potential
+    if (ios/=0) return
+    READ(fh,*,iostat=ios,iomsg=message) mode, DM_EF, recomputeEF, mixEF, Q_ETOT, Temperature
+    if (ios/=0) return
     DM_EF = DM_EF/Ry2eV
     WL=1.0
     IF (recomputeEF.GT.1) THEN
-       READ(fh,*) WL
+       READ(fh,*,iostat=ios,iomsg=message) WL
+       if (ios/=0) return
     ENDIF
     WL = WL/Ry2eV
   END SUBROUTINE Read_indmf2

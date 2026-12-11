@@ -111,12 +111,12 @@ inline void NState::apply(const functionb<function2D<double> >& FM, const functi
 }
 
 
-inline bool NState::empty() const
+inline bool NState::empty(double cutoff) const
 {
   if (istate==0) return true;
   for (int i=0; i<M.size_N(); i++)
     for (int j=0; j<M.size_Nd(); j++)
-      if (fabs(M(i,j))>common::minF) return false;
+      if (fabs(M(i,j))>cutoff) return false;
   return true;
 }
 

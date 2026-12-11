@@ -19,6 +19,11 @@
 //  Frequency dependent interaction
 //
 #include <cstdlib>
+#include <memory>
+
+namespace integrated_segment { class PairedBath; }
+#include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <cmath>
 #include <iostream>
@@ -39,6 +44,8 @@
 #include "number.h"
 #include "mpi.h"
 #include "common.h"
+#include "correlated_pairs.h"
+#include "quartet_gaps.h"
 #include "intervals.h"
 #include "svdfunc.h"
 #include "matrixm.h"
@@ -89,6 +96,22 @@ bool VerifyTwoPairs()
   return enabled;
 }
 
+struct QuartetEndpointList {
+  vector<double> time;
+  vector<int> index;
+};
+inline QuartetEndpointList QuartetEndpoints(const nIntervals& intervals,int type,int flavor) {
+  QuartetEndpointList result;
+  for (int i=0;i<intervals.size()/2;++i)
+    if (intervals.btype(type,i)==flavor) {
+      result.time.push_back(intervals.time(type,i)); result.index.push_back(i);
+    }
+  return result;
+}
+inline void QuartetInsertTime(vector<double>& times,double t) {
+  times.insert(std::lower_bound(times.begin(),times.end(),t),t);
+}
+
 template <class Rand>
 class CTQMC{
   Rand& rand;                     // random number generator
@@ -104,6 +127,7 @@ private:
   vector<function2D<double> > MD; // matrix of the inverse of delta which is needed to compute local Green's function
   vector<MatrixM> TMD;            // class which manipulates matrix of deltas and local green's function
 public:  
+  vector<unique_ptr<spline1D<double>>> bathStorage;
   vector<function2D<spline1D<double>* > > Deltat; // Delta in imaginary time but in matrix form (needed for non-diagonal cases)
   mesh1D tau;                     // imaginary time mesh
 private:  
@@ -177,11 +201,11 @@ public:
 private:
   Timer t_trial1, t_trial2, t_trial3, t_accept;
   Timer t_nj, t_fgf, t_vh, t_f, t_g;
-  vector<vector<EstimatorKnot> > estimator_knots;
+  vector<vector<SplineWeight> > green_knots, insertion_knots;
   vector<int> spline_lookup;
   int pending_spline_samples = 0;
   bool reference_svd_measurement = false;
-  void MeasureSplinePair(int sign);
+  template<bool with_insertion> void MeasureSpline(int sign);
   void FlushSplineMeasurements();
   // For a surviving atomic trace state, its normalized weight is common to
   // all operator insertions in one Monte Carlo configuration.
@@ -200,11 +224,19 @@ public:
 	const vector<pair<double,double> >& ah, int nom, int nomv, int nomb, int nOm, int Ntau, double minM, double minD, bool IamMaster);
   ~CTQMC();
   
-  double sample(long long max_steps); // main function which does the Monte Carlo sampling
+  double exchange_probability=0.;
+  vector<ExchangeChannel> exchange_channels;
+  long long exchange_attempts=0, exchange_candidates=0, exchange_accepted=0;
+  void ExchangeQuartet(long long step);
+  double targeted_fraction=0.;
+  vector<GapQuartetChannel> quartet_channels;
+  void sample(long long max_steps); // main function which does the Monte Carlo sampling
  
   void RecomputeCix(); // tried to find better atomic base for the next iteration
   void ComputeFinalAverage(function1D<double>& mom, double& nf, double& TrSigma_G, double& Epot, double& Ekin); // From atomic probabilities computes various zero time quantities
   
+  void SampleIntegrated(long long steps,const std::string& flavors,int rank,bool earlyReject,int checkNom,double energyRelTol,
+                        double spikeCutoff,const std::string& spikeChannels,unsigned measurementSeed, integrated_segment::PairedBath* paired);
   bool SaveStatus(int my_rank);     // saves all kinks to disc for shorter warmup in the next step
   bool RetrieveStatus(int my_rank, long long istep); // retrieves all kinks from disc
   void Resize(int newNmax);
@@ -226,9 +258,21 @@ private:
   void Add_One_Kink(long long istep, int ifl);
   void Remove_One_Kink(long long istep, int ifl);
   void Move_A_Kink(long long istep, int ifl);
-  void Add_Two_Kinks(long long istep, int ifl1, int ifl2);
-  void Remove_Two_Kinks(long long istep, int ifl1, int ifl2);
+  void Add_Two_Kinks(long long istep, int ifl1, int ifl2, int bfl1=-1, int bfl2=-1,
+                     const GapQuartetChannel* channel=nullptr,bool crossed=false);
+  void Remove_Two_Kinks(long long istep, int ifl1, int ifl2, int bfl1=-1, int bfl2=-1,
+                     const GapQuartetChannel* channel=nullptr,bool crossed=false);
+  void ProposeTwoKinks(long long istep,int first_bath);
+  void CountChannelTransfer(int direction,int a,int sa,int ea,int b,int sb,int eb);
+  long long target_attempts[2][2]={}, target_accepted[2][2]={};
+  long long matched_accepted[2]={};
+  long long target_long_pairs[2]={};
   void VerifyTwoPairState(long long istep);
+  vector<pair<int,int>> correlated_flavors;
+  long long correlated_attempts[2]={}, correlated_accepted[2]={};
+  long long gap_attempts[2]={}, gap_accepted[2]={};
+  struct { long long attempts=0, accepted=0; } kink_moves, interval_exchanges;
+  long long single_attempts[2]={}, single_accepted[2]={};
   long long two_pair_attempts[2][2] = {};
   long long two_pair_accepted[2][2] = {};
   long long two_pair_zero_intermediate = 0, two_pair_empty_removals = 0;
@@ -267,49 +311,26 @@ public:
   AlgorithmType_t AlgorithmType;
 };
 
-template <class Rand>
-CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nmax, const mesh1D& iom_large, const function2D<dcomplex>& Deltaw, SVDFunc& svd_,
-		   const vector<pair<double,double> >& ah, int nom, int nomv_, int nomb, int nOm_, int Ntau, double minM, double minD, bool IamMaster) :
-  rand(rand_), cluster(cluster_), BathP(BathP_), intervals(common::N_ifl), Operators(Nmax, cluster),
-  npraStates(cluster.nsize), state_evolution_left(cluster.nsize,Nmax), state_evolution_right(cluster.nsize,Nmax),state_evolution_copy(Nmax),
-  MD(common::N_ifl), TMD(common::N_ifl), Deltat(cluster.N_ifl), Trace(cluster.nsize), detD(common::N_ifl),
-  svd(svd_), histogram(Nmax),
-  Naver(0), observables(4), aver_observables(4),
-  Prob(cluster.nsize,common::max_size), AProb(cluster.nsize,common::max_size),
-  kaver(common::N_ifl), nsusc(2), NGta(0), 
-  successful(0), dtau(Nmax+1),
-  nomv(nomv_), nOm(nOm_),
-  NGtv(0), gsign(1), asign(0), asign_fast(0), ratio_minM(minM), ratio_minD(minD), successfullC(common::N_ifl), successfullM(common::N_ifl)
+// The live and reference determinants must use identical Fourier transforms,
+// diagonal causality treatment and Nambu signs. The caller owns the splines.
+static void BuildBathSplines(const ClusterData& cluster, int Ntau, mesh1D& tau,
+                             const mesh1D& iom_large, const function2D<dcomplex>& Deltaw,
+                             const vector<pair<double,double>>& ah, double minDeltat,
+                             vector<function2D<spline1D<double>*>>& Deltat,
+                             vector<unique_ptr<spline1D<double>>>& storage)
 {
-
-  //cerr<<"Zatom="<<cluster.Zatom<<" log(Zatom)="<<cluster.Zatom.exp_dbl()<<endl;
-  //(*xout)<<"log(Zatom)="<<cluster.Zatom.exp_dbl()<<endl;
-  
-  // all atomic states are generated
-  for (int j=0; j<npraStates.size(); j++) npraStates[j].SetPraState(j,cluster);
-  const char* reference_segment = std::getenv("CTQMC_REFERENCE_SEGMENT");
-  if (common::Segment && !(reference_segment && std::string(reference_segment) == "1"))
-    PrepareSegmentBasis();
-  if (common::Segment && IamMaster)
-    (*yout) << "Segment trial trace: "
-            << (fock_state.empty() ? "full atomic trace" : "local action with full-trace fallback") << endl;
-
-
-  successfullC=0; successfullM=0;
-  histogram=0;
-
-  {
     vector<spline1D<double> > Delta(cluster.N_unique_fl);// Delta in imaginary time
     //vector<function1D<double> > Delta(cluster.N_unique_fl);// Delta in imaginary time
     DeltaFourier(Ntau, common::beta, tau, Delta, iom_large, Deltaw, ah);
   
-    int ibath=0;
+
     int ntau=tau.size();
     for (int ifl=0; ifl<cluster.N_ifl; ifl++){
       Deltat[ifl].resize(cluster.ifl_dim[ifl],cluster.ifl_dim[ifl]);
       for (int i1=0; i1<cluster.ifl_dim[ifl]; i1++){
 	for (int i2=0; i2<cluster.ifl_dim[ifl]; i2++){
-	  Deltat[ifl][i1][i2] = new spline1D<double>(Ntau);
+	  storage.emplace_back(new spline1D<double>(Ntau));
+          Deltat[ifl][i1][i2] = storage.back().get();
 	  int ib = cluster.tfl_index[ifl][i1][i2];
 	  int fl = cluster.bfl_index[ifl][ib];
 	  if (i1==i2){
@@ -324,7 +345,7 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
 	    for (int it=0; it<tau.size()-1; it++){
 	      for (int ix=0; ix<Nx; ix++){
 		//double x = tau[it]+(tau[it+1]-tau[it])*ix/(Nx-1.0);
-		if ( Delta[fl](intpar(it, ix/(Nx-1.0)))>-common::minDeltat){
+		if ( Delta[fl](intpar(it, ix/(Nx-1.0)))>-minDeltat){
 		  first=it;
 		  goto break_me_first;
 		}
@@ -335,7 +356,7 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
 	    for (int it=tau.size()-1; it>0; it--){
 	      for (int ix=0; ix<Nx; ix++){
 		//double x = tau[it]+(tau[it-1]-tau[it])*ix/(Nx-1.0);
-		if ( Delta[fl](intpar(it-1, 1.0-ix/(Nx-1.0)))>-common::minDeltat){
+		if ( Delta[fl](intpar(it-1, 1.0-ix/(Nx-1.0)))>-minDeltat){
 		  last=it;
 		  goto break_me_last;
 		}
@@ -344,19 +365,19 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
 	    break_me_last:
 	    bool FoundPositive = (first<=last);
 	    if (FoundPositive){
-	      for (int it=first; it<=last; it++) Delta[fl][it] = -common::minDeltat; // changed 18.10.2008
+	      for (int it=first; it<=last; it++) Delta[fl][it] = -minDeltat; // changed 18.10.2008
 	      // we should avoid ringing of the spine, hence make the drop gradual.
-	      Delta[fl][first] = (Delta[fl][first-1]+Delta[fl][first])/3.;
-	      if (first+1<last) Delta[fl][first+1] = (Delta[fl][first-1]+Delta[fl][first])/21.;
-	      if (first+2<last) Delta[fl][first+2] = (Delta[fl][first-1]+Delta[fl][first])/150.;
-	      Delta[fl][last] = (Delta[fl][last]+Delta[fl][last+1])/3.;
-	      if (last-1>first) Delta[fl][last-1] = (Delta[fl][last]+Delta[fl][last+1])/21.;
-	      if (last-2>first) Delta[fl][last-2] = (Delta[fl][last]+Delta[fl][last+1])/150.;
+	      Delta[fl][first] = (Delta[fl][max(0,first-1)]+Delta[fl][first])/3.;
+	      if (first+1<last) Delta[fl][first+1] = (Delta[fl][max(0,first-1)]+Delta[fl][first])/21.;
+	      if (first+2<last) Delta[fl][first+2] = (Delta[fl][max(0,first-1)]+Delta[fl][first])/150.;
+	      Delta[fl][last] = (Delta[fl][last]+Delta[fl][min(ntau-1,last+1)])/3.;
+	      if (last-1>first) Delta[fl][last-1] = (Delta[fl][last]+Delta[fl][min(ntau-1,last+1)])/21.;
+	      if (last-2>first) Delta[fl][last-2] = (Delta[fl][last]+Delta[fl][min(ntau-1,last+1)])/150.;
 	    }
 	    for (int it=0; it<tau.size(); it++){ // check ones more
-	      if (Delta[fl][it]>-common::minDeltat){
+	      if (Delta[fl][it]>-minDeltat){
 		FoundPositive=true;
-		Delta[fl][it] = -common::minDeltat;
+		Delta[fl][it] = -minDeltat;
 	      }
 	    }
 	    //if (FoundPositive) cout<<"Found it "<<ifl<<" "<<FoundPositive<<endl;
@@ -388,12 +409,57 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
 	  double dfn = df1 + (df2-df1)*(common::beta-x1)/(x2-x1);  // extrapolated derivative
 	  Dc.splineIt(tau,df0,dfn);
 
-	  ibath++;
+	
 	}
       }
     }
   }
+
+template <class Rand>
+CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nmax, const mesh1D& iom_large, const function2D<dcomplex>& Deltaw, SVDFunc& svd_,
+		   const vector<pair<double,double> >& ah, int nom, int nomv_, int nomb, int nOm_, int Ntau, double minM, double minD, bool IamMaster) :
+  rand(rand_), cluster(cluster_), BathP(BathP_), intervals(common::N_ifl), Operators(Nmax, cluster),
+  npraStates(cluster.nsize), state_evolution_left(cluster.nsize,Nmax), state_evolution_right(cluster.nsize,Nmax),state_evolution_copy(Nmax),
+  MD(common::N_ifl), TMD(common::N_ifl), Deltat(cluster.N_ifl), Trace(cluster.nsize), detD(common::N_ifl),
+  svd(svd_), histogram(Nmax),
+  Naver(0), observables(4), aver_observables(4),
+  Prob(cluster.nsize,common::max_size), AProb(cluster.nsize,common::max_size),
+  kaver(common::N_ifl), nsusc(2), NGta(0), 
+  successful(0), dtau(Nmax+1),
+  nomv(nomv_), nOm(nOm_),
+  NGtv(0), gsign(1), asign(0), asign_fast(0), ratio_minM(minM), ratio_minD(minD), successfullC(common::N_ifl), successfullM(common::N_ifl)
+{
+
+  if (common::TwoKinksCorrelated>0) {
+    for (int iu=0;iu<cluster.gflip_ifl.size();++iu) {
+      const int a=cluster.gflip_ifl[iu].first, b=cluster.gflip_ifl[iu].second;
+      for (int f=0;f<cluster.ifl_dim[a];++f)
+        correlated_flavors.push_back(make_pair(cluster.fl_from_ifl[a][f],cluster.fl_from_ifl[b][f]));
+    }
+    if (correlated_flavors.empty())
+      throw std::runtime_error("TwoKinksCorrelated requires CIX global-flip partner bath blocks");
+    (*yout)<<"Correlated quartet partner flavors:";
+    for (const auto& f:correlated_flavors) (*yout)<<" ("<<f.first<<","<<f.second<<")";
+    (*yout)<<endl;
+  }
+
+  //cerr<<"Zatom="<<cluster.Zatom<<" log(Zatom)="<<cluster.Zatom.exp_dbl()<<endl;
+  //(*xout)<<"log(Zatom)="<<cluster.Zatom.exp_dbl()<<endl;
   
+  // all atomic states are generated
+  for (int j=0; j<npraStates.size(); j++) npraStates[j].SetPraState(j,cluster);
+  const char* reference_segment = std::getenv("CTQMC_REFERENCE_SEGMENT");
+  if (common::Segment && !(reference_segment && std::string(reference_segment) == "1"))
+    PrepareSegmentBasis();
+  if (common::Segment && IamMaster)
+    (*yout) << "Segment trial trace: "
+            << (fock_state.empty() ? "full atomic trace" : "local action with full-trace fallback") << endl;
+
+
+  successfullC=0; successfullM=0;
+  histogram=0;
+
+  BuildBathSplines(cluster, Ntau, tau, iom_large, Deltaw, ah, common::minDeltat, Deltat, bathStorage);
   if (IamMaster & common::fastFilesystem){
     for (int ifl=0; ifl<cluster.N_ifl; ifl++){
       for (int i1=0; i1<cluster.ifl_dim[ifl]; i1++){
@@ -417,8 +483,8 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
   // operator-resolved measurement. Apply the same choice on all MPI ranks.
   const char* reference = std::getenv("CTQMC_REFERENCE_SVD");
   reference_svd_measurement = reference && std::string(reference) == "1";
-  if (IamMaster && common::Qsvd && common::QHB2 && !common::cmp_vertex)
-    (*yout) << "SVD G/F measurement: "
+  if (IamMaster && common::Qsvd && !common::cmp_vertex)
+    (*yout) << (common::QHB2 ? "SVD G/F measurement: " : "SVD G measurement: ")
             << (reference_svd_measurement ? "operator-resolved reference" : "cubic spline endpoint weights")
             << std::endl;
 
@@ -594,13 +660,7 @@ CTQMC<Rand>::CTQMC(Rand& rand_, ClusterData& cluster_, BathProb& BathP_, int Nma
 }
 
 template <class Rand>
-CTQMC<Rand>::~CTQMC()
-{
-  for (size_t ifl=0; ifl<Deltat.size(); ifl++)
-    for (int i1=0; i1<Deltat[ifl].size_N(); i1++)
-      for (int i2=0; i2<Deltat[ifl].size_Nd(); i2++)
-	delete Deltat[ifl][i1][i2];
-}
+CTQMC<Rand>::~CTQMC() = default;
 
 template <class Rand>
 void CTQMC<Rand>::ReleaseSomeTempMemory()
@@ -716,6 +776,7 @@ void CTQMC<Rand>::Resize(int newNmax)
 template <class Rand>
 void CTQMC<Rand>::Add_One_Kink(long long istep, int ifl)
 {
+  ++single_attempts[0];
   t_add.start();
   if (Operators.full()){
     int newNmax = static_cast<int>(Operators.max_size()*1.2+20);
@@ -729,8 +790,15 @@ void CTQMC<Rand>::Add_One_Kink(long long istep, int ifl)
   double t_start, t_end;
   int bfls, bfle;
   double P_to_add;
+  const bool gap=common::GapMoves>0 && rand()<common::GapMoves;
+  if (gap) ++gap_attempts[0];
   
-  if (1-drand48() > common::PlocalMoves){ // non-local moves
+  if (gap) {
+    bfls=static_cast<int>(dim*rand()); bfle=static_cast<int>(dim*rand());
+    const vector<GapEndpoint> points=GapEndpoints(intervals[ifl],bfls,intervals[ifl],bfle);
+    if (!EventGapProposal(common::beta).insert(points,rand,t_start,t_end,P_to_add)) return;
+    if (Operators.FindExactTime(t_start)>=0 || Operators.FindExactTime(t_end)>=0) return;
+  } else if (1-drand48() > common::PlocalMoves){ // non-local moves
     bfls = static_cast<int>(dim*rand());
     bfle = static_cast<int>(dim*rand());    
     t_start = common::beta*rand();
@@ -840,7 +908,9 @@ void CTQMC<Rand>::Add_One_Kink(long long istep, int ifl)
     detD[ifl] *= ratioD;
     matrix_element = new_matrix_element;
     successful++;
+    ++single_accepted[0];
     successfullC[ifl]++;
+    if (gap) ++gap_accepted[0];
     InvalidateAverages();
     t_accept.stop();
   }
@@ -851,6 +921,9 @@ void CTQMC<Rand>::Add_One_Kink(long long istep, int ifl)
 template <class Rand>
 void CTQMC<Rand>::Remove_One_Kink(long long istep, int ifl)
 {
+  ++single_attempts[1];
+  const bool gap=common::GapMoves>0 && rand()<common::GapMoves;
+  if (gap) ++gap_attempts[1];
   int kn = intervals[ifl].size()/2;
   if (kn==0) return;
   int dim = cluster.ifl_dim[ifl];
@@ -859,7 +932,13 @@ void CTQMC<Rand>::Remove_One_Kink(long long istep, int ifl)
   int iop_s, iop_e;
   double P_to_remove;
   
-  if (1-drand48() > common::PlocalMoves){
+  if (gap) {
+    bfls=static_cast<int>(dim*rand()); bfle=static_cast<int>(dim*rand());
+    const vector<GapEndpoint> points=GapEndpoints(intervals[ifl],bfls,intervals[ifl],bfle);
+    if (!EventGapProposal(common::beta).remove(points,rand,is,ie,P_to_remove)) return;
+    iop_s=intervals[ifl].FindSuccessive(nIntervals::cd,is,bfls);
+    iop_e=intervals[ifl].FindSuccessive(nIntervals::c,ie,bfle);
+  } else if (1-drand48() > common::PlocalMoves){
     ie = static_cast<int>(kn*rand());
     is = static_cast<int>(kn*rand());
     bfle = intervals[ifl].btype_e(ie);
@@ -969,7 +1048,9 @@ void CTQMC<Rand>::Remove_One_Kink(long long istep, int ifl)
     detD[ifl] *= ratioDn;
     matrix_element = new_matrix_element;
     successful++;
+    ++single_accepted[1];
     successfullC[ifl]++;
+    if (gap) ++gap_accepted[1];
 
     InvalidateAverages();
     t_accept.stop();
@@ -981,6 +1062,7 @@ void CTQMC<Rand>::Remove_One_Kink(long long istep, int ifl)
 template <class Rand>
 void CTQMC<Rand>::Move_A_Kink(long long istep, int ifl)
 {
+  ++kink_moves.attempts;
   int kn = intervals[ifl].size()/2;
   if (kn==0) return;
   t_mv.start();
@@ -1071,6 +1153,7 @@ void CTQMC<Rand>::Move_A_Kink(long long istep, int ifl)
     gsign *= sigP<0>(Ps);
     detD[ifl] *= ratioD;
     matrix_element = new_matrix_element;
+    ++kink_moves.accepted;
     successful++;
     successfullM[ifl]++;
     InvalidateAverages();
@@ -1083,6 +1166,7 @@ void CTQMC<Rand>::Move_A_Kink(long long istep, int ifl)
 template <class Rand>
 void CTQMC<Rand>::Exchange_Two_Intervals(long long istep)
 {
+  ++interval_exchanges.attempts;
   int ir = static_cast<int>(rand()*g_exchange.size());
   int fla = g_exchange[ir].first;
   int flb = g_exchange[ir].second;
@@ -1249,6 +1333,7 @@ void CTQMC<Rand>::Exchange_Two_Intervals(long long istep)
     detD[ifa] *= ratioDa;
     detD[ifb] *= ratioDb;
     matrix_element = new_matrix_element;
+    ++interval_exchanges.accepted;
     successful++;
     successfullM[ifa]++;
     successfullM[ifb]++;
@@ -1393,6 +1478,7 @@ bool CTQMC<Rand>::LocalSegmentRatio(int ifl, double first, double second,
 template <class Rand>
 void CTQMC<Rand>::Segment_Add_One_Kink(long long istep, int ifl)
 {
+  ++single_attempts[0];
   if (Operators.full()){
     int newNmax = static_cast<int>(Operators.max_size()*1.2+20);
     //cout<<"Increasing Nmax to "<<newNmax<<" at step "<<istep<<endl;
@@ -1515,6 +1601,7 @@ void CTQMC<Rand>::Segment_Add_One_Kink(long long istep, int ifl)
     detD[ifl] *= ratioD;
     matrix_element = new_matrix_element;
     successful++;
+    ++single_accepted[0];
     successfullC[ifl]++;
     InvalidateAverages(true);
     t_accept.stop();
@@ -1524,6 +1611,7 @@ void CTQMC<Rand>::Segment_Add_One_Kink(long long istep, int ifl)
 template <class Rand>
 void CTQMC<Rand>::Segment_Remove_One_Kink(long long istep, int ifl)
 {
+  ++single_attempts[1];
   int kn = intervals[ifl].size()/2;
   if (kn==0) return;
   int dim = cluster.ifl_dim[ifl];           // dimension of this bath
@@ -1646,6 +1734,7 @@ void CTQMC<Rand>::Segment_Remove_One_Kink(long long istep, int ifl)
     detD[ifl] *= ratioDn;
     matrix_element = new_matrix_element;
     successful++;
+    ++single_accepted[1];
     successfullC[ifl]++;
     InvalidateAverages(true);
     t_accept.stop();
@@ -1656,6 +1745,7 @@ void CTQMC<Rand>::Segment_Remove_One_Kink(long long istep, int ifl)
 template <class Rand>
 void CTQMC<Rand>::Segment_Move_A_Kink(long long istep, int ifl)
 {
+  ++kink_moves.attempts;
   int kn = intervals[ifl].size()/2;
   if (kn==0) return;
   t_trial1.start();
@@ -1722,6 +1812,7 @@ void CTQMC<Rand>::Segment_Move_A_Kink(long long istep, int ifl)
     
     detD[ifl] *= ratioD;
     matrix_element = new_matrix_element;
+    ++kink_moves.accepted;
     successful++;
     successfullM[ifl]++;
     InvalidateAverages(true);
@@ -1733,6 +1824,7 @@ void CTQMC<Rand>::Segment_Move_A_Kink(long long istep, int ifl)
 template <class Rand>
 void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
 {
+  ++interval_exchanges.attempts;
   if (g_exchange.empty()) return;
   int ir = static_cast<int>(rand()*g_exchange.size());
   int fla = g_exchange[ir].first;
@@ -1869,6 +1961,7 @@ void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
     detD[ifa] *= ratioDa;
     detD[ifb] *= ratioDb;
     matrix_element = new_matrix_element;
+    ++interval_exchanges.accepted;
     successful++;
     successfullM[ifa]++;
     successfullM[ifb]++;
@@ -1885,17 +1978,37 @@ void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
 // or normalized. Both records may be committed sequentially, but neither its
 // inverse nor its trace is updated between those bookkeeping operations.
 template <class Rand>
-void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl1, int ifl2)
+void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl1, int ifl2, int bfl1, int bfl2,
+                                const GapQuartetChannel* channel,bool crossed)
 {
   const bool same=ifl1==ifl2;
+  const bool correlated=bfl1>=0 && bfl2>=0;
+  if (correlated) { ++correlated_attempts[0]; if (same) throw std::logic_error("Correlated quartet requires distinct bath blocks"); }
   ++two_pair_attempts[0][same ? 0:1];
   if (Operators.full_for_trial(4)) Resize(static_cast<int>(Operators.max_size()*1.2+20));
   const int dim1=cluster.ifl_dim[ifl1], dim2=cluster.ifl_dim[ifl2];
   const int k1=intervals[ifl1].size()/2, k2=intervals[ifl2].size()/2;
-  int bs1=static_cast<int>(dim1*rand()), be1=static_cast<int>(dim1*rand());
-  int bs2=static_cast<int>(dim2*rand()), be2=static_cast<int>(dim2*rand());
-  double ts1=common::beta*rand(), te1=common::beta*rand();
-  double ts2=common::beta*rand(), te2=common::beta*rand();
+  int bs1,be1,bs2,be2;
+  double ts1,te1,ts2,te2;
+  GapQuartetTrial gap_trial;
+  if (channel) {
+    ++target_attempts[crossed][0];
+    if (!ProposeGapQuartet(intervals,*channel,crossed,true,common::beta,rand,gap_trial)) return;
+    bs1=channel->start[0]; be1=channel->end[0]; bs2=channel->start[1]; be2=channel->end[1];
+    ts1=gap_trial.start_time[0]; te1=gap_trial.end_time[0];
+    ts2=gap_trial.start_time[1]; te2=gap_trial.end_time[1];
+  } else if (correlated) {
+    const CorrelatedPairKernel kernel(common::beta,common::TwoKinksWidth);
+    bs1=be1=bfl1; bs2=be2=bfl2;
+    ts1=common::beta*rand(); ts2=common::beta*rand();
+    te2=kernel.wrap(ts1+kernel.offset(rand()));
+    te1=kernel.wrap(ts2+kernel.offset(rand()));
+  } else {
+    bs1=static_cast<int>(dim1*rand()); be1=static_cast<int>(dim1*rand());
+    bs2=static_cast<int>(dim2*rand()); be2=static_cast<int>(dim2*rand());
+    ts1=common::beta*rand(); te1=common::beta*rand();
+    ts2=common::beta*rand(); te2=common::beta*rand();
+  }
   const double times[4]={ts1,te1,ts2,te2};
   for (int i=0; i<4; ++i){
     if (Operators.FindExactTime(times[i])>=0) return;
@@ -1923,6 +2036,18 @@ void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl1, int ifl2)
   if (r1==0 || r2==0) return;
   double log_q=same ? 4*log(common::beta*dim1)-2*log(k1+1.)-2*log(k1+2.)
                     : 2*log(common::beta*dim1/(k1+1.))+2*log(common::beta*dim2/(k2+1.));
+  if (channel) log_q=gap_trial.log_ratio;
+  else if (correlated) {
+    const CorrelatedPairKernel kernel(common::beta,common::TwoKinksWidth);
+    vector<double> sa=QuartetEndpoints(intervals[ifl1],nIntervals::cd,bfl1).time;
+    vector<double> ea=QuartetEndpoints(intervals[ifl1],nIntervals::c,bfl1).time;
+    vector<double> sb=QuartetEndpoints(intervals[ifl2],nIntervals::cd,bfl2).time;
+    vector<double> eb=QuartetEndpoints(intervals[ifl2],nIntervals::c,bfl2).time;
+    QuartetInsertTime(sa,ts1); QuartetInsertTime(ea,te1);
+    QuartetInsertTime(sb,ts2); QuartetInsertTime(eb,te2);
+    const double zab=kernel.normalizer(sa,eb), zba=kernel.normalizer(sb,ea);
+    log_q=2*log(common::beta)-log(zab)-log(zba);
+  }
   double log_p=log(fabs(r1))+log(fabs(r2))+trial.exp_dbl()-matrix_element.exp_dbl()+log_q;
   if (!(log(1-rand())<log_p)) return;
 
@@ -1953,23 +2078,58 @@ void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl1, int ifl2)
   }
   ++successful; ++successfullC[ifl1];
   ++two_pair_accepted[0][same ? 0:1];
+  if (correlated) ++correlated_accepted[0];
+  if (channel) {
+    ++target_accepted[crossed][0];
+    for (double d : {fabs(ts1-te1),fabs(ts2-te2)})
+      if (std::min(d,common::beta-d)>common::beta/4.) ++target_long_pairs[crossed];
+  }
+  if (!quartet_channels.empty()) CountChannelTransfer(0,ifl1,bs1,be1,ifl2,bs2,be2);
   if (zero_intermediate) ++two_pair_zero_intermediate;
   InvalidateAverages();
   if (VerifyTwoPairs()) VerifyTwoPairState(istep);
 }
 
 template <class Rand>
-void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl1, int ifl2)
+void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl1, int ifl2, int bfl1, int bfl2,
+                                const GapQuartetChannel* channel,bool crossed)
 {
   const bool same=ifl1==ifl2;
+  const bool correlated=bfl1>=0 && bfl2>=0;
+  if (correlated) { ++correlated_attempts[1]; if (same) throw std::logic_error("Correlated quartet requires distinct bath blocks"); }
   ++two_pair_attempts[1][same ? 0:1];
   const int k1=intervals[ifl1].size()/2, k2=intervals[ifl2].size()/2;
+  if (channel) ++target_attempts[crossed][1];
   if (k1<(same ? 2:1) || k2==0) return; // reject; never resample a nonempty block
   const int dim1=cluster.ifl_dim[ifl1], dim2=cluster.ifl_dim[ifl2];
-  int is1=static_cast<int>(k1*rand()), ie1=static_cast<int>(k1*rand());
-  int is2=static_cast<int>((same ? k2-1:k2)*rand());
-  int ie2=static_cast<int>((same ? k2-1:k2)*rand());
-  if (same){ if (is2>=is1) ++is2; if (ie2>=ie1) ++ie2; }
+  int is1,ie1,is2,ie2;
+  double selected_log_q=0.;
+  if (channel) {
+    GapQuartetTrial gap_trial;
+    if (!ProposeGapQuartet(intervals,*channel,crossed,false,common::beta,rand,gap_trial)) return;
+    is1=gap_trial.start_index[0]; ie1=gap_trial.end_index[0];
+    is2=gap_trial.start_index[1]; ie2=gap_trial.end_index[1];
+    selected_log_q=gap_trial.log_ratio;
+  } else if (correlated) {
+    const CorrelatedPairKernel kernel(common::beta,common::TwoKinksWidth);
+    const QuartetEndpointList sa=QuartetEndpoints(intervals[ifl1],nIntervals::cd,bfl1);
+    const QuartetEndpointList ea=QuartetEndpoints(intervals[ifl1],nIntervals::c,bfl1);
+    const QuartetEndpointList sb=QuartetEndpoints(intervals[ifl2],nIntervals::cd,bfl2);
+    const QuartetEndpointList eb=QuartetEndpoints(intervals[ifl2],nIntervals::c,bfl2);
+    int a,b;
+    const double zab=kernel.choose(sa.time,eb.time,rand,a,b);
+    if (!(zab>0)) return;
+    is1=sa.index[a]; ie2=eb.index[b];
+    const double zba=kernel.choose(sb.time,ea.time,rand,a,b);
+    if (!(zba>0)) return;
+    is2=sb.index[a]; ie1=ea.index[b];
+    selected_log_q=log(zab)+log(zba)-2*log(common::beta);
+  } else {
+    is1=static_cast<int>(k1*rand()); ie1=static_cast<int>(k1*rand());
+    is2=static_cast<int>((same ? k2-1:k2)*rand());
+    ie2=static_cast<int>((same ? k2-1:k2)*rand());
+    if (same){ if (is2>=is1) ++is2; if (ie2>=ie1) ++ie2; }
+  }
   // Keep deletion indices in the order expected by TryRemove_basic and by
   // the two bookkeeping Remove_C_Cd calls (annihilation before creation).
   int ip[4]={Operators.FindExactTime(intervals[ifl1].time_e(ie1)),
@@ -1991,12 +2151,16 @@ void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl1, int ifl2)
   if (r1==0 || r2==0) return;
   double log_q=same ? 2*log(static_cast<double>(k1))+2*log(k1-1.)-4*log(common::beta*dim1)
                     : 2*log(k1/(common::beta*dim1))+2*log(k2/(common::beta*dim2));
+  if (correlated || channel) log_q=selected_log_q;
   double log_p=log(fabs(r1))+log(fabs(r2))+trial.exp_dbl()-matrix_element.exp_dbl()+log_q;
   if (!(log(1-rand())<log_p)) return;
 
   Number old_trace=matrix_element;
   double sorted1=1.,sorted2=1.;
   bool rebuild=false;
+  if (!quartet_channels.empty())
+    CountChannelTransfer(1,ifl1,intervals[ifl1].btype_s(is1),intervals[ifl1].btype_e(ie1),
+                           ifl2,intervals[ifl2].btype_s(is2),intervals[ifl2].btype_e(ie2));
   if (same) rebuild=!TMD[ifl1].RemoveTwoUpdateMatrix(MD[ifl1],k1,is1,ie1,is2,ie2,sorted1);
   else {
     sorted1=TMD[ifl1].RemoveUpdateMatrix(MD[ifl1],k1,is1,ie1,intervals[ifl1]);
@@ -2021,6 +2185,8 @@ void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl1, int ifl2)
   }
   ++successful; ++successfullC[ifl1];
   ++two_pair_accepted[1][same ? 0:1];
+  if (correlated) ++correlated_accepted[1];
+  if (channel) ++target_accepted[crossed][1];
   if (Operators.size()==0) ++two_pair_empty_removals;
   InvalidateAverages();
   if (VerifyTwoPairs()) VerifyTwoPairState(istep);
@@ -2373,17 +2539,21 @@ double CTQMC<Rand>::SegmentInsertion(int ip, long long istep) const
 }
 
 template <class Rand>
-void CTQMC<Rand>::MeasureSplinePair(int sign)
+template<bool with_insertion>
+void CTQMC<Rand>::MeasureSpline(int sign)
 {
   if (spline_lookup.empty()) {
     spline_lookup.resize(8192);
     for (size_t i=0; i<spline_lookup.size(); ++i)
       spline_lookup[i] = svd.tau.find(common::beta*i/spline_lookup.size());
-    estimator_knots.assign(cluster.Nvfl, vector<EstimatorKnot>(svd.tau.size()));
+    green_knots.assign(cluster.Nvfl, vector<SplineWeight>(svd.tau.size()));
+    if (with_insertion) insertion_knots = green_knots;
   }
-  for (int ifl=0; ifl<cluster.N_ifl; ++ifl)
-    TMD[ifl].AccumulateFGKnots(estimator_knots,spline_lookup,svd,MD[ifl],
-                               intervals[ifl],Njcs1[ifl],sign);
+  for (int ifl=0; ifl<cluster.N_ifl; ++ifl) {
+    const functionb<double>* insertion = with_insertion ? &Njcs1[ifl] : nullptr;
+    TMD[ifl].AccumulateSplineKnots<with_insertion>(green_knots, insertion_knots, spline_lookup,
+                                                   svd, MD[ifl], intervals[ifl], insertion, sign);
+  }
   // Bound the summation length. Flush the last partial block before sign
   // normalization and MPI reduction. No Monte Carlo state or RNG is involved.
   if (++pending_spline_samples == 128) FlushSplineMeasurements();
@@ -2393,20 +2563,21 @@ template <class Rand>
 void CTQMC<Rand>::FlushSplineMeasurements()
 {
   if (!pending_spline_samples) return;
+  auto project = [&](vector<SplineWeight>& knots, double* coefficients) {
+    for (size_t i=0; i<knots.size(); ++i) {
+      // ff2 interleaves the spline value and its second derivative at each knot.
+      const double* basis = svd.ff2[i];
+      const SplineWeight& k = knots[i];
+      for (int l=0; l<svd.lmax; ++l)
+        coefficients[l] += k.value*basis[2*l] + k.second*basis[2*l+1];
+      knots[i] = SplineWeight();
+    }
+  };
   for (int ifl=0; ifl<cluster.N_ifl; ++ifl) {
     for (int ind=0; ind<cluster.N_baths(ifl); ++ind) {
       const int flavor = cluster.v2fl_index[ifl][ind];
-      vector<EstimatorKnot>& knots = estimator_knots[flavor];
-      for (size_t i=0; i<knots.size(); ++i) {
-        // ff2 stores (u_l, u_l'') interleaved, identically to FastInterp.
-        const double* basis = svd.ff2[i];
-        const EstimatorKnot& k = knots[i];
-        for (int l=0; l<svd.lmax; ++l) {
-          Gsvd[ifl](ind,l) += k.green*basis[2*l] + k.green_second*basis[2*l+1];
-          Fsvd1(flavor,l) += k.insertion*basis[2*l] + k.insertion_second*basis[2*l+1];
-        }
-        knots[i] = EstimatorKnot();
-      }
+      project(green_knots[flavor], Gsvd[ifl][ind].MemPt());
+      if (common::QHB2) project(insertion_knots[flavor], Fsvd1[flavor].MemPt());
     }
   }
   pending_spline_samples = 0;
@@ -2461,7 +2632,12 @@ void CTQMC<Rand>::StoreCurrentState(long long istep)
   }else{
     if (!common::QHB2 && !common::cmp_vertex){
       // We calculate only the Green's function
-      for (size_t ifl=0; ifl<Gsvd.size(); ifl++) TMD[ifl].ComputeG_svd(Gsvd[ifl], trusign, svd, MD[ifl], intervals[ifl]);
+      if (reference_svd_measurement) {
+        for (size_t ifl=0; ifl<Gsvd.size(); ++ifl)
+          TMD[ifl].ComputeG_svd(Gsvd[ifl], trusign, svd, MD[ifl], intervals[ifl]);
+      } else {
+        MeasureSpline<false>(trusign);
+      }
       NGta += trusign;
     }else{
       int N_ifl = cluster.N_ifl;
@@ -2624,7 +2800,7 @@ void CTQMC<Rand>::StoreCurrentState(long long istep)
 	t_vh.stop();
       }else if (!reference_svd_measurement){
         t_fgf.start();
-        MeasureSplinePair(trusign);
+        MeasureSpline<true>(trusign);
         t_fgf.stop();
       }else{ // operator-resolved reference, QHB2 without a vertex
 	Gsvd_s.resize(ifl_dim2_max);
@@ -2670,6 +2846,10 @@ void CTQMC<Rand>::PrintInfo(long long i, const function1D<double>& aver_observab
 {
   bool PRINT_DEBUG=false;
   (*yout)<<setw(9)<<i+1<<" ";
+  if (asign_fast==0) {
+    (*yout)<<"Local signed fast-measurement count is zero."<<endl;
+    return;
+  }
   double asignd = asign_fast/(Naver+0.0);
   double nf = aver_observables[0]/cluster.Nm/asign_fast;
   double mf = aver_observables[3]/cluster.Nm/asign_fast;
@@ -2727,7 +2907,7 @@ void CTQMC<Rand>::PrintInfo(long long i, const function1D<double>& aver_observab
     
   }
   
-  if (common::fastFilesystem && (i+1)%common::Naver==0){
+  if (asign!=0 && common::fastFilesystem && (i+1)%common::Naver==0){
     ofstream tout(NameOfFile_("Gaver",common::my_rank,i+1).c_str());
     tout.precision(16);
     for (int im=0; im<iom.size(); im++){
@@ -2895,8 +3075,53 @@ void CTQMC<Rand>::CheckTimes(int istep)
   }
 }
 
+// Count accepted instances of any listed pattern, including those reached by
+// unrestricted proposals. Count a match once even when the list has aliases.
 template <class Rand>
-double CTQMC<Rand>::sample(long long max_steps)
+void CTQMC<Rand>::CountChannelTransfer(int direction,int a,int sa,int ea,int b,int sb,int eb)
+{
+  for (const auto& c : quartet_channels) {
+    const int i=c.block[0]==a ? 0 : 1, j=1-i;
+    if (c.block[i]!=a || c.block[j]!=b) continue;
+    if ((c.start[i]==sa && c.end[i]==ea && c.start[j]==sb && c.end[j]==eb) ||
+        (c.start[i]==ea && c.end[i]==sa && c.start[j]==eb && c.end[j]==sb)) {
+      ++matched_accepted[direction];
+      return;
+    }
+  }
+}
+
+template <class Rand>
+void CTQMC<Rand>::ProposeTwoKinks(long long i,int first_bath)
+{
+  // A fixed mixture of reversible kernels. Keep the legacy RNG stream when disabled.
+  double choice=(targeted_fraction>0. || common::TwoKinksCorrelated>0.) ? rand() : 1.;
+  if (choice<targeted_fraction) {
+    double draw=rand()*quartet_channels.back().cumulative_weight;
+    auto it=std::upper_bound(quartet_channels.begin(),quartet_channels.end(),draw,
+      [](double x,const GapQuartetChannel& c){return x<c.cumulative_weight;});
+    GapQuartetChannel c=(it==quartet_channels.end() ? quartet_channels.back() : *it);
+    if (rand()<0.5) std::swap(c.start,c.end);  // conjugate process
+    bool crossed=rand()<0.5;
+    if (rand()>0.5) Add_Two_Kinks(i,c.block[0],c.block[1],-1,-1,&c,crossed);
+    else Remove_Two_Kinks(i,c.block[0],c.block[1],-1,-1,&c,crossed);
+  } else if (choice<targeted_fraction+common::TwoKinksCorrelated) {
+    const auto f=correlated_flavors[std::min(int(correlated_flavors.size())-1,int(rand()*correlated_flavors.size()))];
+    const int a=cluster.ifl_from_fl[f.first], b=cluster.ifl_from_fl[f.second];
+    const int fa=cluster.bfl_from_fl[f.first], fb=cluster.bfl_from_fl[f.second];
+    if (rand()>0.5) Add_Two_Kinks(i,a,b,fa,fb);
+    else Remove_Two_Kinks(i,a,b,fa,fb);
+  } else {
+    int second_bath=BathP.ifl(rand());
+    if (rand()>0.5) Add_Two_Kinks(i,first_bath,second_bath);
+    else Remove_Two_Kinks(i,first_bath,second_bath);
+  }
+}
+
+#include "quartet_exchange_impl.h"
+
+template <class Rand>
+void CTQMC<Rand>::sample(long long max_steps)
 {
   Number Zloc = 0;
   for (int i=0; i<Trace.size(); i++) Zloc += Trace[i];
@@ -2911,13 +3136,13 @@ double CTQMC<Rand>::sample(long long max_steps)
   (*yout)<<"common::Segment="<<common::Segment<<endl;
   
   for (long long i=0; i<max_steps; i++){
-    if (common::PChangeOrder>rand() || i<common::warmup/2){// change order, in warmup one should reach average order
+    if (exchange_probability>0. && rand()<exchange_probability) {
+      ExchangeQuartet(i);
+    } else if (common::PChangeOrder>rand() || i<common::warmup/2){// change order, in warmup one should reach average order
       int ifl = BathP.ifl(rand());
       // Do not consume an extra RNG value when TwoKinks=0.
       if (common::TwoKinks>0 && rand()<common::TwoKinks){
-        int ifl2=BathP.ifl(rand());
-        if (rand()>0.5) Add_Two_Kinks(i,ifl,ifl2);
-        else Remove_Two_Kinks(i,ifl,ifl2);
+        ProposeTwoKinks(i,ifl);
       } else if (rand()>0.5){
 	LOG(TRACE, i<<" Trying to add a kink: "<<ifl);
 	if (common::Segment) Segment_Add_One_Kink(i, ifl);
@@ -2988,42 +3213,8 @@ double CTQMC<Rand>::sample(long long max_steps)
     }
   }
 
-  if (common::Qsvd){
-    FlushSplineMeasurements();
-    for (size_t ifl=0; ifl<Gsvd.size(); ifl++) Gsvd[ifl] *= 1./asign;
-    if (common::QHB2){
-      /*
-      if (common::Segment)
-	for (size_t fl2=0; fl2<cluster.Nvfl; fl2++) Fsvd[fl2] *= 1./asign;
-      else
-      */
-	for (size_t fl2=0; fl2<cluster.Nvfl; fl2++) Fsvd1[fl2] *= 1./asign;
-    }
-  }else{
-    for (size_t ifl=0; ifl<Gaver.size(); ifl++) Gaver[ifl] *= 1./asign;
-    if (common::QHB2)
-      //for (int fl2=0; fl2<cluster.Nvfl; fl2++) Faver[fl2] *= 1./asign;
-      Faver *= 1./asign;
-    if (common::SampleSusc && cluster.DOsize>0) asuscg *= 1./asign;
-  }
-  
-  kaver *= 1./asign_fast;
-  aver_observables *= 1./(asign_fast*cluster.Nm);
-  aver_observables[2] -= sqr(0.5*aver_observables[0])*common::beta;
-  
-  if (common::SampleSusc){
-    aver_susc *= 1./(asign_fast*cluster.Nm);
-    aver_susc[0][0] = aver_observables[1];
-    aver_susc[1][0] = aver_observables[2];
-  }
-  if (common::cmp_vertex){
-    if (common::Qsvd){
-      VH *= 1./asign;
-    }else{
-      VertexH *= (1.0/NGtv);
-      VertexF *= (1.0/NGtv);
-    }
-  }
+  // Keep the signed numerators, even when this chain's sign sum is zero.
+  if (common::Qsvd) FlushSplineMeasurements();
   if (common::SampleGtau>0){
     double fct = (Gtau[0].size_Nd()/common::beta)/(NGta+0.0);
     for (size_t ifl=0; ifl<TMD.size(); ifl++) Gtau[ifl] *= fct;
@@ -3071,21 +3262,117 @@ double CTQMC<Rand>::sample(long long max_steps)
     (*xout)<<endl;
 #endif  
   }
-  if (common::TwoKinks>0){
-    (*yout)<<"Two-pair attempts: insert_same="<<two_pair_attempts[0][0]
-           <<" insert_cross="<<two_pair_attempts[0][1]
-           <<" remove_same="<<two_pair_attempts[1][0]
-           <<" remove_cross="<<two_pair_attempts[1][1]<<endl;
-    (*yout)<<"Two-pair accepted: insert_same="<<two_pair_accepted[0][0]
-           <<" insert_cross="<<two_pair_accepted[0][1]
-           <<" remove_same="<<two_pair_accepted[1][0]
-           <<" remove_cross="<<two_pair_accepted[1][1]
-           <<" empty_removals="<<two_pair_empty_removals<<endl;
-    if (VerifyTwoPairs()) (*yout)<<"Two-pair verification passed; zero-trace intermediates="
-                               <<two_pair_zero_intermediate<<endl;
+  {
+    // Format in a private stream so the surrounding scientific output keeps
+    // its original precision and flags. Counters are local to this MPI rank.
+    auto percentage=[](double numerator,double denominator) {
+      std::ostringstream value;
+      if (denominator>0) value<<std::setprecision(5)<<(100.*numerator/denominator);
+      else value<<"--";
+      return value.str();
+    };
+    std::ostringstream summary;
+    summary<<"MC proposal statistics (rank "<<common::my_rank
+           <<"; %all = percent of all MC steps, warmup included)\n"
+           <<"Inputs: PChangeOrder="<<percentage(common::PChangeOrder,1.)
+           <<"% of non-quartet-exchange steps after warmup; TwoKinks="<<percentage(common::TwoKinks,1.)<<"% of order changes\n"
+           <<"        TwoKinksCorrelated="<<percentage(common::TwoKinksCorrelated,1.)
+           <<"% of TwoKinks (= "<<percentage(common::TwoKinks*common::TwoKinksCorrelated,1.)
+           <<"% of order changes)\n";
+    if (exchange_probability>0.)
+      summary<<"        QuartetExchange="<<percentage(exchange_probability,1.)<<"% of all steps\n";
+    if (targeted_fraction>0.)
+      summary<<"        TwoKinksTargeted="<<percentage(targeted_fraction,1.)
+             <<"% of TwoKinks (= "<<percentage(common::TwoKinks*targeted_fraction,1.)
+             <<"% of order changes)\n";
+    summary<<"        GapMoves="<<percentage(common::GapMoves,1.)
+           <<"% of single-pair attempts; TwoKinksWidth="<<common::TwoKinksWidth
+           <<" (same units as beta)\n"
+           <<std::left<<std::setw(34)<<"Proposal"<<std::right
+           <<std::setw(15)<<"Insert %all"<<std::setw(17)<<"Insert %accept"
+           <<std::setw(15)<<"Remove %all"<<std::setw(17)<<"Remove %accept"
+           <<std::setw(13)<<"Total %all"<<std::setw(15)<<"Total %accept"<<"\n";
+    auto totals=[&](long long attempts,long long accepted) {
+      summary<<std::setw(13)<<percentage(attempts,max_steps)
+             <<std::setw(15)<<percentage(accepted,attempts)<<"\n";
+    };
+    auto row=[&](const char* label,long long insert_attempts,long long insert_accepted,
+                 long long remove_attempts,long long remove_accepted) {
+      summary<<std::left<<std::setw(34)<<label<<std::right
+             <<std::setw(15)<<percentage(insert_attempts,max_steps)
+             <<std::setw(17)<<percentage(insert_accepted,insert_attempts)
+             <<std::setw(15)<<percentage(remove_attempts,max_steps)
+             <<std::setw(17)<<percentage(remove_accepted,remove_attempts);
+      totals(insert_attempts+remove_attempts,insert_accepted+remove_accepted);
+    };
+    row("Original single-pair",single_attempts[0]-gap_attempts[0],single_accepted[0]-gap_accepted[0],
+        single_attempts[1]-gap_attempts[1],single_accepted[1]-gap_accepted[1]);
+    if (common::GapMoves>0)
+      row("GapMoves",gap_attempts[0],gap_accepted[0],gap_attempts[1],gap_accepted[1]);
+    const long long insert_attempts=two_pair_attempts[0][0]+two_pair_attempts[0][1];
+    const long long remove_attempts=two_pair_attempts[1][0]+two_pair_attempts[1][1];
+    const long long inserted=two_pair_accepted[0][0]+two_pair_accepted[0][1];
+    const long long removed=two_pair_accepted[1][0]+two_pair_accepted[1][1];
+    if (common::TwoKinks>0) {
+      if (common::TwoKinksCorrelated>0)
+        row("TwoKinksCorrelated",correlated_attempts[0],correlated_accepted[0],
+            correlated_attempts[1],correlated_accepted[1]);
+      if (targeted_fraction>0.) {
+        row("TwoKinksTargeted within-block",target_attempts[0][0],target_accepted[0][0],target_attempts[0][1],target_accepted[0][1]);
+        row("TwoKinksTargeted crossed",target_attempts[1][0],target_accepted[1][0],target_attempts[1][1],target_accepted[1][1]);
+      }
+      row("TwoKinks-uncorrelated",
+          insert_attempts-correlated_attempts[0]-target_attempts[0][0]-target_attempts[1][0],
+          inserted-correlated_accepted[0]-target_accepted[0][0]-target_accepted[1][0],
+          remove_attempts-correlated_attempts[1]-target_attempts[0][1]-target_attempts[1][1],
+          removed-correlated_accepted[1]-target_accepted[0][1]-target_accepted[1][1]);
+      row("TwoKinks (subtotal)",insert_attempts,inserted,remove_attempts,removed);
+    }
+    auto total_row=[&](const char* label,long long attempts,long long accepted) {
+      summary<<std::left<<std::setw(34)<<label<<std::right
+             <<std::setw(15)<<"--"<<std::setw(17)<<"--"<<std::setw(15)<<"--"<<std::setw(17)<<"--";
+      totals(attempts,accepted);
+    };
+    if (exchange_probability>0.)
+      total_row("QuartetExchange",exchange_attempts,exchange_accepted);
+    if (kink_moves.attempts)
+      total_row("Move a kink",kink_moves.attempts,kink_moves.accepted);
+    if (interval_exchanges.attempts)
+      total_row("Exchange two intervals",interval_exchanges.attempts,interval_exchanges.accepted);
+    // Count one primary proposal per step. Scheduled global flips are additional updates.
+    total_row("All proposals",
+              single_attempts[0]+single_attempts[1]+insert_attempts+remove_attempts
+                +exchange_attempts+kink_moves.attempts+interval_exchanges.attempts,
+              single_accepted[0]+single_accepted[1]+inserted+removed
+                +exchange_accepted+kink_moves.accepted+interval_exchanges.accepted);
+    if (common::TwoKinks>0) {
+      summary<<"Empty after two-pair removal: "<<percentage(two_pair_empty_removals,removed)
+             <<"% of accepted two-pair removals\n";
+    }
+    if (!quartet_channels.empty()) {
+      summary<<"Listed quartets accepted from all proposals: "<<matched_accepted[0]<<" inserts, "
+             <<matched_accepted[1]<<" removals ("<<percentage(matched_accepted[0]+matched_accepted[1],max_steps)<<"% of all steps).\n";
+      if (targeted_fraction>0.) {
+        summary<<"Accepted targeted insertions, within-block separations > beta/4: within-block grouping "
+               <<percentage(target_long_pairs[0],2.*target_accepted[0][0])<<"%, crossed grouping "
+               <<percentage(target_long_pairs[1],2.*target_accepted[1][0])<<"% (two separations per insertion).\n";
+      }
+    }
+    if (exchange_probability>0.)
+      summary<<"QuartetExchange: attempts="<<exchange_attempts<<" eligible="<<exchange_candidates
+             <<" accepted="<<exchange_accepted<<"\n";
+    summary<<"%accept = percent accepted within that category. -- = no attempts or inapplicable.\n";
+    if (common::TwoKinks>0)
+      summary<<"TwoKinks is a subtotal. Count each proposal once in Total %all.\n";
+    // MPI logs are heap-allocated streams; explicitly flush the final table.
+    (*yout)<<summary.str()<<std::flush;
   }
+  if (common::TwoKinks>0 && VerifyTwoPairs())
+    (*yout)<<"Two-pair verification passed; zero-trace intermediates="
+           <<two_pair_zero_intermediate<<endl;
+  if (!exchange_channels.empty()) (*yout)<<"Signed full measurements="<<asign<<endl;
   // HERE YOU SHOULD CHECK GTAU VARIATION
-  return aver_observables[0];
+
 }
 
 template <class Rand>
@@ -3104,6 +3391,10 @@ bool CTQMC<Rand>::SaveStatus(int my_rank)
   }
   return true;
 }
+
+#include "integrated_segment.h"
+#include "integrated_svd.h"
+#include "integrated_sampling.h"
 
 int Nmax_from_StatusFiles(int my_rank)
 {
@@ -3773,11 +4064,50 @@ double ComputeEkin_svd(const function2D<double>& Gd, const vector<function2D<spl
 }
 
 
+#include "sigma_statistics.h"
+
 int main(int argc, char *argv[])
 {
+  if (argc==2 && std::string(argv[1])=="--supports-paired-feedback") {
+    std::cout<<"PairedFeedbackV2"<<std::endl;
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--supports-paired-bath") {
+    std::cout<<"PairedBathV2"<<std::endl;
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--supports-integrated-spike") {
+    std::cout<<"IntegratedSpikeV1"<<std::endl;
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--supports-integrated-endpoints") {
+    std::cout<<"IntegratedEndpointsV1"<<std::endl;
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--supports-integrated-segment") {
+    std::cout<<"IntegratedSegmentV1"<<std::endl;
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--supports-integrated-svd") {
+    std::cout<<"IntegratedSvdV1"<<std::endl;
+    return 0;
+  }
   setvbuf (stdout, NULL, _IONBF, BUFSIZ);
   int my_rank, mpi_size, Master;
   MPI_Init(argc, argv, my_rank, mpi_size, Master);
+  // A mismatched PMI launcher can start independent rank-zero processes.
+  // Check before opening any shared calculation files.
+  if (mpi_size == 1 && std::getenv("CTQMC_CHECK_MPI_LAUNCH")){
+    for (const char* name : {"PMI_SIZE", "OMPI_COMM_WORLD_SIZE"}){
+      const char* size = std::getenv(name);
+      if (size && std::atoi(size) > 1){
+        std::cerr << "ctqmc: " << name << "=" << size << " but MPI_COMM_WORLD has size 1. "
+                  << "Use the launcher matching ctqmc in mpi_prefix.dat." << std::endl;
+        MPI_finalize();
+        return 1;
+      }
+    }
+  }
 
   if (mpi_size>1){ // we have parallel run
     string filename = NameOfFile("nohup_imp.out",my_rank); // each processor has his own log-file
@@ -3811,6 +4141,11 @@ int main(int argc, char *argv[])
   // The first letter being G meand we are sampling the Green's function, while S stand for sampling the self-energy from the two particle vertex
   // The second letter beging H means the tail is computed by Hubbard I, while M computes the high frequency tails from evaluating the high frequency moments.
   string inputf = "PARAMS";      // filename of the parameter file
+  double pairedBath=0.;  // Fraction of the paired Dyson estimate in Sig.out.
+  string segmentSampling="ordinary", integratedFlavors;
+  int integratedEarlyReject=1, integratedCheckNom=4;
+  double integratedEnergyRelTol=1e-6, integratedSpikeCutoff=0.;
+  string integratedSpikeChannels="1";
   string fDelta   = "Delta.inp"; // input bath function Delta(iom)
   string fcix     = "imp.cix";   // input file with atom eigenvalues and eigenvectors (exact diagonalization results)
   string fGf      = "Gf.out";    // output file for green's function G(iom)
@@ -3827,6 +4162,7 @@ int main(int argc, char *argv[])
   int    nomb     = 100;         // number of bosonic frequencies for susceptibilities
   double PChangeOrder = 0.9;     // probability to change the order (as compared to move a kink)
   double PMove = 0.3;            // Probability to move a kink, versus permute times.
+  double GapMoves = 0.1;        // fraction of single-pair attempts using Patrick's interval moves
   double PlocalMoves = 0.0;      // When using non-segment scheme, how much local moves should be tryed. It is advisable to use mostly non-local moves.
   int tsampleFast= 10;          // how often to measure probabilities and nf
   int    tsample  = 200;         // how often to record measurements (each tsample steps)
@@ -3837,7 +4173,13 @@ int main(int argc, char *argv[])
   double minD     = 0.0;         // determinant of hybrodization should always be larger than this number when accepting the step
   int    Ncout    = 500000;      // screen output for basic information every Ncout steps
   long long  Naver= 50000000000; // much more information about simulation every Naver steps
-  double TwoKinks = 0.;          // fraction of order changes proposing two hybridization pairs
+  double TwoKinksTargeted = 0.; // fraction of quartet trials using gap proposals from TwoKinksFile
+  string TwoKinksFile;
+  double QuartetExchange=0.;
+  bool exchange_rate_in_params=false;
+  double TwoKinksCorrelated = 0.9; // fraction of two-pair attempts using correlated spin-partner moves
+  double TwoKinksWidth = 0.1;      // spin-flip time scale in the same units as beta
+  double TwoKinks = 0.1;         // fraction of order changes proposing two hybridization pairs
   int    GlobalFlip= -1;         // global flip is tried after GlobalFlip qmc steps
   double treshold = 1e-10;       // energy to throw away atomic states when creating new.cix for next iteration
   int  SampleGtau = -1;          // How often to sample for Gtau (if at all)
@@ -3853,7 +4195,7 @@ int main(int argc, char *argv[])
   int        nomv = 50;          // number of fermionic frequencies for computing vertex
   int         nOm = 1;           // number of bosonic frequencies for vertex calculation
   double maxNoise = 1e100;        // Maximum amount of noise allowed in Green's function
-  vector<double> BathProbability(100); // If bath is choosen randomly or depending on number of successful kinks in the bath
+  vector<double> BathProbability; // Optional relative weights indexed by CIX bath component.
   bool  LazyTrace = true;        // This will speed up the code for Full-U calculation. It computes trace only for a few superstate, and neglects some small contributions to trace. While this seems to work very well, it is not exact.
   //double MinTraceRatio=1e-6;     // For LazyTrace we need a cutoff for how precise we want to compute trace.
   int     AllRead = 0;           // Should all processes read cix file, or just Master?
@@ -3871,12 +4213,50 @@ int main(int argc, char *argv[])
   int svd_Ntau = 0;              // for SVD functions, the number of points on imaginary time axis (by default 4*beta+50)
   int print_vertex_xxx = 0;       // Do not print vertex.a.b.Om.om1
   if (!inp.good()) {cerr<<"Missing input file!... exiting "<<endl; return 1;}
-  for (int i=0; i<BathProbability.size(); i++) BathProbability[i]=1.0;
   
   while (inp){
     string str;
     inp>>str;
     if (str[0]=='#') inp.ignore(2000,'\n');
+    if (str=="PairedBath") {
+      string token;
+      inp >> token;
+      istringstream value(token);
+      if (!(value >> pairedBath) || !value.eof() || !std::isfinite(pairedBath) ||
+          pairedBath < 0. || pairedBath > 1.) {
+        cerr<<"PairedBath must be a weight in [0,1] (0 = Dyson, 1 = fully paired). "
+            <<"Replace the former mode 2 with the desired weight."<<endl;
+        return 1;
+      }
+    }
+    if (str=="SegmentSampling") inp>>segmentSampling;
+    if (str=="IntegratedCheckNom" && (!(inp>>integratedCheckNom) || integratedCheckNom<0)) {
+      cerr<<"IntegratedCheckNom must be nonnegative"<<endl; return 1;
+    }
+    if (str=="IntegratedEnergyRelTol") {
+      string token;
+      if (!(inp >> token)) { cerr<<"Missing IntegratedEnergyRelTol"<<endl; return 1; }
+      istringstream value(token);
+      if (!(value >> integratedEnergyRelTol) || !value.eof() ||
+          !std::isfinite(integratedEnergyRelTol) || integratedEnergyRelTol < 0.) {
+        cerr<<"IntegratedEnergyRelTol must be a finite nonnegative number"<<endl; return 1;
+      }
+    }
+    if (str=="IntegratedSpikeCutoff") {
+      string token;
+      inp >> token;
+      istringstream value(token);
+      if (!(value >> integratedSpikeCutoff) || !value.eof() || !std::isfinite(integratedSpikeCutoff) || integratedSpikeCutoff<0.) {
+        cerr<<"IntegratedSpikeCutoff must be a finite nonnegative number"<<endl; return 1;
+      }
+    }
+    if (str=="IntegratedSpikeChannels" && !(inp>>integratedSpikeChannels)) {
+      cerr<<"Missing IntegratedSpikeChannels"<<endl; return 1;
+    }
+    if (str=="IntegratedFlavors") inp>>integratedFlavors;
+    if (str=="IntegratedEarlyReject" && (!(inp>>integratedEarlyReject) || (integratedEarlyReject!=0 && integratedEarlyReject!=1))) {
+      cerr<<"IntegratedEarlyReject must be 0 or 1"<<endl; return 1;
+    }
     if (str=="mode")        inp>>mode;
     if (str=="Delta")       inp>>fDelta;
     if (str=="cix")         inp>>fcix;
@@ -3910,6 +4290,14 @@ int main(int argc, char *argv[])
     if (str=="Gf")          inp>>fGf;
     if (str=="Sig")         inp>>fSig;
     if (str=="TwoKinks")    inp>>TwoKinks;
+    if (str=="TwoKinksCorrelated") inp>>TwoKinksCorrelated;
+    if (str=="TwoKinksWidth") inp>>TwoKinksWidth;
+    if (str=="TwoKinksTargeted" && !(inp>>TwoKinksTargeted)) {cerr<<"Invalid TwoKinksTargeted"<<endl; return 1;}
+    if (str=="QuartetExchange") {
+      if (!(inp>>QuartetExchange)) {cerr<<"Invalid QuartetExchange"<<endl; return 1;}
+      exchange_rate_in_params=true;
+    }
+    if (str=="TwoKinksFile" && !(inp>>TwoKinksFile)) {cerr<<"Missing TwoKinksFile name"<<endl; return 1;}
     if (str=="GlobalFlip")  inp>>GlobalFlip;
     if (str=="treshold")    inp>>treshold;
     if (str=="SampleGtau")  inp>>SampleGtau;
@@ -3935,19 +4323,18 @@ int main(int argc, char *argv[])
     if (str=="svd_Ntau")    inp>>svd_Ntau;
     if (str=="saveStatus")  inp>>saveStatus;
     if (str=="PlocalMoves") inp>>PlocalMoves;
+    if (str=="GapMoves") inp>>GapMoves;
     if (str=="print_vertex_xxx") inp>>print_vertex_xxx;
     if (str=="BathProbability"){
-      char chr[1001];
-      inp.getline(chr, 1000, '\n');
-      //cout<<"BathProbability="<<chr<<endl;
-      stringstream str(chr);
-      int ii=0;
-      while(str){
-	double x;
-	str>>x;
-	if (!str) break;
-	BathProbability[ii++]=x;
-	//cout<<x<<endl;
+      string line;
+      getline(inp, line);
+      istringstream weights(line);
+      size_t i = 0;
+      double weight;
+      while (weights >> weight) {
+        if (i == BathProbability.size()) BathProbability.push_back(weight);
+        else BathProbability[i] = weight;
+        ++i;
       }
     }
     if (str=="AllRead")     inp>>AllRead;
@@ -3955,6 +4342,17 @@ int main(int argc, char *argv[])
   }
   //  common::SaveStatus=true;  !?? SHOULD SET TO TRUE ALWAYS
   common::SaveStatus=saveStatus;
+  const string error_file = fSig+"D.error";
+  if (mpi_size>10 && fGf==error_file) {
+    if (my_rank==Master) cerr<<"Gf and the self-energy error file have the same name: "<<fGf<<endl;
+    MPI_finalize();
+    return 1;
+  }
+  if (pairedBath > 0. && (fGf==fSig+".paired" || fGf==fSig+"D")) {
+    if (my_rank==Master) cerr<<"Gf collides with a paired-bath self-energy output: "<<fGf<<endl;
+    MPI_finalize();
+    return 1;
+  }
   if (nom==0) nom = static_cast<int>(2.0*beta);
   if (nomv>nom) nomv = nom;
   if (nOm>nom) nOm = nom;
@@ -3966,54 +4364,6 @@ int main(int argc, char *argv[])
     if (svd_Nw==0)   svd_Nw   = 500;
     if (svd_Ntau==0) svd_Ntau = 5*beta+100;
   }
-  (*yout)<<"Input parameters are:"<<endl;
-  (*yout)<<"fDelta="<<fDelta<<endl;
-  (*yout)<<"fcix="<<fcix<<endl;
-  (*yout)<<"mu="<<mu<<endl;
-  (*yout)<<"beta="<<beta<<endl;
-  (*yout)<<"U="<<U<<endl;
-  (*yout)<<"M="<<M<<endl;
-  (*yout)<<"Ntau="<<Ntau<<endl;
-  (*yout)<<"Nmax="<<Nmax<<endl;
-  (*yout)<<"nom="<<nom<<endl;
-  (*yout)<<"nomD="<<nomD<<endl;
-  (*yout)<<"nomv="<<nomv<<endl;
-  (*yout)<<"nomb="<<nomb<<endl;
-  (*yout)<<"nOm="<<nOm<<endl;
-  (*yout)<<"PChangeOrder="<<PChangeOrder<<endl;
-  (*yout)<<"PMove="<<PMove<<endl;
-  (*yout)<<"PlocalMoves="<<PlocalMoves<<endl;
-  (*yout)<<"tsample="<<tsample<<endl;
-  (*yout)<<"tsampleFast="<<tsampleFast<<endl;
-  (*yout)<<"warmup="<<warmup<<endl;
-  (*yout)<<"CleanUpdate="<<CleanUpdate<<endl;
-  (*yout)<<"minF="<<minF<<endl;
-  (*yout)<<"minM="<<minM<<endl;
-  (*yout)<<"minD="<<minD<<endl;
-  (*yout)<<"Ncout="<<Ncout<<endl;
-  (*yout)<<"Naver="<<Naver<<endl;
-  (*yout)<<"Gf="<<fGf<<endl;
-  (*yout)<<"Sig="<<fSig<<endl;
-  (*yout)<<"TwoKinks="<<TwoKinks<<endl;
-  (*yout)<<"GlobalFlip="<<GlobalFlip<<endl;
-  (*yout)<<"treshold="<<treshold<<endl;
-  (*yout)<<"SampleGtau="<<SampleGtau<<endl;
-  (*yout)<<"ReduceComm="<<ReduceComm<<endl;
-  (*yout)<<"Ncorrect="<<Ncorrect<<endl;
-  (*yout)<<"aom="<<aom<<endl;
-  (*yout)<<"som="<<som<<endl;
-  (*yout)<<"PreciseP="<<PreciseP<<endl;
-  (*yout)<<"sderiv="<<sderiv<<endl;
-  (*yout)<<"minDeltat="<<minDeltat<<endl;
-  (*yout)<<"SampleSusc="<<SampleSusc<<endl;
-  (*yout)<<"SampleVertex="<<SampleVertex<<endl;
-  (*yout)<<"maxNoise="<<maxNoise<<endl;
-  (*yout)<<"AllRead="<<AllRead<<endl;
-  (*yout)<<"LazyTrace="<<LazyTrace<<endl;
-  //(*yout)<<"MinTraceRatio"<<MinTraceRatio<<endl;
-  (*yout)<<"fastFilesystem="<<fastFilesystem<<endl;
-  (*yout)<<"SampleTransitionP="<<SampleTransitionP<<endl;
-  (*yout)<<"SaveStatus="<<common::SaveStatus<<endl;
   ClusterData cluster;
   ifstream incix(fcix.c_str());
   
@@ -4024,9 +4374,98 @@ int main(int argc, char *argv[])
     cluster.BcastClusterData(my_rank, Master);
   }
 
+  cluster.ExtractNambuShift();
+  const bool integrated = segmentSampling=="integrated";
+  if (pairedBath > 0. && !integrated) { cerr<<"PairedBath needs SegmentSampling integrated"<<endl; return 1; }
+  if (integratedSpikeCutoff>0. && !integrated) {
+    cerr<<"IntegratedSpikeCutoff requires SegmentSampling integrated"<<endl; return 1;
+  }
+  if (!integrated && segmentSampling!="ordinary") {
+    cerr<<"Unknown SegmentSampling "<<segmentSampling<<endl; return 1;
+  }
+  if (integrated) {
+    if (mode.empty()) mode="GH";
+    if (mode!="GH" || Segment==0 || cluster.max_size!=1 || SampleSusc || SampleVertex>0 ||
+        SampleGtau>0 || SampleTransitionP || integratedFlavors.empty() ||
+        !(PChangeOrder>=0 && PChangeOrder<=1) || tsample<=0 || tsampleFast<=0) {
+      cerr<<"Integrated sampling needs mode GH, a scalar segment CIX, IntegratedFlavors, "
+          <<"0<=PChangeOrder<=1, positive sampling intervals, and Green-function measurements only."<<endl;
+      return 1;
+    }
+    if (TwoKinksTargeted>0 || QuartetExchange>0) {
+      cerr<<"Integrated sampling uses its own reversible proposals; disable TwoKinksTargeted and QuartetExchange."<<endl;
+      return 1;
+    }
+    if (svd_lmax<0 || (svd_lmax>0 && (svd_lmax>svd_Ntau || svd_lmax>2*svd_Nw+1 || svd_Ntau<4 || svd_Nw<2 || !(svd_L>0)))) {
+      cerr<<"Invalid integrated SVD rank or basis mesh"<<endl; return 1;
+    }
+    (*yout)<<"SegmentSampling=integrated; "<<(svd_lmax ? "integrated cubic SVD projection" : "direct Matsubara measurements")
+           <<"; internal segment birth/death/shift proposals."<<endl;
+    Segment=1; TwoKinks=0; TwoKinksCorrelated=0; GapMoves=0;
+  }
+
   if (!(TwoKinks>=0 && TwoKinks<1)){
     cerr<<"TwoKinks must satisfy 0 <= TwoKinks < 1 (retain single-pair updates)."<<endl;
     return 1;
+  }
+  if (!(TwoKinksCorrelated>=0 && TwoKinksCorrelated<1) || !std::isfinite(TwoKinksCorrelated)) {
+    cerr<<"TwoKinksCorrelated must satisfy 0 <= value < 1 (retain uniform quartets)."<<endl; return 1;
+  }
+  if (!(TwoKinksTargeted>=0 && TwoKinksTargeted+TwoKinksCorrelated<1) ||
+      (TwoKinksTargeted>0 && (TwoKinksFile.empty() || !(TwoKinks>0)))) {
+    cerr<<"TwoKinksTargeted needs a nonnegative fraction, a positive uniform remainder, and, when enabled, TwoKinksFile and TwoKinks>0."<<endl;
+    return 1;
+  }
+  if (!(QuartetExchange>=0 && QuartetExchange<1) || (QuartetExchange>0 && TwoKinksFile.empty())) {
+    cerr<<"QuartetExchange needs a probability in [0,1) and, when enabled, TwoKinksFile."<<endl; return 1;
+  }
+  vector<ExchangeChannel> exchanges;
+  vector<GapQuartetChannel> channels;
+  if (!TwoKinksFile.empty()) {
+    string definitions;
+    if (my_rank==Master) {
+      ifstream file(TwoKinksFile);
+      ostringstream buffer;
+      if (file) buffer<<file.rdbuf();
+      definitions=buffer.str();
+    }
+#ifdef _MPI
+    int bytes=definitions.size();
+    MPI_Bcast(&bytes,1,MPI_INT,Master,MPI_COMM_WORLD);
+    definitions.resize(bytes);
+    if (bytes) MPI_Bcast(&definitions[0],bytes,MPI_CHAR,Master,MPI_COMM_WORLD);
+#endif
+    try {
+      double file_rate=-1.;
+      channels=ReadQuartetChannels(definitions,cluster.ifl_dim,&exchanges,&file_rate);
+      if (!exchange_rate_in_params && file_rate>=0.) QuartetExchange=file_rate;
+      if (TwoKinksTargeted>0 && channels.empty()) throw std::runtime_error("TwoKinksTargeted needs numeric insertion channels");
+      if (QuartetExchange>0 && exchanges.empty()) throw std::runtime_error("QuartetExchange needs at least one exchange line"); }
+    catch (const std::exception& e) {
+      if (my_rank==Master) cerr<<TwoKinksFile<<": "<<e.what()<<endl;
+      return 1;
+    }
+    (*yout)<<"TwoKinksFile="<<TwoKinksFile<<", channels="<<channels.size()
+           <<", TwoKinksTargeted="<<TwoKinksTargeted<<" (50% within-block, 50% crossed)"<<endl;
+  }
+#ifdef AS
+  if (QuartetExchange>0) {cerr<<"QuartetExchange needs the signed ctqmc executable."<<endl; return 1;}
+#endif
+  if (!(TwoKinksWidth>0) || !std::isfinite(TwoKinksWidth)) {
+    cerr<<"TwoKinksWidth must be positive and finite."<<endl; return 1;
+  }
+  if (TwoKinksCorrelated>0 && cluster.gflip_ifl.size()==0) {
+    cerr<<"TwoKinksCorrelated requires CIX global-flip partner bath blocks."<<endl; return 1;
+  }
+  if (TwoKinksCorrelated>0 && !(TwoKinks>0)) {
+    cerr<<"TwoKinksCorrelated requires TwoKinks > 0."<<endl; return 1;
+  }
+  if (!(GapMoves>=0 && GapMoves<1) || !std::isfinite(GapMoves)) {
+    cerr<<"GapMoves must satisfy 0 <= value < 1 (retain unrestricted moves)."<<endl; return 1;
+  }
+  if (GapMoves>0) {
+    Segment=0;
+    (*yout)<<"Event-gap proposals use the general matrix trace (Segment=0)."<<endl;
   }
   if (TwoKinks>0){
     Segment=0;
@@ -4037,7 +4476,6 @@ int main(int argc, char *argv[])
     else Segment=0;                     // otherwise it can not be used
   }
   if (cluster.max_size>1) Segment=0; // Segment can not be used when we have matrices.
-  (*yout)<<"Segment="<<Segment<<endl;
   
   if (Segment==0){
     PMove = 1.0; // It seems ExchangeTwoIntervals does not work in general.
@@ -4045,7 +4483,7 @@ int main(int argc, char *argv[])
   }
   if (Segment==0 && mode[0]=='S' && svd_lmax==0){
     (*yout)<<"ERROR: In non-segment case, and with svd_lmax==0 the S mode is not implemented. Either choose svd_lmax>0 or change S mode to G mode."<<endl;
-    return 0;
+    return 1;
   }
   if (mode==""){ // by default, mode="" and we set it either to "SM" or "GM". It seems "SM" does not work for general (non-segment) case.
     if (cluster.max_size==1) mode = "SM";
@@ -4061,13 +4499,22 @@ int main(int argc, char *argv[])
     (*yout)<<"WARNING: You have mode M to add high-frequency moments, but did not provide the Coulomb interaction tensor in the cix file. Will use HB1 instead!"<<endl;
     mode[1]='H';
   }
+  if (!cluster.nambu_shift.empty()) {
+    if (mode[1]=='M') {
+      (*yout)<<"Using the Hubbard-I tail for the Nambu interaction."<<endl;
+      mode[1]='H';
+    }
+    if (mode[0]=='S' && (!svd_lmax || SampleSusc || U!=0)) {
+      cerr<<"Nambu SH requires svd_lmax > 0, SampleSusc=0 and PARAMS U=0 (U is in the CIX)."<<endl;
+      return 1;
+    }
+  }
   if (cluster.QHB1 && mode[1]!='M') mode[1]='H';
   if (mode[0]=='G') common::QHB2=false;
 
-  (*yout)<<"mode="<<mode<<endl;
-
   if (!common::QHB2) nomD = nom;
   
+  BathProbability.resize(cluster.N_unique_fl, 1.0);
   BathProb BathP(BathProbability, cluster);
   cluster.EvaluateMa(beta,mu,U);
 
@@ -4076,19 +4523,15 @@ int main(int argc, char *argv[])
     (*yout)<<"Currently susceptibiliy can be measured only when sampling with matsubara frequency. We will turn off svd functions! "<<endl;
     svd_lmax=0;
   }
-  if (svd_lmax>0){
-    (*yout)<<"sampling with projection to SVD functions is turned on"<<endl;
-    (*yout)<<"svd_lmax="<<svd_lmax<<endl;
-    (*yout)<<"svd_L="<<svd_L<<endl;
-    (*yout)<<"svd_x0="<<svd_x0<<endl;
-    (*yout)<<"svd_Nw="<<svd_Nw<<endl;
-    (*yout)<<"svd_Ntau="<<svd_Ntau<<endl;
-  }
-  
+
   common::SetParameters(my_rank,mpi_size,mu,U,beta,cluster.max_size,cluster.N_flavors,cluster.N_ifl,tsample,tsampleFast,warmup,
 			CleanUpdate,minF,PChangeOrder,PMove,PlocalMoves,Ncout,Naver,TwoKinks,GlobalFlip,treshold,SampleGtau,PreciseP,
 			minDeltat,SampleSusc, SampleVertex, maxNoise,LazyTrace,Segment,fastFilesystem,SampleTransitionP, (svd_lmax>0));
 
+
+  common::GapMoves=GapMoves;
+  common::TwoKinksCorrelated=TwoKinksCorrelated;
+  common::TwoKinksWidth=TwoKinksWidth;
 
   mesh1D iom_large;
   function2D<dcomplex> Deltaw;
@@ -4141,21 +4584,132 @@ int main(int argc, char *argv[])
     cluster.Compute_Nmatrices2(common::U, false);
   }
   
-  int cNmax = Nmax_from_StatusFiles(my_rank);
+  int cNmax = integrated ? Nmax : Nmax_from_StatusFiles(my_rank);
   cNmax = max(Nmax,cNmax);
   
+  integratedCheckNom = integrated && svd.lmax ? std::min(nom,integratedCheckNom) : 0;
+  // Report the settings after CIX selection, mesh limits, restart capacity,
+  // quartet-file overrides and SVD truncation have all been resolved.
+  if (my_rank==Master) {
+    ostringstream params;
+    params << setprecision(16) << "Effective PARAMS (rank 0)\n";
+    auto setting = [&](const char* key, const auto& value) {
+      params << key << "=" << value << '\n';
+    };
+    setting("mode", mode);
+    setting("Segment", Segment);
+    setting("SegmentSampling", segmentSampling);
+    setting("PairedBath", pairedBath);
+    setting("IntegratedFlavors", integratedFlavors);
+    setting("IntegratedEarlyReject", integratedEarlyReject);
+    setting("IntegratedCheckNom", integratedCheckNom);
+    setting("IntegratedEnergyRelTol", integratedEnergyRelTol);
+    setting("IntegratedSpikeCutoff", integratedSpikeCutoff);
+    setting("IntegratedSpikeChannels", integratedSpikeChannels);
+
+    setting("cix", fcix);
+    setting("Delta", fDelta);
+    setting("Gf", fGf);
+    setting("Sig", fSig);
+    setting("mu", mu);
+    setting("beta", beta);
+    setting("U", U);
+
+    setting("M", M);
+    setting("warmup", warmup);
+    setting("iseed", iseed);
+    setting("tsample", tsample);
+    setting("tsampleFast", tsampleFast);
+    setting("Ncout", Ncout);
+    setting("Naver", Naver);
+    setting("Ntau", Ntau);
+    setting("Nmax", cNmax);
+    setting("nom", nom);
+    setting("nomD", min(nomD,nom));
+    setting("nomv", nomv);
+    setting("nomb", nomb);
+    setting("nOm", nOm);
+
+    setting("svd_lmax", svd.lmax);
+    setting("svd_L", svd_L);
+    setting("svd_x0", svd_x0);
+    setting("svd_Nw", svd_Nw);
+    setting("svd_Ntau", svd_Ntau);
+
+    setting("PChangeOrder", PChangeOrder);
+    setting("PMove", PMove);
+    setting("PlocalMoves", PlocalMoves);
+    setting("GapMoves", GapMoves);
+    setting("TwoKinks", TwoKinks);
+    setting("TwoKinksCorrelated", TwoKinksCorrelated);
+    setting("TwoKinksWidth", TwoKinksWidth);
+    setting("TwoKinksTargeted", TwoKinksTargeted);
+    setting("TwoKinksFile", TwoKinksFile);
+    setting("QuartetExchange", QuartetExchange);
+    setting("GlobalFlip", GlobalFlip);
+
+    setting("CleanUpdate", CleanUpdate);
+    setting("minF", minF);
+    setting("minM", minM);
+    setting("minD", minD);
+    setting("LazyTrace", LazyTrace);
+    setting("PreciseP", PreciseP);
+    setting("treshold", treshold);
+    setting("minDeltat", minDeltat);
+    setting("maxNoise", maxNoise);
+
+    setting("SampleGtau", SampleGtau);
+    setting("SampleVertex", SampleVertex);
+    setting("SampleSusc", SampleSusc);
+    setting("SampleTransitionP", SampleTransitionP);
+    setting("Ncorrect", Ncorrect);
+    setting("Nhigh", Nhigh);
+    setting("aom", aom);
+    setting("som", som);
+    setting("sderiv", sderiv);
+    setting("print_vertex_xxx", print_vertex_xxx);
+
+    setting("saveStatus", saveStatus);
+    setting("AllRead", AllRead);
+    setting("ReduceComm", ReduceComm);
+    setting("fastFilesystem", fastFilesystem);
+    // BathProbability is indexed by bath component in PARAMS. A proposal
+    // draws a block using the normalized, cumulative weights in BathP.
+    params << "BathProbability=";
+    for (int f=0; f<cluster.N_unique_fl; ++f)
+      params << (f ? " " : "") << BathProbability[f];
+    params << '\n';
+    (*yout) << params.str() << endl;
+  }
+
   if (my_rank==Master) (*xout)<<"log(Zatom)="<<cluster.Zatom.exp_dbl()<<endl;
   
   CTQMC<RanGSL> ctqmc(rand, cluster, BathP, cNmax, iom_large, Deltaw, svd, ah, nom, nomv, nomb, nOm, Ntau, minM, minD, my_rank==Master);
 
-  // Getting previous status from status.xxx files
-  ctqmc.RetrieveStatus(my_rank,-1);
-  
-  // Main part of the code : sampling
-  double nf = ctqmc.sample(M);
+  ctqmc.exchange_probability=QuartetExchange;
+  ctqmc.exchange_channels=std::move(exchanges);
+  if (QuartetExchange>0) (*yout)<<"QuartetExchange="<<QuartetExchange<<" channels="<<ctqmc.exchange_channels.size()<<endl;
+  ctqmc.quartet_channels=std::move(channels);
+  ctqmc.targeted_fraction=TwoKinksTargeted;
 
-  // Saving the current status to status.xxx files
-  if (common::SaveStatus) ctqmc.SaveStatus(my_rank);
+  std::unique_ptr<integrated_segment::PairedBath> paired;
+  if (integrated) {
+    try {
+      if (pairedBath > 0.) paired.reset(new integrated_segment::PairedBath(cluster, iom_large, Deltaw, nom, fcix));
+      ctqmc.SampleIntegrated(M,integratedFlavors,my_rank,integratedEarlyReject!=0,integratedCheckNom,integratedEnergyRelTol,
+                                integratedSpikeCutoff,integratedSpikeChannels,static_cast<unsigned>(iseed),paired.get());}
+    catch (const std::exception& e) {
+      cerr<<e.what()<<endl;
+#ifdef _MPI
+      MPI_Abort(MPI_COMM_WORLD,1);
+#endif
+      return 1;
+    }
+  } else {
+    ctqmc.RetrieveStatus(my_rank,-1);
+    ctqmc.sample(M);
+    if (common::SaveStatus) ctqmc.SaveStatus(my_rank);
+  }
 
   // Green's function is compressed to a few components only
   function2D<dcomplex> Gd;                     // needed for !Qsvd
@@ -4189,6 +4743,7 @@ int main(int argc, char *argv[])
       Fd=0.0;
       for (int ifl=0; ifl<cluster.N_ifl; ifl++){
 	for (int ib=0; ib<cluster.N_baths(ifl); ib++){
+	  if (ctqmc.Variation[ifl][ib]>common::maxNoise) continue;
 	  int fl = cluster.v2fl_index[ifl][ib];
 	  int i_unique = cluster.bfl_index[ifl][ib];
 	  Fd[i_unique] += ctqmc.Faver[fl];
@@ -4215,22 +4770,16 @@ int main(int argc, char *argv[])
     for (int fl=0; fl<cluster.N_unique_fl; fl++) Gd_deg[fl]=Gd_deg[fl]/svd.lmax;
 
     if (common::QHB2){
-      /*
-      if (common::Segment){
-	Multiply_F_with_U(Ft, ctqmc.Fsvd, U, cluster);
-      }else{
-      */
-	Ft.resize(cluster.N_unique_fl,svd.lmax);
-	Ft=0.0;
-	for (int ifl=0; ifl<cluster.N_ifl; ifl++){
-	  for (int ib=0; ib<cluster.N_baths(ifl); ib++){
-	    int fl = cluster.v2fl_index[ifl][ib];
-	    int i_unique = cluster.bfl_index[ifl][ib];
-	    //for (int l=0; l<svd.lmax; l++) Ft[i_unique][l] += ctqmc.Fsvd1[fl][l];
-	    Ft[i_unique] += ctqmc.Fsvd1[fl];
-	  }
-	}
-	/*}*/
+      if (!cluster.nambu_shift.empty()) {
+        // F=G Sigma does not have the symmetries of either factor.
+        Ft = ctqmc.Fsvd1;
+      } else {
+        Ft.resize(cluster.N_unique_fl,svd.lmax);
+        Ft=0.0;
+        for (int ifl=0; ifl<cluster.N_ifl; ifl++)
+          for (int ib=0; ib<cluster.N_baths(ifl); ib++)
+            Ft[cluster.bfl_index[ifl][ib]] += ctqmc.Fsvd1[cluster.v2fl_index[ifl][ib]];
+      }
     }
   }
   
@@ -4269,6 +4818,58 @@ int main(int argc, char *argv[])
     }
   }
 
+  // Each accepted symmetry copy contributes its own signed denominator.
+  // This also accounts for rank-dependent exclusions by the maxNoise filter.
+  const int nfl = cluster.N_unique_fl;
+  const int full = nfl, fast = nfl+1, vertex = nfl+2;
+  vector<double> local_sign(nfl+3);
+  for (int fl=0; fl<nfl; ++fl) local_sign[fl] = Gd_deg[fl]*ctqmc.asign;
+  local_sign[full] = ctqmc.asign;
+  local_sign[fast] = ctqmc.asign_fast;
+  local_sign[vertex] = ctqmc.NGtv;
+  vector<double> total_sign(local_sign);
+#ifdef _MPI
+  MPI_Allreduce(MPI_IN_PLACE, total_sign.data(), total_sign.size(), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  if (find(total_sign.begin(), total_sign.begin()+fast+1, 0.) != total_sign.begin()+fast+1 ||
+      (common::cmp_vertex && !common::Qsvd && total_sign[vertex]==0)) {
+    if (my_rank==Master) {
+      cerr<<"Cannot normalize measurements: a pooled signed count is zero."
+          <<" Full="<<total_sign[full]<<" fast="<<total_sign[fast]
+          <<" vertex="<<total_sign[vertex]<<" channels:";
+      for (int fl=0; fl<nfl; ++fl) cerr<<" "<<total_sign[fl];
+      cerr<<endl;
+    }
+    MPI_finalize();
+    return 1;
+  }
+
+  // Use the same CIX symmetry compression and pooled signed denominators
+  // as the main G estimator. A rank with vanishing average sign still
+  // contributes its signed numerator to the paired direct-frequency check.
+  vector<double> directCheck;
+  if (integrated && integratedCheckNom) {
+    directCheck.assign(2*nfl*integratedCheckNom,0.);
+    for (int b=0;b<cluster.N_ifl;++b)
+      for (int ib=0;ib<cluster.N_baths(b);++ib) {
+        int fl=cluster.bfl_index[b][ib];
+        for (int im=0;im<integratedCheckNom;++im) {
+          dcomplex v=ctqmc.G_aver()[b](ib,im)*cluster.sign[b][ib];
+          int index=2*(im*nfl+fl);
+          directCheck[index]+=v.real();
+          directCheck[index+1]+=cluster.conjg[b][ib] ? -v.imag() : v.imag();
+        }
+      }
+#ifdef _MPI
+    MPI_Allreduce(MPI_IN_PLACE,directCheck.data(),directCheck.size(),MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+#endif
+  }
+  vector<double> sigma_error;
+#ifdef _MPI
+  if (mpi_size>10)
+    sigma_error = DysonJackknife(cluster, svd, iom_large, Deltaw, mu, nom,
+                                 Gd, Gd_, local_sign, total_sign, mpi_size);
+#endif
   if (!common::Qsvd)
     Reduce(my_rank, Master, mpi_size, ctqmc.Histogram(), Gd, Fd, ctqmc.AverageProbability(), ctqmc.asign, ctqmc.asign_fast, ctqmc.Observables(),
 	   ctqmc.k_aver(), ctqmc.Susc(), ctqmc.asuscg, cluster.DOsize, Gtau, ctqmc.VertexH, ctqmc.VertexF, Gd_deg, ctqmc.AP_transition,
@@ -4278,31 +4879,51 @@ int main(int argc, char *argv[])
 	    ctqmc.k_aver(), Gtau, ctqmc.VH, Gd_deg, ctqmc.AP_transition, ctqmc.Gsvd,
 	    common::cmp_vertex, common::QHB2, common::SampleTransitionP, *yout);
 
+  int output_status = 0;
   if (my_rank==Master){
     (*xout)<<"Number of successfully sampled Green's functions is ";
     for (int i=0; i<Gd_deg.size(); i++) (*xout)<<Gd_deg[i]<<" ";
     (*xout)<<endl;
 
+    // Reduce and ReduceS return rank means for these observables and signs.
+    ctqmc.k_aver() *= 1./ctqmc.asign_fast;
+    ctqmc.Observables() *= 1./(ctqmc.asign_fast*cluster.Nm);
+    ctqmc.Observables()[2] -= sqr(0.5*ctqmc.Observables()[0])*beta;
+    if (common::SampleSusc) {
+      ctqmc.Susc() *= 1./(ctqmc.asign_fast*cluster.Nm);
+      ctqmc.Susc()[0][0] = ctqmc.Observables()[1];
+      ctqmc.Susc()[1][0] = ctqmc.Observables()[2];
+      if (cluster.DOsize>0) ctqmc.asuscg *= 1./ctqmc.asign;
+    }
+    if (common::cmp_vertex) {
+      if (common::Qsvd) {
+        ctqmc.VH *= 1./ctqmc.asign;
+        for (auto& g : ctqmc.Gsvd) g *= 1./ctqmc.asign;
+      } else {
+        ctqmc.VertexH *= mpi_size/total_sign[vertex];
+        ctqmc.VertexF *= mpi_size/total_sign[vertex];
+      }
+    }
     if (!common::Qsvd){
       // Renormalizing Green's function
-      for (int fl=0; fl<cluster.N_unique_fl; fl++) Gd[fl] *= 1.0/Gd_deg[fl];
+      for (int fl=0; fl<cluster.N_unique_fl; fl++) Gd[fl] *= 1.0/total_sign[fl];
     
       if (common::QHB2){
-	for (int fl=0; fl<cluster.N_unique_fl; fl++) Fd[fl] *= 1.0/Gd_deg[fl];
+	for (int fl=0; fl<cluster.N_unique_fl; fl++) Fd[fl] *= 1.0/total_sign[fl];
 	Sd.resize(cluster.N_unique_fl,ctqmc.ioms().size());
       }
     }else{
       Gd.resize(cluster.N_unique_fl, iom_large.size());
       vector<spline1D<double> > gf(cluster.N_unique_fl);
       for (int fl=0; fl<cluster.N_unique_fl; fl++){
-	Gd_[fl] *= 1.0/Gd_deg[fl];
+	Gd_[fl] *= 1.0/total_sign[fl];
 	svd.CreateSplineFromCoeff(gf[fl], Gd_[fl]);
 	svd.MatsubaraFrequency(Gd[fl], gf[fl], iom_large.size());
       }
       if (common::QHB2){
-	Fd.resize(cluster.N_unique_fl, iom_large.size());
-	for (int fl=0; fl<cluster.N_unique_fl; fl++){
-	  Ft[fl] *= 1.0/Gd_deg[fl];
+	Fd.resize(Ft.size_N(), iom_large.size());
+        for (int fl=0; fl<Ft.size_N(); fl++){
+          Ft[fl] *= 1.0/(cluster.nambu_shift.empty() ? total_sign[fl] : total_sign[full]);
 	  spline1D<double> fh;
 	  svd.CreateSplineFromCoeff(fh, Ft[fl]);
 	  svd.MatsubaraFrequency(Fd[fl], fh, iom_large.size());
@@ -4324,18 +4945,32 @@ int main(int argc, char *argv[])
 
     // Common part for Qsvd and !Qsvd
     if (common::QHB2){
-      // Finally computing self-energy by Sg = Ff * Gf^{-1}
-      function1D<dcomplex> Gf(cluster.N_unique_fl), Ff(cluster.N_unique_fl), Sg(cluster.N_unique_fl);
-      for (int im=0; im<Sd.size_Nd(); im++){
-	for (int fl=0; fl<cluster.N_unique_fl; fl++) {
-	  Gf[fl] = Gd(fl, im);
-	  Ff[fl] = Fd(fl, im);
-	}
-	F_times_Inverse_G(Sg, Ff, Gf, cluster); // It does the following: Sg = Ff * Gf^{-1}
-	for (int fl=0; fl<cluster.N_unique_fl; fl++) Sd(fl,im) = Sg[fl];
-      }
+      InsertionSelfEnergy(Sd, Gd, Fd, cluster, 0, Sd.size_Nd());
     }
     
+    if (!directCheck.empty()) {
+      ofstream out("Gw.direct.dat"); out.precision(16);
+      for (int im=0;im<integratedCheckNom;++im) {
+        out<<iom_large[im];
+        for (int fl=0;fl<nfl;++fl) {
+          int i=2*(im*nfl+fl);
+          out<<" "<<directCheck[i]/total_sign[fl]<<" "<<directCheck[i+1]/total_sign[fl];
+        }
+        out<<"\n";
+      }
+      out.close();
+      if (!out) {cerr<<"Could not write Gw.direct.dat"<<endl;output_status=1;}
+    }
+    if (integrated) {
+      ofstream out("Gw.dat"); out.precision(16);
+      for(int im=0;im<nom;++im) {
+        out<<iom_large[im];
+        for(int fl=0;fl<cluster.N_unique_fl;++fl) out<<" "<<Gd(fl,im);
+        out<<"\n";
+      }
+      out.close();
+      if(!out) {cerr<<"Could not write integrated Gw.dat"<<endl;output_status=1;}
+    }
     // some printing which might be turned off at some point
     if (common::Qsvd){
       {
@@ -4348,7 +4983,7 @@ int main(int argc, char *argv[])
 	}
 	ou.close();
       }
-      {
+      if (!integrated) {
 	ofstream ou("Gw.dat");
 	ou.precision(13);
 	for (int im=0; im<iom_large.size(); im++){
@@ -4370,7 +5005,7 @@ int main(int argc, char *argv[])
 	}
 	ou.close();
       }
-      {
+      if (!integrated) {
 	vector<function2D<double> > Aw(cluster.N_unique_fl);
 	for (int fl=0; fl<cluster.N_unique_fl; fl++) svd.GiveRealAxis(Aw[fl], Gd_[fl], 2.0);
 	for (int fl=0; fl<cluster.N_unique_fl; fl++){
@@ -4391,7 +5026,7 @@ int main(int argc, char *argv[])
     SaveProbability(ctqmc.AProb,ctqmc.asign_fast);
     
     function1D<double> mom;
-    double TrSigmaG=0, Epot=0, Ekin=0;
+    double nf=0, TrSigmaG=0, Epot=0, Ekin=0;
     ctqmc.ComputeFinalAverage(mom, nf, TrSigmaG, Epot, Ekin);
     if (common::Qsvd){
       double Ekin_svd = ComputeEkin_svd(Gd_, ctqmc.Deltat, ctqmc.tau, cluster, svd);
@@ -4400,34 +5035,10 @@ int main(int argc, char *argv[])
     (*xout)<<endl;
     double asign=ctqmc.asign_fast/(ctqmc.Naver);
     (*xout)<<"nf="<<ctqmc.Observables()[0]<<" chiS0="<<ctqmc.Observables()[1]<<" chiD="<<ctqmc.Observables()[2]<<" <<Sz>>="<<ctqmc.Observables()[3]<<" TrSigmaG="<<TrSigmaG<<" <s>="<<asign<<endl;
-    function2D<dcomplex> Gf(cluster.N_unique_fl,iom_large.size());
     function2D<dcomplex> Sd0(cluster.N_unique_fl,nom);
-    function2D<dcomplex> Gf_1(cluster.N_unique_fl,iom_large.size());
     function1D<bool> nonzero(cluster.N_ifl), nonzerou(cluster.N_unique_fl);
-    nonzero = true; nonzerou = true;
-    for (int ifl=0; ifl<cluster.N_ifl; ifl++) // NO DOT INVERSE IF GF=0
-      nonzero[ifl] = Qnonzero(Gd[cluster.bfl_index[ifl][0]]);
-    for (int fl=0; fl<cluster.N_unique_fl; fl++)
-      nonzerou[fl] = Qnonzero(Gd[fl]);
-    
-    Sd0=0;
-    // Computes the high frequency part of Green's function and self-energy 
-    Gf=0;
-    Gf_1=0;
-    for (int im=0; im<nom; im++){
-      dcomplex iomega(0,iom_large[im]);
-      for (int fl=0; fl<cluster.N_unique_fl; fl++) Gf(fl,im) = Gd(fl, im);
-      for (int ifl=0; ifl<cluster.N_ifl; ifl++){
-	if (nonzero[ifl]) // NO DOT INVERSE IF GF=0
-	  Inverse_Gf(cluster.ifl_dim[ifl], cluster.N_unique_fl, cluster.bfl_index[ifl], cluster.sign[ifl], cluster.conjg[ifl], im, Gf, Gf_1);
-      }
-      for (int fl=0; fl<cluster.N_unique_fl; fl++) Gf_1(fl,im) /= cluster.fl_deg[fl];
-      for (int fl=0; fl<cluster.N_unique_fl; fl++){
-	if (nonzerou[fl])
-	  Sd0(fl,im) = (iomega+mu)*cluster.Id[fl]-cluster.epsk[fl]-Gf_1(fl,im)-Deltaw(fl,im);
-      }
-    }
-    
+    DysonSelfEnergy(Sd0, Gd, cluster, iom_large, Deltaw, mu, nom, nonzero, nonzerou);
+
     function2D<double> nt(2,cluster.N_unique_fl);
     nt=0;
     double dt = common::beta/ntau;
@@ -4466,16 +5077,37 @@ int main(int argc, char *argv[])
       ComputeMoments(cluster, iom_large, nom, nf, mom, ctqmc.k_aver(), nt, Sigma, true, Ncorrect, aom, sderiv);
     }
 
+    function2D<dcomplex> pairedSigma;
+    const int pairedNom = paired ? paired->spectrum(Sigma, pairedSigma) : 0;
+    const bool usePaired = pairedNom > 0;
+    function2D<dcomplex> mixedSigma;
+    if (usePaired && pairedBath < 1.) {
+      // The bath difference carries the previous anchor's error. The current
+      // absolute Dyson measurement reduces that inherited error by the factor
+      // pairedBath. Only the common measured frequencies have a paired sample.
+      mixedSigma = Sigma;
+      for (int fl=0; fl<cluster.N_unique_fl; ++fl)
+        for (int im=0; im<pairedNom; ++im)
+          mixedSigma(fl,im) = (1.-pairedBath)*Sigma(fl,im) + pairedBath*pairedSigma(fl,im);
+    }
+    const auto& selectedSigma = !usePaired ? Sigma : (pairedBath == 1. ? pairedSigma : mixedSigma);
+
+    // Gw.dat is the measured G. Gf.out is the reconstruction from the
+    // published self-energy, including its tail, in the same CIX basis.
+    function2D<dcomplex> Gf(cluster.N_unique_fl,iom_large.size());
+    function2D<dcomplex> Gf_1(cluster.N_unique_fl,iom_large.size());
+    // A paired anchor can have a finite entry where this walk's raw G
+    // is below its detection threshold. Invert its full Nambu block.
     Gf=0;
     Gf_1=0;
     for (int im=0; im<iom_large.size(); im++){
       dcomplex iomega(0,iom_large[im]);
       for (int fl=0; fl<cluster.N_unique_fl; fl++){
-	if (nonzerou[fl])
-	  Gf_1(fl,im) = (iomega+mu)*cluster.Id[fl]-cluster.epsk[fl]-Sigma(fl,im)-Deltaw(fl,im);
+	if (usePaired || nonzerou[fl])
+	  Gf_1(fl,im) = (iomega+mu)*cluster.Id[fl]-cluster.epsk[fl]-selectedSigma(fl,im)-Deltaw(fl,im);
       }
       for (int ifl=0; ifl<cluster.N_ifl; ifl++){
-	if (nonzero[ifl])
+	if (usePaired || nonzero[ifl])
 	  Inverse_Gf(cluster.ifl_dim[ifl], cluster.N_unique_fl, cluster.bfl_index[ifl], cluster.sign[ifl], cluster.conjg[ifl], im, Gf_1, Gf);
       }
       for (int fl=0; fl<cluster.N_unique_fl; fl++) Gf(fl,im) /= cluster.fl_deg[fl];
@@ -4491,20 +5123,73 @@ int main(int argc, char *argv[])
       for (int fl=0; fl<Gf.size_N(); fl++) gout<<Gf(fl,im)<<" ";
       gout<<endl;
     }
-    ofstream sout(fSig.c_str()); sout.precision(16);
-    sout<<"# nf="<<nf<<" mu="<<mu<<" T="<<1/beta<<" TrSigmaG="<<TrSigmaG<<" Epot="<<Epot<<" Ekin="<<Ekin;
-    sout<<" mom=[";
-    for (int i=0; i<mom.size(); i++) sout<<mom[i]<<",";
-    sout<<"]"<<endl;
-    for (int im=0; im<iom_large.size(); im++){
-      sout<<iom_large[im]<<" ";
-      for (int fl=0; fl<Sigma.size_N(); fl++) sout<<Sigma(fl,im)<<" ";
-      sout<<endl;
+    auto writeSigma = [&](const string& path, const function2D<dcomplex>& values, int correlatedPoints, double weight) {
+      ofstream out(path.c_str());
+      out.precision(16);
+      out<<"# nf="<<nf<<" mu="<<mu<<" T="<<1/beta<<" TrSigmaG="<<TrSigmaG<<" Epot="<<Epot<<" Ekin="<<Ekin;
+      out<<" mom=[";
+      for (int i=0; i<mom.size(); ++i) out<<mom[i]<<",";
+      out<<"]";
+      if (correlatedPoints)
+        out<<" PairedBath anchor=Sig.out.previous paired_nom="<<correlatedPoints<<" paired_weight="<<weight<<" remaining_points=ordinary_tail";
+      out<<'\n';
+      for (int im=0; im<iom_large.size(); ++im) {
+        out<<iom_large[im]<<" ";
+        for (int fl=0; fl<values.size_N(); ++fl) out<<values(fl,im)<<" ";
+        out<<'\n';
+      }
+      out.close();
+      if (!out) { cerr<<"Could not write "<<path<<endl; output_status=1; }
+    };
+    if (pairedBath > 0.) {
+      // Keep the original GH estimate (Dyson plus its ordinary HB1 tail).
+      writeSigma(fSig+"D", Sigma, 0, 0.);
+      (*xout)<<"Paired feedback: "<<fSig<<" uses "<<(usePaired ? "paired weight " : "Dyson with paired weight ")
+             <<(usePaired ? pairedBath : 0.)<<"; the ordinary estimate is in "<<fSig<<"D"<<endl;
     }
-    
+    if (pairedNom)
+      writeSigma(fSig+".paired", pairedSigma, pairedNom, 1.);
+    else if (paired && std::remove((fSig+".paired").c_str()) && errno!=ENOENT) {
+      cerr<<"Could not remove stale "<<fSig<<".paired"<<endl;
+      output_status=1;
+    }
+    writeSigma(fSig, selectedSigma, pairedNom, pairedBath);
+
+    if (mpi_size>10) {
+      ofstream errors(error_file.c_str());
+      errors<<"# CTQMC rank jackknife standard errors; ranks="<<mpi_size
+            <<"; estimator=Dyson; omega followed by SE(Re Sigma), SE(Im Sigma) per channel"<<endl;
+      errors<<setprecision(16);
+      for (int im=0; im<nom; ++im) {
+        errors<<iom_large[im];
+        for (int j=0; j<2*nfl; ++j) errors<<" "<<sigma_error[im*2*nfl+j];
+        errors<<"\n";
+      }
+      errors.close();
+      if (!errors) {
+        cerr<<"Could not write "<<error_file<<endl;
+        output_status = 1;
+      }
+      if (any_of(sigma_error.begin(),sigma_error.end(),[](double x){return !std::isfinite(x);}))
+        (*xout)<<error_file<<" has undefined errors: at least one leave-one-rank-out estimate was undefined."<<endl;
+    } else {
+      ifstream previous(error_file.c_str());
+      string header;
+      getline(previous,header);
+      previous.close();
+      if (header.find("# CTQMC rank jackknife standard errors;")==0 && std::remove(error_file.c_str())!=0) {
+        cerr<<"Could not remove an obsolete "<<error_file<<endl;
+        output_status = 1;
+      }
+    }
+
     double sum=0;
     for (int i=0; i<ctqmc.Histogram().size(); i++) sum += ctqmc.Histogram()[i];
-    for (int i=0; i<ctqmc.Histogram().size(); i++) ctqmc.Histogram()[i]/=sum;
+    if (sum > 0) {
+      for (int i=0; i<ctqmc.Histogram().size(); i++) ctqmc.Histogram()[i]/=sum;
+    } else {
+      (*xout)<<"No expansion orders were counted; histogram.dat contains zero counts."<<endl;
+    }
     ofstream hout("histogram.dat");
     hout<<"# nf="<<nf<<" TrSigmaG="<<TrSigmaG<<" mom=[";
     for (int i=0; i<mom.size(); i++) hout<<mom[i]<<",";
@@ -4616,8 +5301,11 @@ int main(int argc, char *argv[])
     delete xout;
   }
   
+#ifdef _MPI
+  MPI_Bcast(&output_status, 1, MPI_INT, Master, MPI_COMM_WORLD);
+#endif
   MPI_finalize();
-  return 0;
+  return output_status;
 }
 double common::beta;
 double common::U;
@@ -4639,6 +5327,8 @@ int common::my_rank;
 int common::mpi_size;
 int common::N_ifl;
 double common::TwoKinks;
+double common::TwoKinksCorrelated=0.;
+double common::TwoKinksWidth=0.5;
 double common::treshold;
 int common::GlobalFlip;
 int common::SampleGtau;
@@ -4659,3 +5349,4 @@ bool common::SampleTransitionP;
 bool common::SaveStatus;
 bool common::Qsvd;
 double common::PlocalMoves;
+double common::GapMoves=0.;

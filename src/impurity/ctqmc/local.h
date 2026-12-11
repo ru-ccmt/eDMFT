@@ -102,6 +102,24 @@ void Get_N_at_Operator2(functionb<double>& Njc, int ops, const function1D<Number
 }
 */
 
+// A sector retained by the forward trace can fall below minF during reverse
+// propagation. Complete just the missing suffix for this measurement. It is
+// safe to stop at an exactly zero product; a small nonzero one still contributes.
+bool RecoverRightState(NState& state, const functionb<NState>& cached, const NState& pra,
+                       int cut, const NOperators& operators, const ClusterData& cluster)
+{
+  state = cached.size() ? cached[cached.size()-1] : pra;
+  NState evolved;
+  for (int j=cached.size(); j<=cut; ++j){
+    const int op_index = operators.size()-1-j;
+    evolved.Evolve(state, cluster, j ? operators.exp_(op_index+1) : operators.exp_last());
+    const int op = operators.typ_transpose(op_index);
+    state.apply(cluster.FM(op), cluster.Fi(op), evolved);
+    if (state.empty(0.)) return false;
+  }
+  return true;
+}
+
 double Get_N_at_Operator3(int ops, const function1D<Number>& Trace, const Number& ms,
 			  const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right,
 			  const NOperators& Operators, const function1D<NState>& praStates, const ClusterData& cluster, long long istep,
@@ -139,18 +157,27 @@ double Get_N_at_Operator3(int ops, const function1D<Number>& Trace, const Number
       case 2: // N is not simple indentity or zero, hence we need to evaluate the product
 	// M3 = Njm[ia] * e^{-\Delta\tau_{l+1}H}|lstate>
 
-	const NState& rstate = ops < Operators.size()-1 ? state_evolution_right[ist][Operators.size()-2-ops] : praStates[ist];
+        const int cut = Operators.size()-2-ops;
+        const auto& cached = state_evolution_right[ist];
+        const NState* right = &praStates[ist];
+        if (cut >= cached.size()){
+          static NState recovered;
+          if (!RecoverRightState(recovered, cached, praStates[ist], cut, Operators, cluster)) break;
+          right = &recovered;
+        }else if (cut >= 0){
+          right = &cached[cut];
+        }
+        const NState& rstate = *right;
 	int irstate = rstate.istate;
 
 	int new_state = cluster.Fi(iop,ilstate);
-	if (new_state!=irstate){
-	  cout<<"ERROR: states are different"<<new_state<<" "<<irstate<<" "<<istep<<"... switch to G mode!"<<endl;
-	}
 	int N1  = lstate.M.size_N();
 	int Nd1 = lstate.M.size_Nd();
 	int N2  = rstate.M.size_N();
 	int Nd2 = rstate.M.size_Nd();
-	if (Nd1!=Nd2){cout<<"ERROR Nd1="<<Nd1<<" and Nd2="<<Nd2<<" but should be equal"<<endl;}
+        const auto& insertion = cluster.Njm(ilstate,ia);
+        if (new_state != irstate || Nd1 != Nd2 || insertion.size_N() != N2 || insertion.size_Nd() != N1)
+          throw std::runtime_error("Inconsistent trace sectors or dimensions in SH measurement at step " + std::to_string(istep));
 
 	M1.resize(N1, Nd1);
 	M2.resize(N2, Nd2);
@@ -174,10 +201,7 @@ double Get_N_at_Operator3(int ops, const function1D<Number>& Trace, const Number
 	  for (int j=0; j<Nd2; j++) M2(i,j) = rstate.M(i,j) * expo;
 	}
 	
-	if (cluster.Njm(ilstate,ia).size_N()!=N2){cout<<" ERROR Njm.size_N="<<cluster.Njm(ilstate,ia).size_N()<<" but N2="<<N2<<endl;}
-	if (cluster.Njm(ilstate,ia).size_Nd()!=N1){cout<<" ERROR Njm.size_Nd="<<cluster.Njm(ilstate,ia).size_Nd()<<" but N1="<<N1<<endl;}
-	  
-	Multiply(M3, cluster.Njm(ilstate,ia), M1);
+	Multiply(M3, insertion, M1);
 	// M2^+ * M3 = <rstate|e^{-\Delta\tau_{l+1} H} Njm[ia] e^{-\Delta\tau_{l}H}|lstate>
 	double dsum=0.0;
 	for (int i=0; i<N2; i++)
@@ -1049,14 +1073,22 @@ Number ComputeTraceFromScratch(const NOperators& Operators, const function1D<NSt
   Number ms_new=0;
   int nsize = Operators.size();
   for (int ist=0; ist<praStates.size(); ist++){
-    int ip = 0;
-    nstate = praStates[ist];
-    if (nstate.empty()) continue;
+    const NState& initial = praStates[ist];
+    if (initial.empty()) continue;
+
+    // A CIX operator maps a superstate to one successor, or zero if forbidden.
+    // Only a path returning to its initial superstate contributes to the trace.
+    int sector = initial.istate;
+    for (int ip=0; ip<nsize && sector!=0; ++ip)
+      sector = cluster.Fi(Operators.typ(ip), sector);
+    if (sector!=initial.istate) continue;
+
+    nstate = initial;
     
     Number mm_new=0;
     bool empty=false;
     
-    for (; ip<nsize; ip++){
+    for (int ip=0; ip<nsize; ip++){
       mstate.Evolve(nstate, cluster, Operators.exp_(ip));
       int iop = Operators.typ(ip);
       nstate.apply(cluster.FM(iop), cluster.Fi(iop), mstate);
@@ -1064,7 +1096,7 @@ Number ComputeTraceFromScratch(const NOperators& Operators, const function1D<NSt
     }
     if (!empty){
       mstate.Evolve(nstate, cluster, Operators.exp_last());
-      mm_new = mstate.TraceProject(praStates[ist]);
+      mm_new = mstate.TraceProject(initial);
       //mm_new = mstate.Project_to_Pra(praStates[ist], Projection[ist]);
     }
     ms_new += mm_new;

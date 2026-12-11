@@ -787,6 +787,60 @@ CONTAINS
     return
   end subroutine Scatter_Vector_data
 
+  ! Ferromagnetic runs rewrite the same indmf2 between EF and charge passes.
+  ! A stale mode on even one worker changes the order of MPI collectives.
+  subroutine load_indmf2(path)
+    use dmfts, only: Read_indmf2, mode, DM_EF, recomputeEF, mixEF, Q_ETOT, Temperature, WL
+    implicit none
+    character(*), intent(in) :: path
+    integer :: unit, ios
+    character(256) :: message
+
+    if (myrank==master) then
+       if (len_trim(path)==0) call abort_dmft2('Missing unit 2 (indmf2) in definition file.')
+       open(newunit=unit,file=path,status='old',action='read',iostat=ios,iomsg=message)
+       if (ios/=0) call abort_dmft2('Cannot open '//trim(path)//': '//trim(message))
+       call Read_indmf2(unit,ios,message)
+       close(unit)
+       if (ios/=0) call abort_dmft2('Cannot read '//trim(path)//': '//trim(message))
+    endif
+    call Bcast_text(mode)
+    call Bcast_Size(recomputeEF)
+    call Bcast_flag(Q_ETOT)
+    call Bcast_MPI(DM_EF)
+    call Bcast_MPI(mixEF)
+    call Bcast_MPI(Temperature)
+    call Bcast_MPI(WL)
+  end subroutine load_indmf2
+
+  subroutine Bcast_text(value)
+    character(*), intent(inout) :: value
+#ifdef _MPI
+    call MPI_Bcast(value,len(value),MPI_CHARACTER,master,MPI_COMM_WORLD,ierr)
+#endif
+  end subroutine Bcast_text
+
+  subroutine Bcast_flag(value)
+    logical, intent(inout) :: value
+#ifdef _MPI
+    call MPI_Bcast(value,1,MPI_LOGICAL,master,MPI_COMM_WORLD,ierr)
+#endif
+  end subroutine Bcast_flag
+
+  subroutine Bcast_harmonics(lm)
+    integer, intent(inout) :: lm(:,:)
+#ifdef _MPI
+    call MPI_Bcast(lm,size(lm),MPI_INTEGER,master,MPI_COMM_WORLD,ierr)
+#endif
+  end subroutine Bcast_harmonics
+
+  subroutine Bcast_overlap(overlap)
+    complex(8), intent(inout) :: overlap(:,:,:)
+#ifdef _MPI
+    call MPI_Bcast(overlap,size(overlap),MPI_DOUBLE_COMPLEX,master,MPI_COMM_WORLD,ierr)
+#endif
+  end subroutine Bcast_overlap
+
   ! A worker can be blocked inside a collectivity, e.g. the EF service loop.
   ! MPI_Abort propagates rank-local input errors; serial users also get an
   ! unsuccessful exit status for the driver.

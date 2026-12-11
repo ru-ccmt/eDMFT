@@ -3890,36 +3890,49 @@ END SUBROUTINE cmp_normalization_window_stress
 
 
 SUBROUTINE read_overlap_from_file(info, Olapm, SOlapm, cixdim, maxdim, ncix)
-  USE com_mpi,ONLY: myrank, master
+  USE com_mpi,ONLY: myrank, master, Bcast_Size, Bcast_overlap
   IMPLICIT NONE
   INTEGER,    intent(out) :: info
   COMPLEX*16, intent(out) :: Olapm(maxdim,maxdim,ncix), SOlapm(maxdim,maxdim,ncix)
   INTEGER,    intent(in)  :: cixdim(ncix), maxdim, ncix
-  ! locals
+  INTEGER :: cixdm, ind1, ind2, icix, unit, ios
   LOGICAL :: there
-  INTEGER :: cixdm, ind1, ind2, icix
 
-  INQUIRE( FILE='SOlapm.dat', EXIST=there)
-  if (.not.there) then
+  ! All ranks must take the same cached-overlap or recomputation path.
+  SOlapm=0.d0
+  if (myrank==master) then
      info=1
+     inquire(file='SOlapm.dat',exist=there)
+     if (there) then
+        info=2
+        open(newunit=unit,file='SOlapm.dat',status='old',action='read',iostat=ios)
+        if (ios==0) then
+           blocks: do icix=1,ncix
+              read(unit,*,iostat=ios)
+              if (ios/=0) exit blocks
+              do ind1=1,cixdim(icix)
+                 do ind2=1,cixdim(icix)
+                    read(unit,'(2F20.16)',advance='no',iostat=ios) SOlapm(ind1,ind2,icix)
+                    if (ios/=0) exit blocks
+                 enddo
+                 read(unit,*,iostat=ios)
+                 if (ios/=0) exit blocks
+              enddo
+           enddo blocks
+           close(unit)
+           if (ios==0) info=0
+        endif
+     endif
+  endif
+  call Bcast_Size(info)
+  if (info/=0) then
+     SOlapm=0.d0
+     Olapm=0.d0
      return
   endif
-  
-  open(996, FILE='SOlapm.dat', status='old')
-  DO icix=1,ncix
-     cixdm = cixdim(icix)
-     READ(996,*,ERR=991) !icix
-     do ind1=1,cixdm
-        do ind2=1,cixdm
-           READ(996,'(2F20.16)',advance='no',ERR=991)  SOlapm(ind1,ind2,icix)
-        enddo
-        READ(996,*)
-     enddo
-  ENDDO
-  close(996)
-  info=0
-  Olapm = SOlapm ! Olapm is currently not needed, since we use orthonormal basis. We thus set overlap to the orhonormal equivalent. Maybe we want in future to read Olapm separately....
-  if (myrank.eq.master) then
+  call Bcast_overlap(SOlapm)
+  Olapm=SOlapm
+  if (myrank==master) then
      WRITE(6,*) 'SOlapm succesfully read from file'
      WRITE(6,*) 'Z will be used:'
      DO icix=1,ncix
@@ -3931,11 +3944,6 @@ SUBROUTINE read_overlap_from_file(info, Olapm, SOlapm, cixdim, maxdim, ncix)
      ENDDO
      WRITE(6,*)
   endif
-
-  return
-991 CONTINUE
-  info=2
-  close(996)
 END SUBROUTINE read_overlap_from_file
 
 !------------------------------------------------------

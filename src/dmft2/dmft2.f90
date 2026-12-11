@@ -11,7 +11,7 @@ PROGRAM DMFT2
   USE xa2, only: init_xa2
   USE com, only: ef, elecn, emax, emin, nat, rel
   USE char, only: efmod, modus, modus1
-  USE dmfts, only: Qcomplex, iso, natom, crotloc, DM_EF, DM_Emin, DM_Emax, shft, iatom, Read_indmf2, Read_indmfl, DeallocateDmf
+  USE dmfts, only: Qcomplex, iso, natom, crotloc, DM_EF, DM_Emin, DM_Emax, shft, iatom, Read_indmfl, DeallocateDmf
   USE dmfts, only: ll, nl
   USE sym2,  only: init_sym2, iord, iz, tau
   USE dmft_stress, only: Qstress
@@ -25,15 +25,15 @@ PROGRAM DMFT2
   CHARACTER*67  :: ERRMSG
   CHARACTER*80  :: DEFFN, ERRFN
   CHARACTER*180 :: FNAME,FNAME1,fnamehelp
-  character(180) :: in1_path, legacy_in1, struct_path
-  integer :: in1_unit, requested_lmax, lnsmax, probe_size
+  character(180) :: in1_path, legacy_in1, struct_path, indmf2_path
+  integer :: ef_unit, in1_unit, requested_lmax, lnsmax, probe_size
   real*8 :: rkmax
   CHARACTER*200 :: vec_up, vec_dn, ene_up, ene_dn
   LOGICAL       :: helpfiles!, Qident
   integer       :: use_shared_map, expected_points, raw_unit, raw_job, raw_count
   integer :: mapped_total, row_total
   character(16) :: count_tag
-  logical       :: map_exists
+  logical       :: map_exists, has_ef_file
   character(1024) :: raw_line
   character(180) :: raw_host
   character(1) :: sep1,sep2
@@ -42,9 +42,9 @@ PROGRAM DMFT2
   INTEGER       :: INDEX, INDEX1, MI, JR, JC, fh_dos, lngth, ios, ivector, inkp, ik_start
   REAL*8        :: POST(3), BKRLOC(3,3)
   REAL*8        :: TTOTAL_w, TFOUR_w, PFOUR_w, TCLM_w, PCLM_w, TFERMI_w, PFERMI_w
-  REAL*8        :: cost, cosf, esepermin, eseper, eseper0, fi, sint, sinf, theta
+  REAL*8        :: cost, cosf, eseper, fi, sint, sinf, theta
   REAL*8        :: Tstart_w, ttime, tstart, tfour, tclm, tfermi, ttotal, PFERMI, PCLM, PFOUR
-  INTEGER       :: IDUMMY, nspin1, icase, INFO, IRECL, IUNIT, jatom, kxmax, kymax, kzmax
+  INTEGER       :: nspin1, icase, INFO, IRECL, IUNIT, jatom, kxmax, kymax, kzmax
   INTEGER       :: identity3(3,3), diff, ig, j1, j2
   save ttotal,tfermi,tclm,tfour,tstart,errfn
   
@@ -59,6 +59,7 @@ PROGRAM DMFT2
   iso=1
   !-----------------------------------------------------------------------  
   !                                                                       
+  indmf2_path = ''
   in1_path = ''
   legacy_in1 = ''
   struct_path = ''
@@ -73,6 +74,17 @@ PROGRAM DMFT2
   DO
      READ (1,*,END=20,ERR=960) IUNIT,FNAME,STATUS,FORM,IRECL
      lngth = Len_Trim(FNAME)
+     if (iunit==2) then
+        indmf2_path = FNAME
+        cycle
+     endif
+     if (iunit==5) then
+        if (myrank==master) then
+           open(iunit,file=FNAME,status='old',action='read',iostat=ios)
+           if (ios/=0) call abort_dmft2('Cannot open '//trim(FNAME))
+        endif
+        cycle
+     endif
      if (iunit==9901) then
         ! Unit 3 can name the same complex IN1. Open only the selected path.
         in1_path = FNAME
@@ -221,32 +233,40 @@ PROGRAM DMFT2
   CALL ROTDEF(iz,tau,iord,nat,pos,natm,rotij,tauij,mult,lattic)
   
   !.....READING case.in2 file
-  READ(5,1003)  MODUS, MODUS1, coord                                        
+  if (myrank==master) then
+     read(5,1003,iostat=ios) MODUS, MODUS1, coord
+     if (ios/=0) call abort_dmft2('Cannot read case.in2 mode.')
+     ! Only EMIN and ELECN are used from the second record.
+     read(5,*,iostat=ios) EMIN, ELECN
+     if (ios/=0) call abort_dmft2('Cannot read case.in2 electron count.')
+     read(5,1004,iostat=ios) efmod,ef
+     if (ios/=0) call abort_dmft2('Cannot read case.in2 integration method.')
+     do i=1,nat
+        read(5,'(a)',iostat=ios) DUMMY
+        if (ios/=0) call abort_dmft2('Missing case.in2 harmonic record.')
+     enddo
+     read(5,*,iostat=ios) GMAX
+     if (ios/=0) call abort_dmft2('Cannot read case.in2 GMAX.')
+     read(5,'(a4)',iostat=ios) RCFILE
+     if (ios<0) RCFILE='NOFI'
+     if (ios>0) call abort_dmft2('Cannot read case.in2 reciprocal-list flag.')
+     rewind 5
+     read(5,1234) DUMMY  ! Position unit 5 at the first harmonic record for l2main.
+  endif
+  call Bcast_text(MODUS)
+  call Bcast_text(MODUS1)
+  call Bcast_text(coord)
+  call Bcast_text(efmod)
+  call Bcast_text(RCFILE)
+  call Bcast_MPI(EMIN)
+  call Bcast_MPI(ELECN)
+  call Bcast_MPI(ef)
+  call Bcast_MPI(GMAX)
   Qstress = (trim(MODUS).eq.'STR' .or. trim(MODUS).eq.'STRF')
   STRESS = Qstress
-  if (Qprint) write(6,*)  ' Modus: ', MODUS
-  if (Qprint) write(6,*)  ' Analytic stress: ', Qstress
-  esepermin=0.5d0
-  eseper0=0.05d0
-
-  READ(5,*,err=4716)  EMIN, ELECN, esepermin, eseper0
-  if (Qprint) write(6,*) 'no read error'
-4716 continue
-  if(esepermin.lt.1.d-3)   esepermin=0.5d0
-
-  READ(5,1004) efmod,ef
-  DO I=1,NAT
-     READ(5,*) IDUMMY
-  ENDDO
-  READ(5,*,END=4715) GMAX
-
-  READ(5,'(A4)',END=4715) RCFILE
-4715 CONTINUE
-  
-  EMAX=ef+100.  ! Just take very large emax for now. It will reduce it later on with DMFT cutoff
-
-  REWIND 5
-  READ(5,1234) DUMMY
+  if (Qprint) write(6,*) ' Modus: ', MODUS
+  if (Qprint) write(6,*) ' Analytic stress: ', Qstress
+  EMAX=ef+100.
   if (myrank.EQ.master) write(21,720)gmax
   
   if (Qprint) WRITE(6,*) 'RECPR LIST: ',RCFILE
@@ -351,7 +371,7 @@ PROGRAM DMFT2
 
 !!!! Begining of DMFT specific reading !!!!!
   ! Reading case.indmf2
-  call Read_indmf2(2)
+  call load_indmf2(indmf2_path)
   ! Reading case.indmfl
   call Read_indmfl(7, 6, nemin0, nemax0, loro, rotloc, mult, nat, natm, &
        (trim(modus).eq.'FOR' .or. trim(modus).eq.'STRF'), Qprint )
@@ -391,14 +411,20 @@ PROGRAM DMFT2
      rot_spin_quantization(3,3)=1.d0
   end if  ! spin-orbit
   
-  ! If 'EF.dat' exists, we should use it instead of case.indm2
-  OPEN(1000,FILE='EF.dat',STATUS='OLD',ERR=991)
-  READ(1000,*) DM_EF
-  CLOSE(1000)
-  if (myrank.EQ.master) WRITE(6,*) 'Found EF.dat and EF is ', DM_EF
-  DM_EF = DM_EF/Ry2eV
-991 CONTINUE
-
+  ! EF.dat overrides the indmf2 chemical potential when present.
+  if (myrank==master) then
+     inquire(file='EF.dat',exist=has_ef_file)
+     if (has_ef_file) then
+        open(newunit=ef_unit,file='EF.dat',status='old',action='read',iostat=ios)
+        if (ios/=0) call abort_dmft2('Cannot open EF.dat.')
+        read(ef_unit,*,iostat=ios) DM_EF
+        close(ef_unit)
+        if (ios/=0) call abort_dmft2('Cannot read chemical potential from EF.dat.')
+        write(6,*) 'Found EF.dat and EF is ', DM_EF
+        DM_EF = DM_EF/Ry2eV
+     endif
+  endif
+  call Bcast_MPI(DM_EF)
 
   CALL INIT_ENERGY_FILE(sumw, nkpt, numkpt, nmat, nume)  ! This computes weights and also reads all k-points
   

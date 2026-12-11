@@ -1,6 +1,7 @@
 // @Copyright 2007-2017 Kristjan Haule
 // 
 
+#include <limits>
 
 void ClusterData::Check(function1D<NState>& praStates)
 {
@@ -400,6 +401,11 @@ void ClusterData::Read_for_HB1(ifstream& gout, double mu, double U, ostream& clo
   for (int i=1; i<=cnsize; i++){
     double dE = -cNs[i]*mu + 0.5*cNs[i]*(cNs[i]-1)*U;
     for (size_t m=0; m<cEne[i].size(); m++) cEne[i][m] += dE;
+    // In an explicit HB1 table cindx maps back to the sampled CIX. Apply the
+    // same correction to the mapped scalar state. Additional HB1 states keep
+    // their supplied energies. Set_Old_Data_for_HB1 already reads Enes.
+    if (!integratedEnergyCorrection.empty() && cindx[i] > 0 && cindx[i] <= nsize)
+      cEne[i][0] += integratedEnergyCorrection[cindx[i]];
   }
 }
 
@@ -499,14 +505,25 @@ void ClusterData::HB1(double beta, double mu, const mesh1D& iom, const function2
   }
   
   
+  const double roundoff = 64*std::numeric_limits<double>::epsilon();
+  bool zero_atomic_sigma = true;
   for (int im=0; im<ioms.size(); im++){
     dcomplex iomega(0,ioms[im]);
     //for (int fl=0; fl<N_unique_fl; fl++) Gf(fl,im) = Gh(fl, im);
     for (int ifl=0; ifl<N_ifl; ifl++)
       if (nonzero[ifl]) Inverse_Gf(ifl_dim[ifl], N_unique_fl, bfl_index[ifl], sign[ifl], conjg[ifl], im, Gh, Gf_1);
     for (int fl=0; fl<N_unique_fl; fl++) Gf_1(fl,im) /= fl_deg[fl];
-    for (int fl=0; fl<N_unique_fl; fl++)
-      if (nonzerou[fl]) Sigh[fl][im] = (iomega+mu)*Id[fl]-epsk[fl]-Gf_1(fl,im);
+    for (int fl=0; fl<N_unique_fl; fl++){
+      if (!nonzerou[fl]) continue;
+      const dcomplex bare = (iomega+mu)*Id[fl]-epsk[fl];
+      Sigh[fl][im] = bare-Gf_1(fl,im);
+      // Test Dyson cancellation on the atomic mesh. The CIX may encode
+      // interactions even when the solver parameter U is zero.
+      if (zero_atomic_sigma){
+        const double scale = std::max(ioms[im], abs(bare));
+        zero_atomic_sigma = abs(Sigh[fl][im]) <= roundoff*scale;
+      }
+    }
   }
 
   // brisi!
@@ -544,18 +561,28 @@ void ClusterData::HB1(double beta, double mu, const mesh1D& iom, const function2
   // Interpolates between low energy QMC and high energy HBI self-energy
   for (int ifl=0; ifl<N_unique_fl; ifl++){
     if (!nonzerou[ifl]) continue;
+    if (zero_atomic_sigma){
+      for (int im=nom; im<iom.size(); im++) Sigma[ifl][im] = 0;
+      continue;
+    }
     dcomplex sb=0;
     for (int im=nom-aom; im<nom; im++) sb += Sigma[ifl][im];
     sb/=aom;
     double ob = iom[nom-(aom+1)/2];
 
     if (sb.imag()<0){// should be for physical system
-      // trying to correct tail  s_tail -> (1/s_tail + cnst/wn)^{-1}
-      double sim_tail = Sigh[ifl](ioms.Interp(ob)).imag();
-      double cnst = (1/sb.imag()-1/sim_tail);
+      // Match inverse imaginary parts only when both values are resolved.
+      const double sim_tail = Sigh[ifl](ioms.Interp(ob)).imag();
+      const double tol = roundoff*ob;
+      const double shift = (fabs(sim_tail)>tol && -sb.imag()>tol)
+                         ? 1/sb.imag()-1/sim_tail : 0.;
       for (int im=nom; im<iom.size(); im++){
 	double s_tail = Sigh[ifl](ioms.Interp(iom[im])).imag();
-	Sigma[ifl][im].imag() = s_tail/(1+s_tail*cnst);
+	const double correction = s_tail*shift;
+        const double denominator = 1+correction;
+        // At a pole of the matching formula retain the atomic tail.
+        Sigma[ifl][im].imag() = fabs(denominator)>roundoff*(1+fabs(correction))
+                              ? s_tail/denominator : s_tail;
       }
     }else{
       // Imaginary part

@@ -4,18 +4,15 @@
 // We collect the coefficients multiplying u_l and its second derivative at
 // each knot of the existing SVD spline. The Green function and the interaction
 // insertion use the same pair of times and differ only by a scalar weight.
-struct EstimatorKnot {
-  double green, green_second, insertion, insertion_second;
-  EstimatorKnot() : green(0), green_second(0), insertion(0), insertion_second(0) {}
-  void Add(double value, double curvature, double local_insertion) {
-    green += value;
-    green_second += curvature;
-    insertion += value * local_insertion;
-    insertion_second += curvature * local_insertion;
-  }
+struct SplineWeight {
+  double value = 0, second = 0;
+  void Add(double v, double d2) { value += v; second += d2; }
 };
 
 class MatrixM{
+  // Use the active order of this bath block. BLAS call overhead dominates
+  // for small blocks even when their allocated row stride is large.
+  static constexpr int gemv_min_order = 32;
   function1D<dcomplex> sumt;
   function2D<dcomplex> sum1, sum2;
   double beta;
@@ -55,6 +52,7 @@ private:
 public:
   //double tm1, tm2, tm3, tm4, tm5, tm6, tm7, tm8, tm9, tm10, tm11, tm12, tm13;
 public:
+  double Interp_Antiperiodic_Delta(int bs, int be, double dt);
   void copy_data(MatrixM& source);
   // small inlined functions to access members
   int fullsize(){return Lt.fullsize();}
@@ -109,10 +107,10 @@ public:
   void ComputeGtau(const function2D<double>& MD, const nIntervals& interval, function2D<double>& Gtau);
   void ComputeG_svd(function2D<double>& gl, double tsign, const SVDFunc& svd, const function2D<double>& MD, const nIntervals& interval);
   void ComputeFG_svd(vector<function2D<double> >& gl, double tsign, const SVDFunc& svd, const function2D<double>& MD, const nIntervals& interval);
-  void AccumulateFGKnots(vector<vector<EstimatorKnot> >& knots, const vector<int>& lookup,
-                         const SVDFunc& svd, const function2D<double>& MD,
-                         const nIntervals& interval, const functionb<double>& insertion,
-                         double sign) const;
+  template<bool with_insertion>
+  void AccumulateSplineKnots(vector<vector<SplineWeight> >& green, vector<vector<SplineWeight> >& inserted,
+                             const vector<int>& lookup, const SVDFunc& svd, const function2D<double>& MD,
+                             const nIntervals& interval, const functionb<double>* insertion, double sign) const;
   void ComputeFGF_svd(vector<function2D<double> >& gs, vector<function2D<double> >& ge, vector<function3D<double> >& ges, bool Vertex_subtract, double tsign, const SVDFunc& svd, const function2D<double>& MD, const nIntervals& interval);
   void Resize(int new_Nmax);
   void ReleaseSomeTempMemory();
@@ -126,7 +124,6 @@ private:
   void AddComputeGs(int Nk, double t_start, int btype_s, double t_end, int btype_e, const nIntervals& interval, function1D<double>& d_ln, function1D<double>& d_nl, double& dnn);
   friend void swapGf(MatrixM& m1, MatrixM& m2, vector<function2D<dcomplex> >& Mv);
   double Interp_Delta(int bs, int be, const intpar& p);
-  double Interp_Antiperiodic_Delta(int bs, int be, double dt);
   void SetMatrix_(int Nk, const nIntervals& interval, function2D<double>& mD, const function2D<spline1D<double>* >& Delta_any);
 };
 
@@ -283,11 +280,15 @@ inline double MatrixM::AddDetRatio(function2D<double>& MD, int Nk, double t_star
   const double* __restrict__ _d_ln = d_ln.MemPt();
   const double* __restrict__ _d_nl = d_nl.MemPt();
   double* __restrict__ _Lt = Lt.MemPt();
-  for (int i=0; i<Nk; ++i) {
-    const double* row = MD[i].MemPt();
-    double sum = 0;
-    for (int l=0; l<Nk; ++l) sum += row[l]*_d_ln[l];
-    _Lt[i] = sum;
+  if (Nk >= gemv_min_order) {
+    xgemv("N", Nk, Nk, 1.0, MD.MemPt(), MD.lda(), _d_ln, 0.0, _Lt);
+  } else {
+    for (int i=0; i<Nk; ++i) {
+      const double* row = MD[i].MemPt();
+      double sum = 0;
+      for (int l=0; l<Nk; ++l) sum += row[l]*_d_ln[l];
+      _Lt[i] = sum;
+    }
   }
   double qsum=0;
   for (int l=0; l<Nk; l++) qsum += _d_nl[l]*_Lt[l]; // should be optimized by ddot
@@ -301,6 +302,10 @@ inline void MatrixM::AddRightProduct(const function2D<double>& MD, int Nk)
 {
   const double* data = MD.MemPt();
   const int stride = MD.fullsize_Nd();
+  if (Nk >= gemv_min_order) {
+    xgemv("T", Nk, Nk, 1.0, data, stride, d_nl.MemPt(), 0.0, Rt.MemPt());
+    return;
+  }
   for (int i=0; i<Nk; ++i) {
     double sum = 0;
     for (int l=0; l<Nk; ++l) sum += d_nl[l]*data[l*stride+i];
@@ -412,12 +417,15 @@ inline void MatrixM::Move_start_UpdateMatrix(function2D<double>& MD, int Nk, dou
 
   // Prepares Lt and Rt to update M and G
   Lt.resize(Nk); Rt.resize(Nk);
-  for (int i=0; i<Nk; i++){
-    double sumR=0;
-    for (int l=0; l<Nk; l++){// should be optimised by dgemv
-      sumR += d_nl[l]*MD(l,i);
+  if (Nk >= gemv_min_order) {
+    xgemv("T", Nk, Nk, 1.0, MD.MemPt(), MD.lda(), d_nl.MemPt(), 0.0, Rt.MemPt());
+    for (int i=0; i<Nk; ++i) Rt[i] /= q;
+  } else {
+    for (int i=0; i<Nk; ++i) {
+      double sum = 0.0;
+      for (int l=0; l<Nk; ++l) sum += d_nl[l]*MD(l,i);
+      Rt[i] = sum/q;
     }
-    Rt[i] = sumR/q;
   }
   for (int i=0; i<Nk; i++) Lt[i] = -MD(i,is_old);
   for (int i=0; i<Nk; i++)
@@ -515,12 +523,15 @@ inline void MatrixM::Move_end_UpdateMatrix(function2D<double>& MD, int Nk, doubl
   
   // Prepares Lt and Rt to update M and G
   Lt.resize(Nk); Rt.resize(Nk);
-  for (int i=0; i<Nk; i++){
-    double sumL=0;
-    for (int l=0; l<Nk; l++){// should be optimised by dgemv
-      sumL += MD(i,l)*d_ln[l];
+  if (Nk >= gemv_min_order) {
+    xgemv("N", Nk, Nk, 1.0, MD.MemPt(), MD.lda(), d_ln.MemPt(), 0.0, Lt.MemPt());
+    for (int i=0; i<Nk; ++i) Lt[i] /= q;
+  } else {
+    for (int i=0; i<Nk; ++i) {
+      double sum = 0.0;
+      for (int l=0; l<Nk; ++l) sum += MD(i,l)*d_ln[l];
+      Lt[i] = sum/q;
     }
-    Lt[i] = sumL/q;
   }
   for (int i=0; i<Nk; i++) Rt[i] = -MD(ie_old,i);
   for (int i=0; i<Nk; i++)
@@ -715,44 +726,23 @@ inline double MatrixM::RemoveUpdateMatrixSlow(function2D<double>& MD, int Nk, in
 inline double MatrixM::RemoveUpdateMatrix(function2D<double>& MD, int Nk, int is, int ie, const nIntervals& interval)
 {
   RemoveDetRatio(MD,Nk,is,ie);
-  //// ** slow equivalent **
-  // for (int i=0; i<Nk; i++)
-  //   for (int j=0; j<Nk; j++){
-  //     if (i!=ie && j!=is)
-  // 	MD(i,j) -= MD(i,is)*MD(ie,j)/MD(ie,is);
-  //   }
-  double mc = MD(ie,is);
-  for (int i=0; i<Nk; i++){
-    if (i==ie) continue;
-    double mdc = MD(i,is)/mc;
-    const double* __restrict__ _MD_ie = MD[ie].MemPt();
-    double* __restrict__       _MD_i  = MD[i].MemPt();
-    for (int j=0; j<is; j++)    _MD_i[j] -= _MD_ie[j]*mdc;
-    for (int j=is+1; j<Nk; j++) _MD_i[j] -= _MD_ie[j]*mdc;
-  }
-  // ** slow equivalent **
-  // for (int i=ie; i<Nk-1; i++)
-  //   for (int j=is; j<Nk-1; j++)
-  //     MD(i,j) = MD(i+1,j+1);   
-  for (int i=ie; i<Nk-1; i++)
-    if(Nk-1>is) memcpy( MD[i].MemPt()+is, MD[i+1].MemPt()+(is+1), (Nk-1-is)*sizeof(double));
-  
-  // ** slow equivalent **
-  // for (int i=0; i<ie; i++)
-  //   for (int j=is; j<Nk-1; j++)
-  //     MD(i,j) = MD(i,j+1);
-  for (int i=0; i<ie; i++){
-    double* __restrict__ _MD_i = MD[i].MemPt();
-    for (int j=is; j<Nk-1; j++) _MD_i[j] = _MD_i[j+1];
+  // Downdate directly into the compacted rows. Row ie can be overwritten
+  // before all surviving rows have used it, so keep it in the bath workspace.
+  double* const pivot_row = temp.MemPt();
+  std::copy_n(MD[ie].MemPt(), Nk, pivot_row);
+  const double pivot = pivot_row[is];
+  for (int i=0; i<Nk-1; ++i) {
+    const int old_row = i + (i >= ie);
+    const double* src = MD[old_row].MemPt();
+    double* dst = MD[i].MemPt();
+    const double scale = src[is] / pivot;
+    for (int j=0; j<is; ++j)
+      dst[j] = src[j] - pivot_row[j]*scale;
+    // For rows above ie, src and dst coincide. Shift left in forward order.
+    for (int j=is; j<Nk-1; ++j)
+      dst[j] = src[j+1] - pivot_row[j+1]*scale;
   }
 
-  // ** slow equivalent **
-  // for (int i=ie; i<Nk-1; i++)
-  //   for (int j=0; j<is; j++)
-  //      MD(i,j) = MD(i+1,j);
-  for (int i=ie; i<Nk-1; i++)
-    if (is>0) memcpy( MD[i].MemPt(), MD[i+1].MemPt(), sizeof(double)*is);
-  
   MD.resize(Nk-1,Nk-1);
 
   if (!common::Qsvd && common::QHB2){
@@ -1370,10 +1360,10 @@ void MatrixM::ComputeFG_svd(vector<function2D<double> >& gl, double tsign, const
 // tabulated values and second derivatives. Accumulating the four endpoint
 // weights per pair lets us do the loop over SVD modes after many pairs.
 // We retain the distinct bath channels and the original antiperiodic sign.
-void MatrixM::AccumulateFGKnots(vector<vector<EstimatorKnot> >& knots, const vector<int>& lookup,
-                                const SVDFunc& svd, const function2D<double>& MD,
-                                const nIntervals& interval, const functionb<double>& insertion,
-                                double sign) const
+template<bool with_insertion>
+void MatrixM::AccumulateSplineKnots(vector<vector<SplineWeight> >& green, vector<vector<SplineWeight> >& inserted,
+                                    const vector<int>& lookup, const SVDFunc& svd, const function2D<double>& MD,
+                                    const nIntervals& interval, const functionb<double>* insertion, double sign) const
 {
   const int nk = interval.size()/2;
   const int last_interval = svd.tau.size()-2;
@@ -1397,9 +1387,18 @@ void MatrixM::AccumulateFGKnots(vector<vector<EstimatorKnot> >& knots, const vec
       const double q = 1-p;
       const double dx26 = svd.dxi[i]*svd.dxi[i]/6;
       const int channel = (*ptfl_index)(end_bath,interval.btype_s(is));
-      EstimatorKnot* pair = &knots[v2fl_index[channel]][i];
-      pair[0].Add(weight*q, weight*(dx26*q*(q*q-1)), insertion[is]);
-      pair[1].Add(weight*p, weight*(dx26*p*(p*p-1)), insertion[is]);
+      const int flavor = v2fl_index[channel];
+      const double left = weight*q, right = weight*p;
+      const double left_second = weight*(dx26*q*(q*q-1)), right_second = weight*(dx26*p*(p*p-1));
+      SplineWeight* g = &green[flavor][i];
+      g[0].Add(left, left_second);
+      g[1].Add(right, right_second);
+      if (with_insertion) {
+        SplineWeight* f = &inserted[flavor][i];
+        const double local = (*insertion)[is];
+        f[0].Add(left*local, left_second*local);
+        f[1].Add(right*local, right_second*local);
+      }
     }
   }
 }

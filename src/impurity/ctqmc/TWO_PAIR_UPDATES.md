@@ -11,9 +11,11 @@ For example, add this to `PARAMS`:
 TwoKinks 0.1
 ```
 
-The default is zero. The new dispatch consumes no additional random numbers
-when it is zero. The permitted interval is `0 <= TwoKinks < 1`: single-pair
-updates must retain nonzero probability, including transitions between even
+The default in `main()` is `0.1`. Set `TwoKinks=0` and
+`TwoKinksCorrelated=0` to disable two-pair proposals. The dispatch consumes no
+additional random numbers when it is zero. The permitted interval is
+`0 <= TwoKinks < 1`: single-pair updates must retain nonzero probability,
+including transitions between even
 and odd total expansion orders. Enabling the option selects `Segment=0`,
 including when the scalar segment algorithm would otherwise be selected
 automatically. The existing single-pair, displacement, and global-flip moves
@@ -23,8 +25,9 @@ remain available.
 
 The two bath blocks are sampled independently from the fixed `BathP`
 distribution. They can coincide. Insertion and removal are attempted equally
-often. All four times are uniform in `[0,beta)`, and each creation/annihilation
-subflavor is independently uniform over the selected block. Exact time
+often. For uncorrelated proposals all four times are uniform in `[0,beta)`,
+and each creation/annihilation subflavor is independently uniform over the
+selected block. Exact time
 collisions are rejected without modifying the proposed times.
 
 Removal selects creation and annihilation indices uniformly over each whole
@@ -146,3 +149,42 @@ regression passed its 120 cases; the existing five Python checkpoint-archive
 tests passed. Two-process MPI smoke tests passed for `ctqmc` on the coupled
 quartet model and for `ctqmcf` on a sign-free model. These are numerical and
 small-model checks, not a long production superconducting-plaquette benchmark.
+
+## Correlated and interval proposals
+
+`TwoKinksCorrelated` enables a separate, reversible correlated time proposal.
+It defaults to `0.9`; see [CORRELATED_QUARTETS.md](CORRELATED_QUARTETS.md) for
+its CIX partner requirements, time density and exact removal normalizers.
+
+A separate single-pair proposal is documented in
+[EVENT_GAP_MOVES.md](EVENT_GAP_MOVES.md). Its `GapMoves` parameter defaults to `0.1`.
+
+## Percentage summary
+
+The end-of-run `MC proposal statistics` table reports insertion and removal
+separately. `%all` is `100 * category_attempts / all_MC_steps`, including
+warmup. Scheduled global flips are extra updates and are not included in
+this denominator. `%accept` is `100 * accepted / category_attempts`; `--`
+means no attempts. Counters are local to the reporting MPI rank.
+
+The output uses the input names:
+
+- `Original single-pair`: the previous single-pair proposal, including its
+  existing `PlocalMoves` choice or the segment kernel when selected. These
+  are actual counted attempts and acceptances, excluding `GapMoves`.
+- `GapMoves`: interval-based single-pair insertion/removal.
+- `TwoKinksCorrelated`: correlated spin-partner quartet proposals.
+- `TwoKinks-uncorrelated`: all uniform two-pair proposals, combining the
+  same-block and cross-block cases. This is an output label, not a new
+  input parameter; its fraction within `TwoKinks` is `1-TwoKinksCorrelated`.
+- `TwoKinks (subtotal)`: the sum of the preceding two two-pair categories.
+  It should not be added to those rows.
+
+The settings reminder prints the conditional input fractions and the
+effective correlated fraction of order-changing attempts. For example,
+`TwoKinks=0.1` and `TwoKinksCorrelated=0.8` mean 80% of two-pair proposals,
+or 8% of order-changing proposals. `GapMoves=0.1` means 10% of single-pair
+proposals. `TwoKinksWidth` is a time scale and is not itself a proposal
+probability. Unlisted MC steps are fixed-order time/displacement/exchange
+proposals. The empty-configuration percentage uses accepted two-pair
+removals as its denominator. The final MPI summary is explicitly flushed.

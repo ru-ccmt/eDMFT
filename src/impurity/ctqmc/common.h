@@ -23,6 +23,7 @@ public:
   static int my_rank;
   static int mpi_size;
   static double TwoKinks;
+  static double TwoKinksCorrelated, TwoKinksWidth;
   static int GlobalFlip;
   static double treshold;
   static int SampleGtau;
@@ -41,6 +42,7 @@ public:
   static bool SaveStatus;
   static bool Qsvd;
   static double PlocalMoves;
+  static double GapMoves;
   static void SetParameters(int rank, int size, double mu_, double U_, double beta_, int max_size_, int N_flavors_,
 			    int N_ifl_, int tsample_, int tsampleFast_,
 			    int warmup_, int CleanUpdate_, double minF_, double PChangeOrder_, double PMove_, double PlocalMoves_,

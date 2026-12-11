@@ -19,7 +19,7 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
   USE muzero,ONLY: nomq, jomq, iomq, womq, abom, n0_om, init_muzero, fini_muzero, matsum_weight
   USE com_mpi,ONLY: nprocs,myrank,master,FilenameMPI,Reduce_MPI,Reduce_MPI0, &
        Gather_procs,FindMax_MPI,pr_proc,pr_procr,pr_procs,vector_para, &
-       vectors,nvector,fvectors,VECFN,FindMaxK_MPI,Qprint,stop_MPI
+       vectors,nvector,fvectors,VECFN,FindMaxK_MPI,Qprint,stop_MPI,Bcast_flag,Bcast_harmonics
   USE p_project,ONLY: p_allocate, p_deallocate, p_cmp_rixmat, &
        p_apply_rix_diagnostics, phi_jl, &
        dphi_jl, rix, P_rfi, l_al_ucase, kNri, n_al_ucase, dri, &
@@ -109,7 +109,7 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
   real*8, PARAMETER       :: Ry2eV = 13.60569253d0
   !
   !CHARACTER*10  :: KNAME
-  CHARACTER*100 :: CDUMMY, filename
+  CHARACTER*100 :: filename
   CHARACTER*200 :: FNAME
   LOGICAL    :: Rho_Renormalize, Tcompute
   LOGICAL    :: debug, more_kpoints
@@ -337,14 +337,14 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
      rewind(itape) 
   endif
 
-  !print *, 'CheckFileExist=', CheckFilesExist(filename_V_nsh, filename_V_vns)
-  !print *, 'modus=', modus, 'True=', (modus.eq.'FOR ')
-  Qforce = CheckFilesExist(filename_V_nsh, filename_V_vns) .AND. &
-       (trim(modus).eq.'FOR' .or. trim(modus).eq.'STRF')
-  if (myrank.EQ.master) then
+  if (myrank==master) then
+     Qforce = .false.
+     if (trim(modus)=='FOR' .or. trim(modus)=='STRF') &
+          Qforce = CheckFilesExist(filename_V_nsh, filename_V_vns)
      write(6,*) '    FORCE-CALCULATION:', Qforce
-  end if
-  
+  endif
+  call Bcast_flag(Qforce)
+
   CALL w_allocate0(nat)
 
   call init_forces(nat)
@@ -363,7 +363,11 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
   do jatom=1,nat
      ! neg L MEANS NEGATIVE SPHERICAL HARMONIC COMB (SEE KURKI-SUONIO)
      ! (+-l,m) == (l,m,+-) ==> +- is (cos(phi),sin(phi))
-     read(5,1003) ( (lm(j,jlm),j=1,2), jlm=1,ncom )
+     if (myrank==master) then
+        read(5,1003,iostat=ios) ( (lm(j,jlm),j=1,2), jlm=1,ncom )
+        if (ios/=0) call abort_dmft2('Cannot read case.in2 spherical harmonics.')
+     endif
+     call Bcast_harmonics(lm)
      ! Find maximum LMMAX
      DO JLM=2,NCOM
         if (Qforce) then
@@ -692,8 +696,7 @@ SUBROUTINE L2MAIN(coord,NSPIN1,sumw,tclm,tclm_w,tfour,tfour_w)
   w_xwteh(:,:)=0.0
   w_xwtel(:,:)=0.0
      
-  REWIND 5
-  READ(5,fmt='(//,1A)') CDUMMY
+  if (myrank==master) close(5)
   
   CALL init_charp(nume)
   CALL init_chard(nume)

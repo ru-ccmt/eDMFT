@@ -88,6 +88,11 @@ public:
   //function2D<function2D<double> > Nj;   //yes
   //function1D<function2D<double> > Uc;   //yes
   deque<Uentry>  UC;
+  vector<double> nambu_shift;
+  // Indexed by simulation CIX state. Only populated when the integrated
+  // sampler projected weak mixed energy differences at startup.
+  vector<double> integratedEnergyCorrection;
+  void ExtractNambuShift();
   //vector<deque<Njj> > Njjs;             // no
   function2D<function2D<double> > Njm;    //
   function2D<char> Njm_c;  // stores information if Njm(istate,fl2) is zero or idenity
@@ -1210,9 +1215,17 @@ void ClusterData::RecomputeCix(function2D<double>& AProb, double asign, double t
       gout<<endl;
     }
   }
-  gout<<"# high frequency expansion (Real and Imaginary part of Sigma)"<<endl;
-  gout<<RealSigma<<endl;
-  gout<<ImagSigma<<endl;
+  if (!nambu_shift.empty()) {
+    gout<<"HB2\n# UCoulomb: a b c d U_abcd; I a a I denotes a one-body coefficient\n";
+    for (const auto& entry : UC)
+      gout<<entry.a<<" "<<entry.b<<" "<<entry.c<<" "<<entry.d<<" "<<entry.u<<"\n";
+    for (int a=0; a<N_flavors; ++a)
+      gout<<N_flavors<<" "<<a<<" "<<a<<" "<<N_flavors<<" "<<nambu_shift[a]<<"\n";
+  } else {
+    gout<<"# high frequency expansion (Real and Imaginary part of Sigma)"<<endl;
+    gout<<RealSigma<<endl;
+    gout<<ImagSigma<<endl;
+  }
   gout<<"# number of operators needed"<<endl;
   
   gout<<Osize<<endl;
@@ -1235,6 +1248,22 @@ void ClusterData::RecomputeCix(function2D<double>& AProb, double asign, double t
   for (int i=1; i<=nsize; i++){
     double dE = -Ns[i]*common::mu + 0.5*Ns[i]*(Ns[i]-1)*common::U;
     for (int m=0; m<Ene0[i].size(); m++) Enes[Eind(i,m)] = Ene0(i,m) + dE;
+  }
+}
+
+// In the Nambu HB2 extension I a a I denotes shift[a] n_a, I=N_flavors.
+// The shift belongs to the interaction commutator. The atomic energies already include it.
+void ClusterData::ExtractNambuShift()
+{
+  for (auto it=UC.begin(); it!=UC.end();) {
+    if (it->a==N_flavors && it->d==N_flavors && it->b==it->c &&
+        it->b>=0 && it->b<N_flavors) {
+      if (nambu_shift.empty()) nambu_shift.assign(N_flavors,0.0);
+      nambu_shift[it->b] += it->u;
+      it = UC.erase(it);
+    } else {
+      ++it;
+    }
   }
 }
 
@@ -1316,15 +1345,23 @@ void Inverse_Gf(int dim, int N_unique_fl, const deque<int>& bfl_index, const deq
   }
 }
 
-void F_times_Inverse_G(functionb<dcomplex>& Sg, const functionb<dcomplex>& Ff, const functionb<dcomplex>& Gf, const ClusterData& cluster)
-{//(cluster.ifl_dim[ifl], cluster.N_unique_fl, cluster.bfl_index[ifl], cluster.sign[ifl], cluster.conjg[ifl], im, Gf, Gf_1);
+void SelfEnergyFromInsertion(functionb<dcomplex>& Sg, const functionb<dcomplex>& Ff, const functionb<dcomplex>& Gf, const ClusterData& cluster)
+{
+  const bool nambu = !cluster.nambu_shift.empty();
   Sg = 0.0;
   for (int ifl=0; ifl<cluster.N_ifl; ifl++){
     int dim = cluster.ifl_dim[ifl];
     const deque<int>& _bfl_index_ = cluster.bfl_index[ifl];
     if (dim==1){
       int ii = cluster.bfl_index[ifl][0];
-      Sg[ii] += Ff[ii]/Gf[ii];
+      if (nambu) {
+        // The signs from expanding G and folding Sigma cancel in a scalar block.
+        dcomplex f = Ff[cluster.v2fl_index[ifl][0]];
+        if (cluster.conjg[ifl][0]) f = f.conj();
+        Sg[ii] += f/Gf[ii];
+      } else {
+        Sg[ii] += Ff[ii]/Gf[ii];
+      }
       continue;
     }
     function2D<dcomplex> g(dim,dim), gi(dim,dim), fi(dim,dim), si(dim,dim);
@@ -1332,14 +1369,14 @@ void F_times_Inverse_G(functionb<dcomplex>& Sg, const functionb<dcomplex>& Ff, c
     for (int i1=0; i1<dim; i1++){ // creates a matrix of G and F
       for (int i2=0; i2<dim; i2++){
 	dcomplex gf = Gf[_bfl_index_[ib]];
-	dcomplex ff = Ff[_bfl_index_[ib]];
+	dcomplex ff = nambu ? Ff[cluster.v2fl_index[ifl][ib]] : Ff[_bfl_index_[ib]];
 	if (cluster.sign[ifl][ib]==-1){
 	  gf *= -1;
-	  ff *= -1;
+	  if (!nambu) ff *= -1;
 	}
 	if (cluster.conjg[ifl][ib]){
 	  gf = gf.conj();
-	  ff = ff.conj();
+	  if (!nambu) ff = ff.conj();
 	}
 	g[i1][i2] = gf;
 	fi[i1][i2] = ff;
@@ -1347,7 +1384,10 @@ void F_times_Inverse_G(functionb<dcomplex>& Sg, const functionb<dcomplex>& Ff, c
       }
     }
     gi.Inverse(g);      // This is just G^{-1}
-    si.MProduct(fi,gi); // This gives  F * G^{-1}
+    // Rows are annihilation flavors, columns are creation flavors. The Nambu
+    // measurement replaces the creation operator, so F = G Sigma.
+    if (nambu) si.MProduct(gi,fi);
+    else si.MProduct(fi,gi);
     
     ib=0;
     for (int i1=0; i1<dim; i1++){ // Now compresses S into smaller array
@@ -1476,6 +1516,9 @@ void ClusterData::Compute_Nmatrices2(double U, bool Print=false){
 	  }
 	}
       }
+
+      if (!nambu_shift.empty())
+        _njm_.AddPart(st_fp.M, nambu_shift[ia]);
 
       ///// Checking what is the structure of the operator
       ///// It could be:
