@@ -38,26 +38,29 @@ def measurement_definition(definition, *, mode, recompute, mu, final_force=False
             yield str(df)
 
 
-def run_channels(definitions, policy, run, fermi, *, export=False, search_only=False, final_force=False):
+def run_channels(definitions, policy, run, fermi, *, export=False, search_only=False,
+                 final_force=False, joint_search=False):
     """Invoke run(label, DEF) in the proper common-mu order.
 
-    Ordinary compensated magnets adjust mu in the first charge call. Ferro
-    states require BOTH eigenvalue files before fermif and both charge calls.
+    An atomic displacement can break spin equivalence even in an AFM.
+    joint_search then uses both spectra, as for Ferro, without changing the
+    magnetic state. Ordinary compensated calculations keep the first-spin search.
     export=True reuses the established mu in every channel and skips searching.
     That is a measurement choice, not a change of the response ensemble.
     """
     if len(definitions) != len(policy.channels):
         raise ValueError('missing DMFT spin definition')
-    if not export and policy.magnetic and policy.ferro and policy.fixed_number:
+    joint = policy.magnetic and (policy.ferro or joint_search)
+    if not export and joint and policy.fixed_number:
         for channel, definition in zip(policy.channels, definitions):
             with measurement_definition(definition, mode='e', recompute=1,
                                         mu=chemical_potential()) as df:
                 run('dmft2_eigen'+channel, df)
         fermi([entries(Path(d).read_text())[15] for d in definitions])
-    if search_only and (not policy.fixed_number or policy.ferro):
+    if search_only and (not policy.fixed_number or joint):
         return
     for index, (channel, definition) in enumerate(zip(policy.channels, definitions)):
-        search = int(not export and index == 0 and policy.fixed_number and not policy.ferro)
+        search = int(not export and index == 0 and policy.fixed_number and not joint)
         with measurement_definition(definition, mode='c', recompute=search,
                                     mu=chemical_potential(), final_force=final_force) as df:
             run('dmft2'+channel, df)

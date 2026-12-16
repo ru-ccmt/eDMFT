@@ -74,7 +74,9 @@ def prepare(config):
     if field_backend not in ("wien2k", "edmft"):
         raise ValueError("invalid field backend for " + electronic_model)
     own_fields = field_backend == "edmft"
-    allowed.update(("field_backend", "scalar_band_solver"))
+    allowed.update(("field_backend", "scalar_band_solver", "joint_spin_search"))
+    if not isinstance(config.get("joint_spin_search", False), bool):
+        raise ValueError("joint_spin_search must be boolean")
     band_solver = config.get("scalar_band_solver", "dftKS" if own_fields or soc else "wien2k24")
     if band_solver not in {"wien2k24", "dftKS"} or (
         (soc or (own_fields and electronic_model == "dft")) and band_solver != "dftKS"
@@ -302,7 +304,8 @@ def prepare(config):
         with working_directory(work):
             run_channels(definitions, policy,
                 lambda label, definition: run(label+"_number", config["dmft2"], [definition], marker="DMFT2"),
-                common_fermi, search_only=True)
+                common_fermi, search_only=True,
+                joint_search=config.get("joint_spin_search", False))
             def export(label, definition):
                 suffix = "_dn" if label.endswith("dn") else ""
                 export_env = {"EDMFT_RESPONSE_EXPORT": str(work/("response"+suffix))}

@@ -277,28 +277,47 @@ def dmft2(fday, case, fh_info, dmfe, m_extn='', response_phase='defer', final_fo
     
     return dEF
     
+def joint_spin_search(case, p, wopt):
+    """Select the combined spectrum when a displacement can lift AFM equivalence."""
+    if not wopt['m_extn'] or not p['recomputeEF']:
+        return False
+    if p['Ferro']:
+        return True
+    if p['recomputeEF'] != 1:
+        return False
+    if os.environ.get('EDMFT_RELAX_BLOCK'):
+        return True
+    # The primary definition is prepared before the electronic loop. Its
+    # unit 5 selects the actual IN2 file even when IN2 and IN2C both exist.
+    req = dmft2_step.request(case)
+    mode = req['mode']
+    if mode == 'TOT':
+        mode = dmft2_step.final_force_mode(p['force_last'])
+    return mode in dmft2_step.SCREENED_FORCES and req['config'].get('enabled', True)
+
+
 def lattice_charge_step(fday, w2k, fh_info, dmfe, p, para, wopt, matsubara, final_force=False):
     """Prepare both spin channels exactly as in the normal charge loop."""
     recomputeEF = p['recomputeEF']
 
-    if p['Ferro'] and wopt['m_extn'] and recomputeEF:
-        # In case of ferromagnetic or ferrimagnetic metal, we need to compute common EF for up and dn spins
+    block = os.environ.get('EDMFT_RELAX_BLOCK')
+    if block:
+        # The common-mu search must use the same projectors as both charge calls.
+        from structure_relaxation import refresh_projector
+        refresh_projector(block)
+    if joint_spin_search(w2k.case, p, wopt):
+        # Even a compensated AFM can lose spin equivalence on an internal move.
+        # Both branches must see the chemical potential of their combined charge.
         FermiF(dmfe, w2k, p, para, wopt, fh_info, fday, matsubara)
         recomputeEF = 0
 
     Prepare_dmft2(dmfe, p, para, wopt, fh_info, recomputeEF, 'c')
     SSplit(dmfe.ROOT, matsubara, p, fh_info)
-    if os.environ.get('EDMFT_RELAX_BLOCK') and not getattr(p, '_relax_checked', False):
+    if block and not getattr(p, '_relax_checked', False):
         # Check full STRFT support before the first MSR1a position update.
-        # The magnetic backend currently publishes a tensor without atomic forces.
         req = dict(dmft2_step.request(w2k.case), mode='STRFT', enabled=True, w2k_steps=wopt.get('w2k_steps', ()))
-        settings = dmft2_step.preflight(w2k.case, req, dmfe.ROOT, dmfe.MPI2)
-        if settings['physical_policy']['magnetic']:
-            raise NotImplementedError("cell and internal relaxation needs screened atomic forces on both spin branches")
+        dmft2_step.preflight(w2k.case, req, dmfe.ROOT, dmfe.MPI2)
         p._relax_checked = True
-    if os.environ.get('EDMFT_RELAX_BLOCK'):
-        from structure_relaxation import refresh_projector
-        refresh_projector(os.environ['EDMFT_RELAX_BLOCK'])
     phase = 'final' if final_force else 'defer'
     dEF = dmft2(fday, w2k.case, fh_info, dmfe, response_phase=phase, final_force=final_force, w2k_steps=wopt.get('w2k_steps', ()))
     fday.flush()
@@ -308,7 +327,7 @@ def lattice_charge_step(fday, w2k, fh_info, dmfe, p, para, wopt, matsubara, fina
               response_phase=phase, final_force=final_force, w2k_steps=wopt.get('w2k_steps', ()))
         fday.flush()
         combineud(w2k.case, dmfe.ROOT, wopt, fh_info)
-    return dEF, recomputeEF
+    return dEF, p['recomputeEF']
 
 
 def mixer_moves_atoms(case):
@@ -803,7 +822,7 @@ def FindEtot(case,wopt):
     return (ETOT,SUM,XSUM,YSUM,ZSUM,EORB,XEORB,ZEORB)
 
 def FermiF(dmfe, w2k, p, para, wopt, fh_info, fday, matsubara):
-    # In case of ferromagnetic or ferrimagnetic metal, we need to compute common EF for up and dn spins
+    """Search one chemical potential using both DMFT spin spectra."""
     case = w2k.case
     scratch = w2k.SCRATCH
     Prepare_dmft2(dmfe, p, para, wopt, fh_info, 1, 'e')
@@ -822,6 +841,7 @@ def FermiF(dmfe, w2k, p, para, wopt, fh_info, fday, matsubara):
     info=subprocess.call(cmd,shell=True,stdout=fh_info,stderr=fh_info)
     if info!=0:
         print('Problems evaluating fermif!', file=fh_info)
+        raise RuntimeError(f'common spin chemical-potential search failed (fermif exit {info})')
         
 if __name__ == '__main__':
     # -------------- Parameters which are set through input files sparams.dat and params.dat -----------
@@ -907,6 +927,7 @@ if __name__ == '__main__':
                                 dielectric screening is later increased to compensate for descreased lambda, to give input U. But J is probably smalller 
                                 than required by input.
         relax          [bool] False           # MSR1a/FOR internal moves and screened STRFT cell updates
+                                             # Collinear AFM uses both spin spectra if recomputeEF=1
         relax_pressure [GPa] 0.0              # positive external pressure is compression
         relax_force_tol [mRy/Bohr] 0.5        # maximum screened force per atom
         relax_stress_tol [GPa] 0.02           # maximum principal stress residual
@@ -1287,8 +1308,7 @@ if __name__ == '__main__':
             
             # Recomputing the chemical potential, but only if more than one DMFT step. Otherwise EF was recomputed in charge-SC step.
             if itt>1 and p['recomputeEF']:
-                if p['Ferro'] and wopt['m_extn']:
-                    # In case of ferromagnetic or ferrimagnetic metal, we need to compute common EF for up and dn spins
+                if joint_spin_search(w2k.case, p, wopt):
                     FermiF(dmfe, w2k, p, para, wopt, fh_info, fday, inl.matsubara)
                 else:
                     Prepare_dmft2(dmfe, p, para, wopt, fh_info, 1, 'm')
@@ -1395,7 +1415,7 @@ if __name__ == '__main__':
             dEF, recomputeEF = lattice_charge_step(
                 fday, w2k, fh_info, dmfe, p, para, wopt, inl.matsubara)
 
-            if recomputeEF==0: # if we do not recomputeEF we need to make sure that density is correct, otherwise we have a doped compound!
+            if recomputeEF == 0:  # Only check an externally fixed EF, not temporary m=0 charge controls.
                 with open(w2k.case+'.outputdmf2') as f2:
                     lines = f2.readlines()
                 drho=0
@@ -1519,6 +1539,12 @@ if __name__ == '__main__':
                     suffix = os.path.relpath(filename)[len(w2k.case):]
                     scf(w2k.case, wopt, outfile=suffix)
                 block.before_screen(drho, dene, occupation_stop, p, ordinary_measurement)
+            elif not p['Ferro'] and joint_spin_search(w2k.case, p, wopt):
+                # A joint search leaves both charge controls at m=0. Restore
+                # the AFM number search on the newly generated final bands.
+                # In relaxation the preceding FOR has just found mu on these
+                # same bands, so STRFT can reuse it without repeating the search.
+                Prepare_dmft2(dmfe, p, para, wopt, fh_info, 1, 'c')
             final_response_pass(fday, w2k, fh_info, dmfe, p, para, wopt, inl.matsubara)
             if block is not None:
                 block.after_screen(p)

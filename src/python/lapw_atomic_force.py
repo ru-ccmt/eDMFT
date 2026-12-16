@@ -52,8 +52,9 @@ def atomic_force_report(total, readout, atoms, progress):
     pc = state.potential_core
     s = pc.structure
     model = getattr(state.valence.model, "electronic_model", "dmft")
-    if hasattr(state.valence, "branches") or model not in ("dft", "dmft"):
-        raise NotImplementedError("analytic atomic sources require one scalar DFT or eDMFT channel")
+    if model not in ("dft", "dmft") or (model == "dft" and hasattr(state.valence, "branches")):
+        raise NotImplementedError("atomic sources require scalar DFT or collinear eDMFT")
+    channels = 2 if hasattr(state.valence, "branches") else 1
     modes = internal_modes(s, atoms)
     fixed_cell = np.zeros((3, 3))
     functional = total.functional
@@ -107,7 +108,8 @@ def atomic_force_report(total, readout, atoms, progress):
         progress(f"Analytic screened force on atom {atom} along {direction}: {component:.9f} mRy/Bohr")
     label = "Mermin DFT" if model == "dft" else "frozen-Sigma eDMFT"
     return dict(observable=f"symmetry-preserving {label} screened atomic force",
-                scope=f"nonmagnetic {label} atomic derivatives at fixed input charge, with one shared adjoint",
+                scope=f"{label} atomic derivatives at fixed input charge, with one shared adjoint",
+                dmft_spin_channels=channels,
                 selected_atoms=sorted(set(atoms or range(1, s.nat+1))),
                 case=total.case, structure=str(total.directory / (total.case+".struct")),
                 force_mRy_Bohr=force.tolist(), components=results, source_method="analytic")

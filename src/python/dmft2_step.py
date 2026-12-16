@@ -5,6 +5,8 @@ The callers own input preparation and sigma splitting. This module never
 regenerates those inputs. run_dmft defers response until a single final pass;
 a standalone x_dmft execution may respond immediately. The present response
 analytic backend saves a complete tensor for publication during SCF assembly.
+For collinear DMFT on a shared scalar KS potential, FORT and STRFT use
+both spin branches and one charge adjoint. A number search uses both spectra.
 For supported second-variational SOC inputs, STRT publishes the symmetry-allowed
 tensor and STRFT also evaluates the allowed atomic forces with the same adjoint.
 PRES in the active IN2 requests the scalar
@@ -40,6 +42,7 @@ import time
 import uuid
 
 FIXED_INPUT_STRESS = {"STR", "STRF"}
+SCREENED_FORCES = {"FORT", "STRFT"}
 ALIASES = {"STRT": "STR", "STRFT": "STRF", "FORT": "FOR", "PRES": "TOT"}
 SOLVER_KEYS = {
     "backend",
@@ -403,6 +406,11 @@ def analytic_workers(case, req, root, wi, solver, spinor, direct_soc):
     return solver
 
 
+def needs_ensemble(mode, magnetic):
+    """Use the same number constraint for collinear FORT and STRFT."""
+    return mode in {"STR", "STRF", "STRT", "STRFT", "PRES"} or (magnetic and mode == "FORT")
+
+
 def preflight(case, req, root, mpi):
     """Reject unsupported physics before starting an expensive response."""
     import numpy as np
@@ -493,18 +501,20 @@ def preflight(case, req, root, mpi):
     from lapw_response_policy import detect_policy
     NativeLattice.from_structure(s)
     policy = detect_policy(".", case, control=defs[2], override=solver.get("physical_policy"), native_soc=spinor)
-    if backend == "analytic" and req["mode"] in {"STR", "STRF", "STRT", "STRFT", "PRES"}:
-        # Holding EF.dat in a Mott gap selects the unstrained reference. A
-        # neutral strained crystal conserves N, even when its reference needed
+    if backend == "analytic" and needs_ensemble(req["mode"], policy.magnetic):
+        # Holding EF.dat in a Mott gap selects the reference. A neutral
+        # crystal conserves N under strain or displacement, even if it needed
         # no Fermi search. Apply this choice only to the linearized response.
         # Preserve a user's explicitly supplied legacy two-purpose override.
         legacy = solver.get("physical_policy") or {}
         default_ensemble = "fixed-mu" if legacy.get("fixed_number") is False else "fixed-n"
         solver = dict(solver, stress_ensemble=solver.get("stress_ensemble", default_ensemble))
-    if req["mode"] in {"FOR", "FORT"} and policy.magnetic:
-        raise NotImplementedError("FORT magnetic atomic sources have not been validated")
+    if policy.magnetic and spinor:
+        raise NotImplementedError("two-spin eDMFT response requires a shared scalar KS potential")
+    if policy.magnetic and force_requested and force_source != "analytic":
+        raise NotImplementedError("magnetic forces require the analytic source, including both spin branches")
     all_forces_fixed = False
-    if force_requested and not policy.magnetic:
+    if force_requested:
         from force_response_modes import internal_modes, check_force_frame
         modes = internal_modes(s, force_atoms)
         all_forces_fixed = not modes
@@ -552,7 +562,8 @@ def preflight(case, req, root, mpi):
         dh = Path(down[7]).read_text().splitlines()[0].split()
         if len(dh)<4 or int(dh[2])!=1 or abs(int(dh[3]))!=5:
             raise ValueError("second spin requires normalized projector 5 and fixed bands")
-        for name in ["combineud"]+(["fermif"] if policy.ferro and policy.fixed_number else []):
+        joint_search = policy.fixed_number and (policy.ferro or req["mode"] in SCREENED_FORCES)
+        for name in ["combineud"] + (["fermif"] if joint_search else []):
             helper = Path(root)/name
             if not helper.is_file() or not os.access(helper,os.X_OK):
                 raise ValueError("missing magnetic helper: "+str(helper))
@@ -656,10 +667,8 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
     fixed_input = req["mode"] in FIXED_INPUT_STRESS and solver["backend"] == "analytic"
     from stress_response_summary import progress, summary_path
     journal = summary_path(case).resolve()
-    if req["mode"] == "STRFT" and solver["physical_policy"]["magnetic"]:
-        warning = "Magnetic STRFT: screened stress is available; screened atomic force is not yet validated"
-        print("RESPONSE ..... WARNING:", warning, file=output, flush=True)
-        progress(journal, "WARNING: " + warning)
+    if req["mode"] in SCREENED_FORCES and solver["physical_policy"]["magnetic"]:
+        progress(journal, "Collinear forces: both DMFT spin branches share one charge response")
     if solver.get("backend") == "analytic":
         progress(journal, f"Response inputs: {solver['field_backend']} fields, "
                           f"{solver['scalar_band_solver']} bands, dmft2 valence")
@@ -864,10 +873,13 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             cfg["field_fft"] = solver["field_fft"]
         if solver["physical_policy"]["magnetic"]:
             cfg["dmft2dn_definition"] = str(snapshot/"dmft2dn.def")
-        if req["mode"] in {"STR", "STRF", "STRT", "STRFT", "PRES"}:
+            if req["mode"] in SCREENED_FORCES:
+                cfg["joint_spin_search"] = True
+        if needs_ensemble(req["mode"], solver["physical_policy"]["magnetic"]):
             cfg["stress_ensemble"] = solver["stress_ensemble"]
             central_mu = "number search" if solver["physical_policy"]["fixed_number"] else "supplied EF.dat"
-            progress(journal, f"Central chemical potential: {central_mu}; strain derivative: "
+            derivative = "force" if req["mode"] == "FORT" else "strain"
+            progress(journal, f"Central chemical potential: {central_mu}; {derivative} derivative: "
                               + cfg["stress_ensemble"])
         if spinor:
             if captured_soc is not None:
@@ -904,7 +916,7 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
             commands[1].append("--disk-matching")
         if req["mode"] == "FORT":
             commands[1].append("--adjoint-only")
-        force_ready = req["mode"] in {"FOR", "FORT", "STRFT"} and not solver["physical_policy"]["magnetic"]
+        force_ready = req["mode"] in {"FOR", "FORT", "STRFT"}
         fixed_by_symmetry = force_ready and solver.get("all_forces_fixed", False)
         analytic_forces = force_ready and not fixed_by_symmetry and solver["force_source"] == "analytic"
         if analytic_forces:
@@ -1024,6 +1036,11 @@ def compute_response(case, req, root, mpi, run_id, output, *, captured_soc=None)
                     result["application"] = "add_soc_operator"
             elif analytic_forces:
                 result = report if spinor and req["mode"] != "STRFT" else report["atomic_forces"]
+                if solver["physical_policy"]["magnetic"] and (
+                    report.get("central", {}).get("dmft_spin_channels") != 2
+                    or result.get("dmft_spin_channels") != 2
+                ):
+                    raise RuntimeError("screened force report does not include both DMFT spin channels")
             else:
                 from force_response_modes import run_force_modes
                 progress(journal, "Preparing symmetry-preserving atomic force sources with the shared adjoint")
@@ -1208,7 +1225,7 @@ def execute(
             run_channels([definition,"dmft2dn.def"],policy,
                 lambda label,df: run_core(root,mpi,df,output),
                 lambda bands: run_fermif(Path(root)/"fermif",bands,output),
-                final_force=scheduled)
+                final_force=scheduled, joint_search=req["mode"] in SCREENED_FORCES)
             average_charge(case,root,output)
             status["physical_policy"] = policy.record()
         else:

@@ -332,6 +332,21 @@ def atomic_geometry_readouts(
     result = np.zeros((2, len(modes)))
     if not modes:
         return result
+    if hasattr(state, "branches"):
+        # Both band covectors already include the spin average. The explicit
+        # change of the spatial density bypasses the band map, so its common
+        # covector still needs the 1/2 from combineud. Keep the two projector
+        # mappings separate even when they share identical scalar KS bands.
+        coordinates = state.bands.output
+        if len(state.branches) != 2 or len(coordinates.blocks) != 2:
+            raise ValueError("expected two collinear spin blocks in the atomic response")
+        fixed = coordinates.unpack(fixed_band)
+        screened = coordinates.unpack(screened_band)
+        for branch, direct, induced in zip(state.branches, fixed, screened):
+            result += atomic_geometry_readouts(
+                branch, directory, case, modes, direct, induced, 0.5 * density_weight
+            )
+        return result
     patterns = np.array([pattern for _, _, pattern in modes])
     distinct_orbits = len({atom for atom, _, _ in modes})
     if len(modes) <= 4 and distinct_orbits == len(modes):
