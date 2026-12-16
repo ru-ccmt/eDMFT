@@ -19,7 +19,7 @@ CFLAGS = $(PFLAGS) $(Fmpi_define) $(GSLINC) $(CTQMC_TIMER_FLAGS) $(CTQMC_FP_FLAG
 LIBS = $(PLIBS)
 
 GHEADERS = assert.h complex.h random.h sblas.h sfunction.h smesh.h sutil.h zeroin.h
-QHEADERS = integrated_paired.h integrated_spike.h integrated_energy.h integrated_border_update.h integrated_boundary_update.h integrated_gap_update.h integrated_rejection.h integrated_update.h integrated_bath.h integrated_segment.h integrated_sampling.h integrated_svd.h sigma_statistics.h quartet_exchange.h quartet_exchange_impl.h quartet_gaps.h gap_pairs.h correlated_pairs.h hb1.h common.h  inout.h intervals.h local.h matrixm.h mpi.h bcast.h number.h operators.h state.h stateim.h segment.h svdfunc.h tanmesh.h timer.h
+QHEADERS = integrated_exchange_svd.h integrated_paired.h integrated_spike.h integrated_energy.h integrated_border_update.h integrated_boundary_update.h integrated_gap_update.h integrated_rejection.h integrated_update.h integrated_bath.h integrated_segment.h integrated_sampling.h integrated_svd.h sigma_statistics.h quartet_exchange.h quartet_exchange_impl.h quartet_gaps.h gap_pairs.h correlated_pairs.h hb1.h common.h  inout.h intervals.h local.h matrixm.h mpi.h bcast.h number.h operators.h state.h stateim.h segment.h svdfunc.h tanmesh.h timer.h
 
 ctqmc : ctqmc.o SMatrix1.o
 	$(PC++) $(CFLAGS) -o $@ ctqmc.o SMatrix1.o $(LIBS)

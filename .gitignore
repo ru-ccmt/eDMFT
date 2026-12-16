@@ -48,4 +48,4 @@ src/downfold/_configtest.c
 src/impurity/atomd/atom_d_orig.py
 src/impurity/bctqmc/boldc.dSYM/
 src/impurity/maxent_source/_configtest
-src/impurity/ctqmc/tests/*
+src/impurity/ctqmc/tests

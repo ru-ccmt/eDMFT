@@ -203,6 +203,9 @@ public:
       projection[f*m.nf+g] = {v,cl.conjg[b][ib] ? -v : v};
     }
   }
+  // Inspect the trigger without drawing a label or recording a measurement.
+  bool belowCutoff(Weight& w) const { return std::abs(monitor(w)) <= cutoff; }
+
   template<class Add>
   void measure(const Config& c, Weight& w, Add add) {
     Complex g = monitor(w);

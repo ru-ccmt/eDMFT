@@ -339,6 +339,7 @@ inline std::vector<std::pair<double, double>> changedIntervals(const Config &old
   return intervals;
 }
 struct Weight {
+  static constexpr int refreshInterval = 200; // consecutive accepted low-rank updates
   std::vector<double> componentLogWeight; // cached -integral [E(n & A)-E(0)] dt for each A
   double logabs = 0., logdet = 0., logLocal = 0.;
   bool earlyRejected = false;
@@ -503,7 +504,7 @@ struct Weight {
     }
     GapPartition gap;
     bool possibleShift = false;
-    if (old && !reference && old->rows.size() >= 48 && old->updates < 64) {
+    if (old && !reference && old->rows.size() >= 48 && old->updates < refreshInterval) {
       int oldSize = old->rows.size();
       int nr = std::count(ir.begin(), ir.end(), -1), nc = std::count(ic.begin(), ic.end(), -1);
       const bool singleFlavor = changedFlavor >= 0 && oldConfig && c.group == oldConfig->group;
@@ -646,7 +647,7 @@ struct Weight {
         }
       }
     }
-    if (old && !reference && n >= 48 && old->rows.size() >= 48 && old->updates < 64) {
+    if (old && !reference && n >= 48 && old->rows.size() >= 48 && old->updates < refreshInterval) {
       if (old->rows.size() != rows.size() && !old->inverse.empty()) {
         double error = old->screeningInverseError();
         if (std::isfinite(error)) {
@@ -679,6 +680,18 @@ struct Weight {
         }
       }
     }
+    factorize(sign);
+  }
+
+  // The determinant and inverse belong to the same assembled hybridization matrix.
+  // A dense trial and a periodic refresh use exactly the same pivot/sign convention.
+  void factorize(int localSign) {
+    int n = rows.size();
+    updates = 0;
+    inverseError = -1.;
+    inverse.clear();
+    detsign = 1;
+    logdet = 0.;
     lu = matrix;
     piv.resize(n);
     int info = 0;
@@ -695,9 +708,34 @@ struct Weight {
         detsign = -detsign;
       logdet += std::log(std::abs(d));
     }
-    logabs += logdet;
-    sign *= detsign;
+    logabs = logLocal + logdet;
+    sign = localSign * detsign;
     require(std::isfinite(logabs), "nonfinite marginal weight");
+  }
+  // Commit low-rank updates only for the live Metropolis walk. Temporary
+  // measurement partners use commitUpdate and cannot advance the walker's age.
+  bool acceptMove(const Weight &old, double logu, double logq) {
+    auto passes = [&]() { return sign && logu < logabs - old.logabs + logq; };
+    if (earlyRejected || !passes())
+      return false;
+    if (!updates)
+      return true; // dense trial or empty matrix
+    if (updates < refreshInterval) {
+      commitUpdate(old);
+      return true;
+    }
+    // Refresh this candidate once, after its low-rank ratio passes. A fresh
+    // determinant can resolve a borderline draw or reveal a singular matrix.
+    // Use the original draw, and leave the old walker intact on rejection.
+    factorize(sign * detsign); // extract the local sign before replacing the determinant
+    if (!passes())
+      return false;
+    pending.reset();
+    pendingBorder.reset();
+    pendingGap.reset();
+    pendingBoundary.reset();
+    invert();
+    return true;
   }
   void invert() {
     int n = rows.size();

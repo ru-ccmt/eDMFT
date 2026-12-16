@@ -45,7 +45,7 @@ public:
   // Transform coefficients only once, after all the local measurements.
   std::vector<double> spectrum(
       const ClusterData &cl, SVDFunc &svd, int nw,
-      const SvdMeasurement *sharedSvd = nullptr,
+      const double *pairTarget, const SvdMeasurement *sharedSvd = nullptr,
       const std::vector<function2D<dcomplex>> *sharedFreq = nullptr) const {
     const int nf = cl.N_unique_fl;
     std::vector<double> out(2 * nf * nw, 0.);
@@ -67,6 +67,10 @@ public:
               a = -a;
             coeff(f, l) += a * byBlock[b](j, l);
           }
+      }
+      if (pairTarget) {
+        auto raw = pairEndpoints(coeff[3], svd);
+        shiftPairEndpoints(coeff[3], svd, *pairTarget-raw.zero, -*pairTarget-raw.beta);
       }
       for (int f = 0; f < nf; ++f) {
         spline1D<double> spline;
@@ -108,6 +112,8 @@ class PairedBath {
   double logScale = -std::numeric_limits<double>::infinity();
   double signedA = 0., signedB = 0., totalRatio = 0., squaredRatio = 0.,
          samples = 0.;
+  double pairA = 0., pairB = 0.;
+  bool constrainPair = false;
   bool defined = false, separateCurrent = false, supportLost = false;
 
 public:
@@ -199,7 +205,8 @@ public:
     require(k == nw, "missing or incomplete Sig.out.previous");
   }
   void initialize(const ClusterData &cl, const Model &current, SVDFunc &svd,
-                  bool spikeMeasurement) {
+                  bool spikeMeasurement, bool matchEndpoint) {
+    constrainPair = matchEndpoint;
     // Reuse the unmodified CIX energy table before B's numerical-energy
     // projection. The old chemical potential shifts each physical N sector.
     mesh1D tau;
@@ -221,6 +228,7 @@ public:
         supportLost = true;
     if (supportLost)
       return;
+    require(!constrainPair || canMeasurePairD(*oldModel, cl), "reference bath does not support direct pair_d");
     a.setup(cl, svd, measured.size());
     // Without spike conditioning the ordinary G accumulator already contains
     // the very same B measurements. For a conditioned ordinary estimator,
@@ -235,8 +243,10 @@ public:
       return;
     ++samples;
     signedB += live.sign;
-    if (separateCurrent)
+    if (separateCurrent) {
       b.measure(live, current, cl, measured, 1.);
+      if (constrainPair) pairB += signedPairD(live, current, cl);
+    }
     Weight old(*oldModel, c);
     if (!old.sign)
       return;
@@ -248,6 +258,7 @@ public:
       double fac = std::exp(logScale - lr);
       a.scale(fac);
       signedA *= fac;
+      pairA *= fac;
       totalRatio *= fac;
       squaredRatio *= fac * fac;
       logScale = lr;
@@ -257,10 +268,11 @@ public:
     totalRatio += r;
     squaredRatio += r * r;
     a.measure(old, *oldModel, cl, measured, r);
+    if (constrainPair) pairA += r * signedPairD(old, *oldModel, cl);
   }
   void finish(const ClusterData &cl, SVDFunc &svd,
               const SvdMeasurement *projected,
-              const std::vector<function2D<dcomplex>> &ordinary) {
+              const std::vector<function2D<dcomplex>> &ordinary, double ordinaryPair) {
     if (supportLost) {
       if (common::my_rank == 0)
         (*xout) << "PairedBath unavailable: a reference hybridization channel "
@@ -275,9 +287,10 @@ public:
 #endif
     double scale =
         std::isfinite(globalScale) ? std::exp(logScale - globalScale) : 0.;
-    std::vector<double> ga = a.spectrum(cl, svd, nw);
+    std::vector<double> ga = a.spectrum(cl, svd, nw, constrainPair ? &pairA : nullptr);
     std::vector<double> gb =
-        b.spectrum(cl, svd, nw, separateCurrent ? nullptr : projected,
+        b.spectrum(cl, svd, nw, constrainPair ? (separateCurrent ? &pairB : &ordinaryPair) : nullptr,
+                   separateCurrent ? nullptr : projected,
                    separateCurrent ? nullptr : &ordinary);
     for (double &x : ga)
       x *= scale;

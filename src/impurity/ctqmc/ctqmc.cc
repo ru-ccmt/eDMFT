@@ -21,7 +21,7 @@
 #include <cstdlib>
 #include <memory>
 
-namespace integrated_segment { class PairedBath; }
+namespace integrated_segment { class PairedBath; class GXMeasurement; }
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -236,7 +236,8 @@ public:
   void ComputeFinalAverage(function1D<double>& mom, double& nf, double& TrSigma_G, double& Epot, double& Ekin); // From atomic probabilities computes various zero time quantities
   
   void SampleIntegrated(long long steps,const std::string& flavors,int rank,bool earlyReject,int checkNom,double energyRelTol,
-                        double spikeCutoff,const std::string& spikeChannels,unsigned measurementSeed, integrated_segment::PairedBath* paired);
+                        double spikeCutoff,const std::string& spikeChannels,unsigned measurementSeed, integrated_segment::PairedBath* paired, bool constrainPair,
+                        integrated_segment::GXMeasurement &gx, int gxInterval, const std::string& exchangeRef, double exchangeStrength);
   bool SaveStatus(int my_rank);     // saves all kinks to disc for shorter warmup in the next step
   bool RetrieveStatus(int my_rank, long long istep); // retrieves all kinks from disc
   void Resize(int newNmax);
@@ -4068,6 +4069,18 @@ double ComputeEkin_svd(const function2D<double>& Gd, const vector<function2D<spl
 
 int main(int argc, char *argv[])
 {
+  if (argc==2 && std::string(argv[1])=="--supports-exchange-svd") {
+    std::cout<<"IntegratedExchangeSVDv1"<<std::endl;
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--supports-integrated-gx") {
+    std::cout<<"IntegratedGXV1"<<std::endl;
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--supports-pair-constraint") {
+    std::cout<<"IntegratedPairConstraintV1"<<std::endl;
+    return 0;
+  }
   if (argc==2 && std::string(argv[1])=="--supports-paired-feedback") {
     std::cout<<"PairedFeedbackV2"<<std::endl;
     return 0;
@@ -4142,8 +4155,9 @@ int main(int argc, char *argv[])
   // The second letter beging H means the tail is computed by Hubbard I, while M computes the high frequency tails from evaluating the high frequency moments.
   string inputf = "PARAMS";      // filename of the parameter file
   double pairedBath=0.;  // Fraction of the paired Dyson estimate in Sig.out.
-  string segmentSampling="ordinary", integratedFlavors;
-  int integratedEarlyReject=1, integratedCheckNom=4;
+  string segmentSampling="ordinary", integratedFlavors, exchangeRef;
+  double exchangeStrength=1.;
+  int integratedEarlyReject=1, integratedCheckNom=4, integratedPairConstraint=0, integratedGXInterval=0;
   double integratedEnergyRelTol=1e-6, integratedSpikeCutoff=0.;
   string integratedSpikeChannels="1";
   string fDelta   = "Delta.inp"; // input bath function Delta(iom)
@@ -4230,6 +4244,33 @@ int main(int argc, char *argv[])
       }
     }
     if (str=="SegmentSampling") inp>>segmentSampling;
+    if (str=="IntegratedExchangeSVD") {
+      string line, path, token, extra;
+      getline(inp,line);
+      istringstream fields(line.substr(0,line.find('#')));
+      if (!exchangeRef.empty() || !(fields>>path)) {
+        cerr<<"IntegratedExchangeSVD expects one reference Green function file"<<endl; return 1;
+      }
+      if (fields>>token) {
+        istringstream value(token);
+        if (!(value>>exchangeStrength) || !value.eof() || !std::isfinite(exchangeStrength) ||
+            exchangeStrength<0. || exchangeStrength>1. || fields>>extra) {
+          cerr<<"IntegratedExchangeSVD expects a reference file and optional strength in [0,1]"<<endl; return 1;
+        }
+      }
+      exchangeRef=path;
+    }
+    if (str=="IntegratedGXInterval") {
+      string token;
+      inp >> token;
+      istringstream value(token);
+      if (!(value>>integratedGXInterval) || !value.eof() || integratedGXInterval<0) {
+        cerr<<"IntegratedGXInterval must be a nonnegative integer"<<endl; return 1;
+      }
+    }
+    if (str=="IntegratedPairConstraint" && (!(inp>>integratedPairConstraint) || (integratedPairConstraint!=0 && integratedPairConstraint!=1))) {
+      cerr<<"IntegratedPairConstraint must be 0 or 1"<<endl; return 1;
+    }
     if (str=="IntegratedCheckNom" && (!(inp>>integratedCheckNom) || integratedCheckNom<0)) {
       cerr<<"IntegratedCheckNom must be nonnegative"<<endl; return 1;
     }
@@ -4376,6 +4417,18 @@ int main(int argc, char *argv[])
 
   cluster.ExtractNambuShift();
   const bool integrated = segmentSampling=="integrated";
+  if (!exchangeRef.empty() && (!integrated || svd_lmax<=0)) {
+    cerr<<"IntegratedExchangeSVD requires integrated segment sampling and a positive svd_lmax"<<endl; return 1;
+  }
+  if (integratedGXInterval && (!integrated || svd_lmax<=0 || tsample<=0 || integratedGXInterval>tsample)) {
+    cerr<<"IntegratedGXInterval needs integrated SVD sampling and must not exceed tsample"<<endl; return 1;
+  }
+  if (integratedGXInterval && (fGf=="G_X.dat" || fSig=="G_X.dat" || fDelta=="G_X.dat" || fcix=="G_X.dat")) {
+    cerr<<"G_X.dat conflicts with another CTQMC file"<<endl; return 1;
+  }
+  if (integratedPairConstraint && (!integrated || svd_lmax<=0)) {
+    cerr<<"IntegratedPairConstraint needs integrated SVD sampling"<<endl; return 1;
+  }
   if (pairedBath > 0. && !integrated) { cerr<<"PairedBath needs SegmentSampling integrated"<<endl; return 1; }
   if (integratedSpikeCutoff>0. && !integrated) {
     cerr<<"IntegratedSpikeCutoff requires SegmentSampling integrated"<<endl; return 1;
@@ -4603,6 +4656,10 @@ int main(int argc, char *argv[])
     setting("IntegratedFlavors", integratedFlavors);
     setting("IntegratedEarlyReject", integratedEarlyReject);
     setting("IntegratedCheckNom", integratedCheckNom);
+    setting("IntegratedExchangeSVD", exchangeRef.empty() ? string("off") : exchangeRef);
+    if (!exchangeRef.empty()) setting("Exchange SVD strength",exchangeStrength);
+    setting("IntegratedGXInterval", integratedGXInterval);
+    setting("IntegratedPairConstraint", integratedPairConstraint);
     setting("IntegratedEnergyRelTol", integratedEnergyRelTol);
     setting("IntegratedSpikeCutoff", integratedSpikeCutoff);
     setting("IntegratedSpikeChannels", integratedSpikeChannels);
@@ -4692,12 +4749,13 @@ int main(int argc, char *argv[])
   ctqmc.quartet_channels=std::move(channels);
   ctqmc.targeted_fraction=TwoKinksTargeted;
 
+  integrated_segment::GXMeasurement gx;
   std::unique_ptr<integrated_segment::PairedBath> paired;
   if (integrated) {
     try {
       if (pairedBath > 0.) paired.reset(new integrated_segment::PairedBath(cluster, iom_large, Deltaw, nom, fcix));
       ctqmc.SampleIntegrated(M,integratedFlavors,my_rank,integratedEarlyReject!=0,integratedCheckNom,integratedEnergyRelTol,
-                                integratedSpikeCutoff,integratedSpikeChannels,static_cast<unsigned>(iseed),paired.get());}
+                                integratedSpikeCutoff,integratedSpikeChannels,static_cast<unsigned>(iseed),paired.get(),integratedPairConstraint!=0,gx,integratedGXInterval,exchangeRef,exchangeStrength);}
     catch (const std::exception& e) {
       cerr<<e.what()<<endl;
 #ifdef _MPI
@@ -4864,6 +4922,7 @@ int main(int argc, char *argv[])
     MPI_Allreduce(MPI_IN_PLACE,directCheck.data(),directCheck.size(),MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
 #endif
   }
+  if (integratedGXInterval) gx.pool(my_rank, Master);
   vector<double> sigma_error;
 #ifdef _MPI
   if (mpi_size>10)
@@ -4948,6 +5007,18 @@ int main(int argc, char *argv[])
       InsertionSelfEnergy(Sd, Gd, Fd, cluster, 0, Sd.size_Nd());
     }
     
+    if (!integratedGXInterval && fGf!="G_X.dat" && fSig!="G_X.dat" && fDelta!="G_X.dat" && fcix!="G_X.dat") {
+      std::ifstream prior("G_X.dat");
+      std::string header;
+      std::getline(prior, header);
+      prior.close();
+      if (header==integrated_segment::GXMeasurement::header && std::remove("G_X.dat")!=0) {
+        cerr<<"Could not remove previous G_X.dat"<<endl; output_status=1;
+      }
+    }
+    if (integratedGXInterval && !gx.write(iom_large[0], Gd(0,0)-Gd(2,0), total_sign[full], integratedGXInterval)) {
+      cerr<<"Could not write G_X.dat"<<endl; output_status=1;
+    }
     if (!directCheck.empty()) {
       ofstream out("Gw.direct.dat"); out.precision(16);
       for (int im=0;im<integratedCheckNom;++im) {
