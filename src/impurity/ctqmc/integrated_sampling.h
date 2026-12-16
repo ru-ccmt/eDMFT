@@ -737,7 +737,7 @@ void CTQMC<Rand>::SampleIntegrated(long long steps, const std::string &selection
     }
     (*yout)<<"Integrated SVD: modes="<<svd.lmax<<" direct check frequencies="<<checkNom<<std::endl;
   }
-  std::vector<double> spareMatrix; // dense trial storage for this walker
+  std::vector<double> spareMatrix, spareInverse; // dense trial storage for this walker
   Progress progress;
   (*yout) << "Integrated sampling intervals: tsample=" << common::tsample
           << ", tsampleFast=" << common::tsampleFast << ", Ncout=" << common::Ncout
@@ -767,12 +767,18 @@ void CTQMC<Rand>::SampleIntegrated(long long steps, const std::string &selection
           require(cand.sign == exact.sign && (!cand.sign || std::abs(cand.logabs - exact.logabs) < 1e-7),
                   "updated weight disagrees with a complete independent rebuild");
         }
-        const bool checkInverse = verify && cand.updates > 0;
-        if (cand.acceptMove(weight, logu, logq)) {
+        const bool checkInverse = verify && (cand.updates > 0 || (cand.sameMatrix && !weight.inverse.empty()));
+        if (cand.acceptMove(weight, logu, logq, spareInverse)) {
           if (checkInverse) {
             Weight exact(model, trial);
             require(cand.sign == exact.sign && std::abs(cand.logabs - exact.logabs) < 1e-7,
                     "accepted weight disagrees with a complete rebuild");
+            for (size_t j = 0; j < cand.columnNorms.size(); ++j) {
+              long double sum = 0.;
+              for (size_t i = 0; i < cand.rows.size(); ++i)
+                sum += std::abs(cand.matrix[i + j * cand.rows.size()]);
+              require(cand.columnNorms[j] >= sum, "cached column norm underestimates its sum");
+            }
             exact.invert();
             for (size_t i = 0; i < exact.inverse.size(); ++i)
               require(std::abs(cand.inverse[i] - exact.inverse[i]) <
@@ -781,7 +787,10 @@ void CTQMC<Rand>::SampleIntegrated(long long steps, const std::string &selection
           }
           c = std::move(trial);
           // Recycle the old matrix on acceptance and the trial matrix on rejection.
-          spareMatrix.swap(weight.matrix);
+          if (!weight.matrix.empty())
+            spareMatrix.swap(weight.matrix);
+          if (!weight.inverse.empty())
+            spareInverse.swap(weight.inverse);
           weight = std::move(cand);
           ++accepted[type];
           tookMove = true;

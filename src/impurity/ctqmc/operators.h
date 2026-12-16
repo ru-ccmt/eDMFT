@@ -3,6 +3,17 @@
 
 void SortTimes(double t_start1, int fls1, double t_end1, int fle1, double t_start2, int fls2, double t_end2, int fle2, function1D<double>& tm, function1D<int>& op);
 
+// Four insertions change at most two intervals each. Save edits in order so
+// repeated writes to one slot end with its last subedit. Numerical rows are
+// needed only after a root closes under the CIX sector transitions.
+struct QuartetIntervals {
+  struct Row { int slot; double dt; };
+  Row rows[8];
+  int count=0;
+  bool copy_last=false;
+  void record(int slot, double dt) { rows[count++]={slot,dt}; }
+};
+
 class NOperators{
 public:
   const ClusterData& cluster;           // this is reference to the information about the cluster atomic states (to the object containing that information)
@@ -36,9 +47,9 @@ public:
   void TryMove(int opera, double t_old, int i_old, int& ip_old, int& ipo, double t_new, int& ip_new);
     
   bool Try_Add_2_Cd_2_C_(int fls1, double t_start1, int fle1, double t_end1, int fls2, double t_start2, int fle2, double t_end2, const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right);
-  pair<int,int> Try_Add_2_Cd_2_C(int fls1, double t_start1, int fle1, double t_end1, int fls2, double t_start2, int fle2, double t_end2);
+  pair<int,int> Try_Add_2_Cd_2_C(int fls1, double t_start1, int fle1, double t_end1, int fls2, double t_start2, int fle2, double t_end2, QuartetIntervals* pending=nullptr);
   bool Try_Remove_2_C_2_Cd_(int fle1, int ie1, int fls1, int is1, int fle2, int ie2, int fls2, int is2, int& ipe1, int& ips1, int& ipe2, int& ips2, const function2D<NState>& state_evolution_left, const function2D<NState>& state_evolution_right);
-  void Try_Remove_C_Cd(int ipe1, int ips1, int ipe2, int ips2);
+  void Try_Remove_C_Cd(int ipe1, int ips1, int ipe2, int ips2, QuartetIntervals* pending=nullptr);
   
   double t(int i) const { return time[index[i]];}
   int typ(int i) const {return type[index[i]];}
@@ -98,6 +109,18 @@ public:
     int b=prefix>=64?4:prefix>=16?3:prefix>=4?2:prefix>=1?1:0;
     return prefix_candidates[b];
   }
+  void FillQuartetIntervals(const QuartetIntervals& pending) {
+    // A trial uses a separate slot for the interval ending at beta. Copy the
+    // accepted interval first in case a later subedit changes that slot.
+    if (pending.copy_last)
+      std::copy_n(Exps[index.size()].MemPt(),cluster.Enes.size(),Exps[index.size()+1].MemPt());
+    for (int r=0; r<pending.count; ++r) {
+      double* __restrict__ row=Exps[pending.rows[r].slot].MemPt();
+      const double* __restrict__ energy=cluster.Enes.MemPt();
+      const double dt=pending.rows[r].dt;
+      for (int m=0; m<cluster.Enes.size(); ++m) row[m]=-energy[m]*dt;
+    }
+  }
   void Resize(int newNmax);
   void ReleaseSomeTempMemory();
 private:
@@ -107,8 +130,8 @@ private:
   void ChangeEntry(int isort, double time_, int type_, double dt, int new_place, function1D<int>& x_index, const IntervalIndex& p_ifl_);
   void Add(int op, double t, int& is, int& count, const IntervalIndex& iflx);
   int Remove(int to_remove);
-  void TryAdd_basic(int which, int op, double t, int& is);
-  void TryRemove_basic(int which, int to_remove);
+  void TryAdd_basic(int which, int op, double t, int& is, QuartetIntervals* pending=nullptr);
+  void TryRemove_basic(int which, int to_remove, QuartetIntervals* pending=nullptr);
 };
 
 
@@ -666,7 +689,7 @@ inline int NOperators::Remove(int to_remove)
   return count;
 }
 
-inline void NOperators::TryAdd_basic(int which, int op, double t, int& is)
+inline void NOperators::TryAdd_basic(int which, int op, double t, int& is, QuartetIntervals* pending)
 {
   int nsize = size();
   nsize += which;
@@ -674,14 +697,14 @@ inline void NOperators::TryAdd_basic(int which, int op, double t, int& is)
 
   time[to_insert] = t;
   type[to_insert] = op;
-  is=0;
-  if (which==0){
-    while (is<nsize && time[index[is]]<=t) { tr_index[is]=index[is]; is++;}
-    for (int i=nsize; i>is; i--) tr_index[i] = index[i-1];
-  }else{
-    while (is<nsize && time[tr_index[is]]<=t) is++;
-    for (int i=nsize; i>is; i--) tr_index[i] = tr_index[i-1];
-  }
+  // Both lists are in time order. The first subedit copies the current
+  // permutation; subsequent subedits only shift its overlapping tail.
+  int* trial=tr_index.MemPt();
+  const int* source=which ? trial : index.MemPt();
+  is=std::upper_bound(source,source+nsize,t,
+       [&](double tau,int slot) { return tau<time[slot]; })-source;
+  if (which==0) std::copy_n(source,is,trial);
+  std::copy_backward(source+is,source+nsize,trial+nsize+1);
   tr_index[is] = to_insert;
   int to_neigh = Empty[2*which+1];
   bool last = is == nsize;
@@ -711,6 +734,12 @@ inline void NOperators::TryAdd_basic(int which, int op, double t, int& is)
     }
   }
   */
+  if (pending) {
+    if (which==0) pending->copy_last=!last;
+    pending->record(tr_index[is],dt0);
+    pending->record(istore,dt1);
+    return;
+  }
   for (int m=0; m<cluster.Enes.size(); m++){
     Exps(tr_index[is],m) = -cluster.Enes[m]*dt0;
     Exps(istore,m)       = -cluster.Enes[m]*dt1;
@@ -722,16 +751,14 @@ inline void NOperators::TryAdd_basic(int which, int op, double t, int& is)
   }
 }
 
-inline void NOperators::TryRemove_basic(int which, int to_remove)
+inline void NOperators::TryRemove_basic(int which, int to_remove, QuartetIntervals* pending)
 {
   int nsize = size();
   nsize -= which;
-  if (which==0){
-    for (int i=0; i<to_remove; i++) tr_index[i] = index[i];
-    for (int i=to_remove; i<nsize-1; i++) tr_index[i] = index[i+1];
-  }else{
-    for (int i=to_remove; i<nsize-1; i++) tr_index[i] = tr_index[i+1];
-  }
+  int* trial=tr_index.MemPt();
+  const int* source=which ? trial : index.MemPt();
+  if (which==0) std::copy_n(source,to_remove,trial);
+  std::copy(source+to_remove+1,source+nsize,trial+to_remove);
 
   int to_insert = Empty[which];
     
@@ -760,6 +787,11 @@ inline void NOperators::TryRemove_basic(int which, int to_remove)
   }
   */
   
+  if (pending) {
+    if (which==0) pending->copy_last=!last;
+    pending->record(istore,t1-t0);
+    return;
+  }
   for (int m=0; m<cluster.Enes.size(); m++) Exps(istore,m) = -cluster.Enes[m]*(t1-t0);
   if (!last && which==0)
     for (int m=0; m<cluster.Enes.size(); m++) Exps(index.size()+1,m) = Exps(index.size(),m);
@@ -767,16 +799,16 @@ inline void NOperators::TryRemove_basic(int which, int to_remove)
 
 
 
-inline pair<int,int> NOperators::Try_Add_2_Cd_2_C(int fls1, double t_start1, int fle1, double t_end1, int fls2, double t_start2, int fle2, double t_end2)
+inline pair<int,int> NOperators::Try_Add_2_Cd_2_C(int fls1, double t_start1, int fle1, double t_end1, int fls2, double t_start2, int fle2, double t_end2, QuartetIntervals* pending)
 {
   vector<int> isx(4);
-  TryAdd_basic(0, 2*fls1, t_start1, isx[0]);
-  TryAdd_basic(1, 2*fle1+1, t_end1, isx[1]);
+  TryAdd_basic(0, 2*fls1, t_start1, isx[0],pending);
+  TryAdd_basic(1, 2*fle1+1, t_end1, isx[1],pending);
   if (t_end1<t_start1) isx[0]++;
-  TryAdd_basic(2, 2*fls2, t_start2, isx[2]);
+  TryAdd_basic(2, 2*fls2, t_start2, isx[2],pending);
   if (t_start2<t_start1) isx[0]++;
   if (t_start2<t_end1) isx[1]++;
-  TryAdd_basic(3, 2*fle2+1, t_end2, isx[3]);
+  TryAdd_basic(3, 2*fle2+1, t_end2, isx[3],pending);
   if (t_end2<t_start1) isx[0]++;
   if (t_end2<t_end1) isx[1]++;
   if (t_end2<t_start2) isx[2]++;
@@ -1040,12 +1072,12 @@ bool NOperators::Try_Remove_2_C_2_Cd_(int fle1, int ie1, int fls1, int is1, int 
 //   return succn;
 // }
 
-void NOperators::Try_Remove_C_Cd(int ipe1, int ips1, int ipe2, int ips2)
+void NOperators::Try_Remove_C_Cd(int ipe1, int ips1, int ipe2, int ips2, QuartetIntervals* pending)
 {
-  TryRemove_basic(0, ipe1);
-  TryRemove_basic(1, ips1);
-  TryRemove_basic(2, ipe2);
-  TryRemove_basic(3, ips2);
+  TryRemove_basic(0, ipe1,pending);
+  TryRemove_basic(1, ips1,pending);
+  TryRemove_basic(2, ipe2,pending);
+  TryRemove_basic(3, ips2,pending);
 }
 
 void NOperators::GlobalFlipChange(const functionb<int>& gflip_fl, int ifa, int ifb)

@@ -19,13 +19,34 @@ template<class Interval>
 std::vector<GapEndpoint> GapEndpoints(const Interval& starts, int start_flavor,
                                       const Interval& ends, int end_flavor) {
   std::vector<GapEndpoint> points;
-  for (int i=0; i<starts.size()/2; ++i)
-    if (starts.btype_s(i)==start_flavor) points.push_back({starts.time_s(i),0,i});
-  for (int i=0; i<ends.size()/2; ++i)
-    if (ends.btype_e(i)==end_flavor) points.push_back({ends.time_e(i),1,i});
-  std::sort(points.begin(),points.end(),[](const GapEndpoint& a,const GapEndpoint& b){
-    return a.time<b.time || (a.time==b.time && a.type<b.type);
-  });
+  int i=0,j=0;
+  const int ns=starts.size()/2, ne=ends.size()/2;
+  points.reserve(ns+ne);
+  // Starts and ends are individually time ordered. Preserve the original
+  // sort for same-type ties, whose endpoint indices affect removal draws.
+  bool same_type_tie = false;
+  while (i<ns || j<ne) {
+    while (i<ns && starts.btype_s(i)!=start_flavor) ++i;
+    while (j<ne && ends.btype_e(j)!=end_flavor) ++j;
+    if (i==ns && j==ne) break;
+    if (i<ns && (j==ne || starts.time_s(i)<=ends.time_e(j))) {
+      same_type_tie |= !points.empty() && points.back().type==0 && points.back().time==starts.time_s(i);
+      points.push_back({starts.time_s(i),0,i}); ++i;
+    } else {
+      same_type_tie |= !points.empty() && points.back().type==1 && points.back().time==ends.time_e(j);
+      points.push_back({ends.time_e(j),1,j}); ++j;
+    }
+  }
+  if (same_type_tie) {
+    points.clear();
+    for (int i=0; i<ns; ++i)
+      if (starts.btype_s(i)==start_flavor) points.push_back({starts.time_s(i),0,i});
+    for (int i=0; i<ne; ++i)
+      if (ends.btype_e(i)==end_flavor) points.push_back({ends.time_e(i),1,i});
+    std::sort(points.begin(),points.end(),[](const GapEndpoint& a,const GapEndpoint& b){
+      return a.time<b.time || (a.time==b.time && a.type<b.type);
+    });
+  }
   return points;
 }
 

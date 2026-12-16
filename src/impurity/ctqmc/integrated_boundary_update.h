@@ -56,11 +56,10 @@ struct ShiftedBoundary {
     return true;
   }
   void assemble(const Model &m, const std::vector<Row> &rows, const std::vector<Endpoint> &ends,
-                const std::vector<double> &oldMatrix, std::vector<double> &matrix) const {
+                const std::vector<double> &oldMatrix, std::vector<double> &matrix, bool copyUnchanged) const {
     const int n = rows.size();
-    // All retained rows and columns keep their indices. Copy the dense block
-    // once, then overwrite both affected rows and the entire moved column.
-    matrix = oldMatrix;
+    if (copyUnchanged)
+      matrix = oldMatrix;
     const Row &direct = rows[light];
     for (int j = 0; j < n; ++j) {
       const int g = ends[j].first;
@@ -72,7 +71,8 @@ struct ShiftedBoundary {
               m.block[f] == m.block[g] ? rows[i].entry(m.bath[f * m.nf + g], ends[j].second, m.beta) : 0.;
         }
       } else {
-        const double parent = oldLeft * col[left] + oldRight * col[right];
+        const double *prior = oldMatrix.data() + size_t(n) * j;
+        const double parent = oldLeft * prior[left] + oldRight * prior[right];
         col[light] = m.block[direct.flavor] == m.block[g]
                          ? direct.entry(m.bath[direct.flavor * m.nf + g], ends[j].second, m.beta)
                          : 0.;

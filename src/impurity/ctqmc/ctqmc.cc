@@ -102,6 +102,8 @@ struct QuartetEndpointList {
 };
 inline QuartetEndpointList QuartetEndpoints(const nIntervals& intervals,int type,int flavor) {
   QuartetEndpointList result;
+  result.time.reserve(intervals.size()/2);
+  result.index.reserve(intervals.size()/2);
   for (int i=0;i<intervals.size()/2;++i)
     if (intervals.btype(type,i)==flavor) {
       result.time.push_back(intervals.time(type,i)); result.index.push_back(i);
@@ -269,6 +271,12 @@ private:
   long long matched_accepted[2]={};
   long long target_long_pairs[2]={};
   void VerifyTwoPairState(long long istep);
+  Number QuartetTrialTrace(int first_edit, int common_suffix, int delta, const QuartetIntervals& pending);
+  // (initial state index, CIX sector reached after the unchanged prefix).
+  vector<pair<int,int> > quartet_prefix;
+  static constexpr int quartet_prefix_length=16;
+  bool quartet_prefix_valid = false;
+  QuartetTraceCache quartet_trace_cache;
   vector<pair<int,int>> correlated_flavors;
   long long correlated_attempts[2]={}, correlated_accepted[2]={};
   long long gap_attempts[2]={}, gap_accepted[2]={};
@@ -284,8 +292,13 @@ private:
   bool averages_dirty = true;
   bool segment_probabilities_dirty = false;
   bool precise_probabilities_dirty = false;
-  void InvalidateAverages(bool updated_segment_trace = false) {
+  void InvalidateAverages(bool updated_segment_trace = false, int keep_left=0, int keep_right=0) {
+    // keep_left counts unchanged operators from time zero. keep_right
+    // counts unchanged forward intervals ending at the last operator.
+    // An edit also changes the interval entering its first successor.
+    quartet_trace_cache.keep(keep_left,keep_right);
     Operators.InvalidatePrefixCandidates();
+    if (keep_left<quartet_prefix_length) quartet_prefix_valid = false;
     if (!updated_segment_trace) segment_prefix.clear();
     averages_dirty = true;
     segment_probabilities_dirty = updated_segment_trace;
@@ -912,7 +925,7 @@ void CTQMC<Rand>::Add_One_Kink(long long istep, int ifl)
     ++single_accepted[0];
     successfullC[ifl]++;
     if (gap) ++gap_accepted[0];
-    InvalidateAverages();
+    InvalidateAverages(false,std::max(0,op_i_),std::max(0,Operators.size()-op_f_-2));
     t_accept.stop();
   }
   t_add.stop();
@@ -1053,7 +1066,7 @@ void CTQMC<Rand>::Remove_One_Kink(long long istep, int ifl)
     successfullC[ifl]++;
     if (gap) ++gap_accepted[1];
 
-    InvalidateAverages();
+    InvalidateAverages(false,std::max(0,min(ipe,ips)-1),std::max(0,Operators.size()-max(ipe,ips)-2));
     t_accept.stop();
 
   }
@@ -1157,7 +1170,7 @@ void CTQMC<Rand>::Move_A_Kink(long long istep, int ifl)
     ++kink_moves.accepted;
     successful++;
     successfullM[ifl]++;
-    InvalidateAverages();
+    InvalidateAverages(false,std::max(0,op_i),std::max(0,Operators.size()-op_f-2));
     t_accept.stop();
   }
   t_mv.stop();
@@ -1338,7 +1351,7 @@ void CTQMC<Rand>::Exchange_Two_Intervals(long long istep)
     successful++;
     successfullM[ifa]++;
     successfullM[ifb]++;
-    InvalidateAverages();
+    InvalidateAverages(false,std::max(0,min(ip_a,ip_b)),std::max(0,Operators.size()-max(ip_a,ip_b)-2));
     t_accept.stop();
   }
   t_mv.stop();
@@ -1974,6 +1987,44 @@ void CTQMC<Rand>::Segment_Exchange_Two_Intervals(long long istep)
 }
 
 
+// Cache only CIX sector labels. A forbidden transition has destination zero,
+// so no sequence of later operators can restore that sector's contribution.
+// A nonzero label says nothing about the size of a matrix element.
+template <class Rand>
+Number CTQMC<Rand>::QuartetTrialTrace(int first_edit, int common_suffix, int delta, const QuartetIntervals& pending)
+{
+  // Sixteen is a cache/performance choice; edits inside the prefix fall
+  // back to checking the full trial string. The trace is identical either way.
+  const int prefix_length = quartet_prefix_length;
+  const int last = Operators.size() + delta - 1;
+  const vector<pair<int,int> >* candidates = nullptr;
+  if (first_edit >= prefix_length) {
+    if (!quartet_prefix_valid) {
+      quartet_prefix.clear();
+      for (int root=0; root<npraStates.size(); ++root) {
+        int sector = npraStates[root].istate;
+        for (int i=0; i<prefix_length && sector; ++i)
+          sector = cluster.Fi(Operators.typ(i),sector);
+        if (sector) quartet_prefix.emplace_back(root,sector);
+      }
+      quartet_prefix_valid = true;
+    }
+    candidates = &quartet_prefix;
+  }
+  Number trial = ComputeTrace(state_evolution_left,state_evolution_right,0,last,
+                              Operators,npraStates,cluster,delta,candidates,prefix_length,
+                              &quartet_trace_cache,first_edit,std::max(0,common_suffix),&pending);
+  if (VerifyTwoPairs()) {
+    Operators.FillQuartetIntervals(pending);
+    const Number reference = ComputeTrace(state_evolution_left,state_evolution_right,0,last,
+                                          Operators,npraStates,cluster,delta);
+    if (trial.mantisa != reference.mantisa ||
+        (trial.mantisa != 0 && trial.exponent != reference.exponent))
+      throw std::runtime_error("CTQMC: quartet cached trace differs from full forward propagation");
+  }
+  return trial;
+}
+
 // A two-pair move is accepted using only its final bath determinant and local
 // trace. In particular, a zero-weight one-pair intermediate is never rejected
 // or normalized. Both records may be committed sequentially, but neither its
@@ -2023,9 +2074,9 @@ void CTQMC<Rand>::Add_Two_Kinks(long long istep, int ifl1, int ifl2, int bfl1, i
     zero_intermediate=ComputeTrace(state_evolution_left,state_evolution_right,0,
                                   Operators.size()+1,Operators,npraStates,cluster,2).mantisa==0;
   }
-  Operators.Try_Add_2_Cd_2_C(fs1,ts1,fe1,te1,fs2,ts2,fe2,te2);
-  Number trial=ComputeTrace(state_evolution_left,state_evolution_right,0,
-                            Operators.size()+3,Operators,npraStates,cluster,4);
+  QuartetIntervals pending;
+  const auto edits=Operators.Try_Add_2_Cd_2_C(fs1,ts1,fe1,te1,fs2,ts2,fe2,te2,&pending);
+  Number trial=QuartetTrialTrace(edits.first,Operators.size()+4-edits.second-2,4,pending);
   if (trial.mantisa==0) return;
   double r1,r2=1.;
   if (same) r1=TMD[ifl1].AddDetRatio(MD[ifl1],k1,bs1,ts1,be1,te1,bs2,ts2,be2,te2,intervals[ifl1]);
@@ -2137,14 +2188,18 @@ void CTQMC<Rand>::Remove_Two_Kinks(long long istep, int ifl1, int ifl2, int bfl1
              Operators.FindExactTime(intervals[ifl1].time_s(is1)),
              Operators.FindExactTime(intervals[ifl2].time_e(ie2)),
              Operators.FindExactTime(intervals[ifl2].time_s(is2))};
+  // Record the unchanged ends before converting to successive deletion indices.
+  const auto edits=std::minmax_element(ip,ip+4);
+  const int first_edit=*edits.first;
+  const int common_suffix=Operators.size()-*edits.second-2;
   for (int i=3; i>=0; --i){
     if (ip[i]<0) throw std::runtime_error("CTQMC: missing operator in two-pair removal");
     const int original=ip[i];
     for (int j=0; j<i; ++j) if (ip[j]<original) --ip[i];
   }
-  Operators.Try_Remove_C_Cd(ip[0],ip[1],ip[2],ip[3]);
-  Number trial=ComputeTrace(state_evolution_left,state_evolution_right,0,
-                            Operators.size()-5,Operators,npraStates,cluster,-4);
+  QuartetIntervals pending;
+  Operators.Try_Remove_C_Cd(ip[0],ip[1],ip[2],ip[3],&pending);
+  Number trial=QuartetTrialTrace(first_edit,common_suffix,-4,pending);
   if (trial.mantisa==0) return;
   double r1=same ? TMD[ifl1].RemoveDetRatio(MD[ifl1],k1,is1,ie1,is2,ie2):MD[ifl1](ie1,is1);
   double r2=same ? 1.:MD[ifl2](ie2,is2);

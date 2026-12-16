@@ -107,7 +107,77 @@ struct Update {
     }
     return true;
   }
+  // For B = diag(old inverse, I) in aligned coordinates, Woodbury gives
+  // B' = B - X Y, with Y = (I + V^T X)^(-1) V^T B. Only the changed-row
+  // part of V^T is dense. Each changed-column row of V^T selects one row of B.
+  void solveSmallUpdate(const std::vector<double> &original) {
+    const int nr = row.changed.size(), nc = col.changed.size();
+    const double one = 1., zero = 0.;
+    y.resize(size_t(r) * n);
+    if (nr)
+      FNAME(dgemm)("N", "N", &nr, &oldN, &oldN, &one, vt.data(), &r, original.data(), &oldN,
+                   &zero, y.data(), &r);
+    for (int j = 0; j < oldN; ++j) {
+      for (int k = 0; k < nc; ++k) {
+        const int i = col.slot[col.changed[k]];
+        y[nr + k + size_t(r) * j] = i < oldN ? original[i + size_t(oldN) * j] : 0.;
+      }
+    }
+    // The identity padding leaves these columns of V^T unchanged.
+    std::copy(vt.begin() + size_t(r) * oldN, vt.end(), y.begin() + size_t(r) * oldN);
+    int info;
+    FNAME(dgetrs)("N", &r, &n, small.data(), &r, piv.data(), y.data(), &r, &info);
+    require(info == 0, "low-rank inverse update failed");
+  }
+
+  template <int Rank>
+  void writeSmallInverse(const std::vector<double> &original, std::vector<double> &dest) const {
+    // Consecutive entries of col.slot usually refer to consecutive old indices.
+    // Keep the identity padding separate so the inner loop streams contiguous data.
+    struct Run { int first, source, length; };
+    std::vector<Run> runs;
+    for (int i = 0; i < newN;) {
+      const int first = i++, source = col.slot[first];
+      while (i < newN && col.slot[i] < oldN && col.slot[i] == source + i - first)
+        ++i;
+      runs.push_back({first, source, i - first});
+    }
+    std::vector<double> zeroColumn(oldN, 0.);
+    dest.resize(size_t(newN) * newN);
+    for (int j = 0; j < newN; ++j) {
+      const int oldCol = row.slot[j]; // inverse columns correspond to matrix rows
+      const double *base = oldCol < oldN ? original.data() + size_t(oldN) * oldCol : zeroColumn.data();
+      const double *coeff = y.data() + size_t(Rank) * oldCol;
+      double *out = dest.data() + size_t(newN) * j;
+      for (const Run &run : runs) {
+        if (run.source >= oldN) {
+          // A padding index forms a single-entry run.
+          double entry = double(run.source == oldCol);
+          for (int k = 0; k < Rank; ++k)
+            entry -= x[run.source + size_t(n) * k] * coeff[k];
+          out[run.first] = entry;
+        } else {
+          const double *basis = x.data() + run.source;
+          for (int i = 0; i < run.length; ++i) {
+            double entry = base[run.source + i];
+            for (int k = 0; k < Rank; ++k)
+              entry -= basis[i + size_t(n) * k] * coeff[k];
+            out[run.first + i] = entry;
+          }
+        }
+      }
+    }
+  }
+
   void commit(const std::vector<double> &original, std::vector<double> &dest) {
+    if (r >= 1 && r <= 3) {
+      solveSmallUpdate(original);
+      switch (r) {
+      case 1: return writeSmallInverse<1>(original, dest);
+      case 2: return writeSmallInverse<2>(original, dest);
+      case 3: return writeSmallInverse<3>(original, dest);
+      }
+    }
     const double one = 1., zero = 0., minus = -1.;
     inv.assign(n * n, 0.);
     for (int j = 0; j < oldN; ++j)

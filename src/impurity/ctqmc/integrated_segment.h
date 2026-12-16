@@ -345,6 +345,17 @@ struct Weight {
   bool earlyRejected = false;
   double inverseError = -1.; // computed once per accepted configuration, only if screening needs it
 
+  // Upper bounds for column sums of |D|. An empty cache requests a fresh scan.
+  std::vector<double> columnNorms;
+  static double columnNormUpper(const double *column, int n) {
+    const int stride = 1;
+    const double sum = FNAME(dasum)(&n, column, &stride);
+    // Cover rounding in the BLAS reduction, including implementations that
+    // flush subnormals to zero. All summands have the same sign.
+    return sum * (1. + 4. * n * std::numeric_limits<double>::epsilon()) +
+           n * std::numeric_limits<double>::min();
+  }
+
   double screeningInverseError() {
     if (inverseError >= 0.)
       return inverseError;
@@ -353,14 +364,20 @@ struct Weight {
     // If the estimate is too large, use the ordinary trial determinant.
     int n = rows.size();
     double normD = 0., normB = 0.;
+    const bool scanMatrix = columnNorms.empty();
+    if (scanMatrix)
+      columnNorms.resize(n);
     for (int col = 0; col < n; ++col) {
-      double d = 0., b = 0.;
-      for (int i = 0; i < n; ++i) {
-        d += std::abs(matrix[i + n * col]);
-        b += std::abs(inverse[i + n * col]);
-      }
-      if (!std::isfinite(d) || !std::isfinite(b))
+      const int stride = 1;
+      const size_t offset = size_t(col) * n;
+      if (scanMatrix)
+        columnNorms[col] = columnNormUpper(matrix.data() + offset, n);
+      const double d = columnNorms[col];
+      double b = FNAME(dasum)(&n, inverse.data() + offset, &stride);
+      if (!std::isfinite(d) || !std::isfinite(b)) {
+        columnNorms.clear(); // the scan may have stopped partway through
         return inverseError = std::numeric_limits<double>::infinity();
+      }
       normD = std::max(normD, d);
       normB = std::max(normB, b);
     }
@@ -394,6 +411,94 @@ struct Weight {
   std::vector<Endpoint> ends;
   std::vector<double> matrix, lu, inverse; // column major
   std::vector<int> piv;
+  struct RowRun { int first, oldFirst, length; };
+  std::vector<RowRun> deferredRows;
+  std::vector<int> deferredColumns; // matching old column, or -1 for a changed column
+  bool sameMatrix = false, alignedMatrix = false;
+  void carryColumnNorms(const Weight &old, const std::vector<int> &added, const std::vector<int> &lost) {
+    // A common column changes only on the lost and added rows. For wide
+    // changes it is cheaper to let the next screening call scan it directly.
+    if (old.columnNorms.empty() || added.size() + lost.size() > 24)
+      return;
+    const int n = rows.size(), prev = old.rows.size();
+    const double operations = 4. + added.size() + lost.size();
+    columnNorms.resize(n);
+    for (int j = 0; j < n; ++j) {
+      const double *next = matrix.data() + size_t(n) * j;
+      const int source = deferredColumns[j];
+      if (source < 0) {
+        columnNorms[j] = columnNormUpper(next, n);
+        continue;
+      }
+      const double *prior = old.matrix.data() + size_t(prev) * source;
+      double loss = 0., gain = 0.;
+      for (int i : lost)
+        loss += std::abs(prior[i]);
+      for (int i : added)
+        gain += std::abs(next[i]);
+      // base >= old exact sum. Absolute padding covers rounding of both
+      // sums and the subtraction, even when loss nearly cancels base.
+      const double base = old.columnNorms[source];
+      const double pad = 8. * operations * std::numeric_limits<double>::epsilon() * (base + loss + gain) +
+                         operations * std::numeric_limits<double>::min();
+      const double upper = (base - loss) + gain + pad;
+      columnNorms[j] = std::isfinite(upper) && upper >= 0. ? upper : std::numeric_limits<double>::infinity();
+    }
+  }
+  void finishAcceptedMatrix(Weight &old) {
+    if (deferredRows.empty())
+      return;
+    // The cached row runs describe the entire unchanged submatrix. Their
+    // gaps are precisely the entries to subtract from or add to a column.
+    std::vector<int> lost, added;
+    int i = 0, prev = 0;
+    for (const RowRun &run : deferredRows) {
+      while (i < run.first)
+        added.push_back(i++);
+      while (prev < run.oldFirst)
+        lost.push_back(prev++);
+      i += run.length;
+      prev += run.length;
+    }
+    while (i < int(rows.size()))
+      added.push_back(i++);
+    while (prev < int(old.rows.size()))
+      lost.push_back(prev++);
+    carryColumnNorms(old, added, lost);
+    if (!alignedMatrix) {
+      completeMatrix(old);
+      return;
+    }
+    // This move has passed its final acceptance test. The surviving entries
+    // already occupy their final slots in the old matrix. Patch just the gaps.
+    const int n = rows.size();
+    for (int j = 0; j < n; ++j) {
+      double *dst = old.matrix.data() + size_t(n) * j;
+      const double *src = matrix.data() + size_t(n) * j;
+      if (deferredColumns[j] < 0)
+        std::copy_n(src, n, dst);
+      else
+        for (int i : added)
+          dst[i] = src[i];
+    }
+    matrix.swap(old.matrix);
+    deferredRows.clear();
+    deferredColumns.clear();
+  }
+  void completeMatrix(const Weight &old) {
+    if (deferredRows.empty())
+      return;
+    for (size_t j = 0; j < deferredColumns.size(); ++j) {
+      if (deferredColumns[j] < 0)
+        continue;
+      const double *src = old.matrix.data() + old.rows.size() * deferredColumns[j];
+      double *dst = matrix.data() + rows.size() * j;
+      for (const RowRun &run : deferredRows)
+        std::copy_n(src + run.oldFirst, run.length, dst + run.first);
+    }
+    deferredRows.clear();
+    deferredColumns.clear();
+  }
   Weight(const Model &m, const Config &c, Weight *old = nullptr, bool reference = false,
          RejectionCounts *screen = nullptr, double loguMinusQ = 0., int changedFlavor = -1,
          std::vector<double> *spareMatrix = nullptr, const Config *oldConfig = nullptr) {
@@ -502,6 +607,26 @@ struct Weight {
           ic[i] = j;
       }
     }
+    // Moving an auxiliary time inside an already integrated interval can
+    // leave every normalized row and column identical in canonical order.
+    // Only live proposals may borrow the determinant; the local action and
+    // seam sign above belong to the new configuration.
+    if (spareMatrix && old && oldConfig && changedFlavor >= 0 && !reference && int(old->rows.size()) == n) {
+      sameMatrix = true;
+      for (int i = 0; i < n; ++i) {
+        if (ir[i] != i || ic[i] != i) {
+          sameMatrix = false;
+          break;
+        }
+      }
+      if (sameMatrix) {
+        logdet = old->logdet;
+        detsign = old->detsign;
+        sign *= detsign;
+        logabs += logdet;
+        return;
+      }
+    }
     GapPartition gap;
     bool possibleShift = false;
     if (old && !reference && old->rows.size() >= 48 && old->updates < refreshInterval) {
@@ -552,9 +677,6 @@ struct Weight {
     }
     // A local proposal normally leaves long consecutive runs of rows intact.
     // Compute each run once and reuse it for every column with a matching end.
-    struct RowRun {
-      int first, oldFirst, length;
-    };
     std::vector<RowRun> runs;
     std::vector<int> changedRows;
     for (int i = 0; old && i < n;) {
@@ -568,13 +690,29 @@ struct Weight {
       runs.push_back({first, ir[first], i - first});
     }
     // Borrow storage only after the rejection bounds have been exhausted.
-    // The assembly below overwrites every entry, including structural zeros.
+    // Unchanged entries can stay unwritten until a trial needs a complete matrix.
     if (spareMatrix)
       matrix.swap(*spareMatrix);
     matrix.resize(size_t(n) * n);
+    // A low-rank ratio reads only changed rows and columns. A virtual
+    // measurement partner, in contrast, needs its whole matrix on return.
+    if (spareMatrix && old && !reference && n >= 48 && old->rows.size() >= 48 &&
+        old->updates < refreshInterval && !runs.empty()) {
+      deferredRows.swap(runs);
+      deferredColumns = ic;
+      alignedMatrix = int(old->rows.size()) == n;
+      if (alignedMatrix) {
+        for (const RowRun &run : deferredRows)
+          if (run.first != run.oldFirst)
+            alignedMatrix = false;
+        for (int j = 0; j < n; ++j)
+          if (ic[j] >= 0 && ic[j] != j)
+            alignedMatrix = false;
+      }
+    }
     ShiftedBoundary shift;
     if (possibleShift && shift.find(old->rows, rows, old->ends, ends, ir, ic, changedRows)) {
-      shift.assemble(m, rows, ends, old->matrix, matrix);
+      shift.assemble(m, rows, ends, old->matrix, matrix, deferredRows.empty());
       if (!old->inverse.empty()) {
         const double error = old->screeningInverseError();
         if (std::isfinite(error)) {
@@ -680,6 +818,8 @@ struct Weight {
         }
       }
     }
+    if (old)
+      completeMatrix(*old); // a dense fallback reads every entry
     factorize(sign);
   }
 
@@ -714,19 +854,34 @@ struct Weight {
   }
   // Commit low-rank updates only for the live Metropolis walk. Temporary
   // measurement partners use commitUpdate and cannot advance the walker's age.
-  bool acceptMove(const Weight &old, double logu, double logq) {
+  bool acceptMove(Weight &old, double logu, double logq, std::vector<double> &spareInverse) {
     auto passes = [&]() { return sign && logu < logabs - old.logabs + logq; };
     if (earlyRejected || !passes())
       return false;
+    if (sameMatrix) {
+      matrix.swap(old.matrix);
+      inverse.swap(old.inverse);
+      lu.swap(old.lu);
+      piv.swap(old.piv);
+      columnNorms.swap(old.columnNorms);
+      inverseError = old.inverseError;
+      updates = old.updates; // the inverse has undergone no new update
+      return true;
+    }
     if (!updates)
       return true; // dense trial or empty matrix
     if (updates < refreshInterval) {
+      finishAcceptedMatrix(old);
+      // Each low-rank kernel overwrites the whole result. Preserve the spare's
+      // size as well as its capacity so resize initializes only new elements.
+      inverse.swap(spareInverse);
       commitUpdate(old);
       return true;
     }
     // Refresh this candidate once, after its low-rank ratio passes. A fresh
     // determinant can resolve a borderline draw or reveal a singular matrix.
     // Use the original draw, and leave the old walker intact on rejection.
+    completeMatrix(old);
     factorize(sign * detsign); // extract the local sign before replacing the determinant
     if (!passes())
       return false;
@@ -741,12 +896,19 @@ struct Weight {
     int n = rows.size();
     if (!inverse.empty() || !n)
       return;
-    inverse.assign(size_t(n) * n, 0.);
-    for (int i = 0; i < n; ++i)
-      inverse[i + i * n] = 1.;
-    int info;
-    FNAME(dgetrs)("N", &n, &n, lu.data(), &n, piv.data(), inverse.data(), &n, &info);
-    require(info == 0, "solving marginal hybridization matrix failed");
+    // The LU factors are kept because a measurement can release a temporary
+    // inverse and request it again. Ask the linked LAPACK for its workspace.
+    inverse = lu;
+    int info, lwork = -1;
+    double optimum;
+    FNAME(dgetri)(&n, inverse.data(), &n, piv.data(), &optimum, &lwork, &info);
+    require(info == 0 && optimum >= n && optimum <= std::numeric_limits<int>::max(),
+            "invalid LAPACK inverse workspace");
+    lwork = int(optimum);
+    static thread_local std::vector<double> work;
+    work.resize(lwork);
+    FNAME(dgetri)(&n, inverse.data(), &n, piv.data(), work.data(), &lwork, &info);
+    require(info == 0, "inverting marginal hybridization matrix failed");
   }
 };
 inline double circularDistance(double from, double to, double b) {

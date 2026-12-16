@@ -354,7 +354,10 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
   static NState nstate(common::max_size,common::max_size), mstate(common::max_size,common::max_size);
   static int N_calculated=0, N_updated=0;
   Number ms=0;
-  Projection=0;
+  // PreciseP obtains the component probabilities at measurement time.
+  // Accepted moves still need the diagonal sum for the local weight.
+  const bool need_projection=!(common::PreciseP && cmp_P);
+  if (need_projection) Projection=0;
   int nsize = Operators.size();
   
   for (int ist=0; ist<praStates.size(); ist++){// op_i is the earliest operator inserted - from this point on, the evolution needs to be changed
@@ -458,7 +461,10 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
   loops_out:;
     
     Number mm=0;
-    if (!empty) mm = state_evolution_left[ist].last().Project_to_Pra(praStates[ist], Projection[ist]);
+    if (!empty) {
+      const auto& final=state_evolution_left[ist].last();
+      mm=need_projection ? final.Project_to_Pra(praStates[ist],Projection[ist]) : final.TraceProject(praStates[ist]);
+    }
     Trace[ist] = mm;
     ms += mm;
   }
@@ -617,30 +623,151 @@ Number UpdateStateEvolution(function2D<NState>& state_evolution_left, function2D
   return ms;
 }
 
+// Forward quartet checkpoints are separate from the approximately proportional
+// histories used for ordinary accepted moves. A quartet can rotate a small
+// component into the dominant one. Replaying the same forward operations also
+// preserves the intermediate minF tests in the full-trace calculation.
+class QuartetTraceCache {
+  static constexpr int stride=32;
+  // Bound storage for very high expansion orders or large atomic spaces.
+  // The limit affects reuse only. Longer prefixes are evaluated normally.
+  static constexpr int max_blocks=16;
+  struct Tail {
+    NState input;
+    vector<double> increments;
+    Number projection;
+    bool valid=false, survived=false;
+  };
+  struct Root {
+    vector<NState> prefixes;
+    int valid_prefixes=0;
+    vector<Tail> tails;
+  };
+  vector<Root> roots;
+  // Only roots which have closed a CIX path allocate numerical checkpoints.
+  vector<int> used;
+  static bool same_matrix(const NState& a, const NState& b) {
+    if (a.istate!=b.istate || a.M.size_N()!=b.M.size_N() ||
+        a.M.size_Nd()!=b.M.size_Nd()) return false;
+    for (int i=0; i<a.M.size_N(); ++i)
+      for (int j=0; j<a.M.size_Nd(); ++j)
+        if (a.M(i,j)!=b.M(i,j)) return false;
+    return true;
+  }
+public:
+  // Local edits retain only checkpoints strictly outside the changed
+  // intervals. A restart, global flip or whole-string update keeps zero.
+  void keep(int left, int right) {
+    for (int root : used) {
+      Root& r=roots[root];
+      r.valid_prefixes=std::min(r.valid_prefixes,left/stride);
+      for (int k=0; k<static_cast<int>(r.tails.size()); ++k)
+        if ((stride<<k)>right) r.tails[k].valid=false;
+    }
+  }
+  Number evaluate(int root, int left, int right, int n, const NState& initial,
+                  const NOperators& ops, const ClusterData& cluster,
+                  NState& state, NState& work) {
+    // The caller supplies the common prefix and suffix in trial coordinates.
+    // All cached states were produced by Evolve/apply in forward order and
+    // passed the same empty() check as the reference trace.
+    if (root>=static_cast<int>(roots.size())) roots.resize(root+1);
+    Root& r=roots[root];
+    if (r.prefixes.empty()) {
+      used.push_back(root);
+      r.prefixes.resize(1);
+    }
+    const int blocks=std::min(left/stride,static_cast<int>(max_blocks));
+    const int ready=std::min(blocks,r.valid_prefixes);
+    int i=ready*stride;
+    state=ready ? r.prefixes[ready-1] : initial;
+    auto advance=[&](int index) {
+      work.Evolve(state,cluster,ops.tr_exp_(index));
+      int op=ops.tr_typ(index);
+      state.apply(cluster.FM(op),cluster.Fi(op),work);
+      return !state.empty();
+    };
+    if (blocks>static_cast<int>(r.prefixes.size())) r.prefixes.resize(blocks);
+    for (int b=ready; b<blocks; ++b) {
+      for (; i<(b+1)*stride; ++i) if (!advance(i)) return 0;
+      r.prefixes[b]=state;
+      r.valid_prefixes=b+1;
+    }
+
+    // The suffix starts AFTER a common operator. Its propagation intervals,
+    // including the last interval to beta, therefore belong to the current
+    // configuration. Powers of two allow several proposals to share a cut.
+    right=std::min(right,stride*max_blocks);
+    int k=0, length=right>=stride ? stride : 0;
+    while (length && length<=right/2) { length*=2; ++k; }
+    for (; i<n-length; ++i) if (!advance(i)) return 0;
+    if (length==0) {
+      work.Evolve(state,cluster,ops.tr_exp_last());
+      return work.TraceProject(initial);
+    }
+
+    if (k>=static_cast<int>(r.tails.size())) r.tails.resize(k+1);
+    Tail& tail=r.tails[k];
+    if (tail.valid && same_matrix(state,tail.input)) {
+      if (!tail.survived) return 0;
+      // The input exponent is an additive scale, independent of the
+      // normalized matrix. Replay each addition in forward order so the
+      // result has the same rounding as a complete propagation.
+      double exponent=state.exponent;
+      for (double increment : tail.increments) exponent=increment+exponent;
+      return Number(tail.projection.mantisa,exponent+initial.exponent);
+    }
+    tail.input=state;
+    tail.valid=true;
+    tail.survived=false;
+    tail.increments.clear();
+    tail.increments.reserve(length+1);
+    for (; i<=n; ++i) {
+      const double previous=state.exponent;
+      state.exponent=0.;
+      work.Evolve(state,cluster,i<n ? ops.tr_exp_(i) : ops.tr_exp_last());
+      tail.increments.push_back(work.exponent);
+      work.exponent+=previous;
+      if (i==n) break;
+      const int op=ops.tr_typ(i);
+      state.apply(cluster.FM(op),cluster.Fi(op),work);
+      if (state.empty()) return 0;
+    }
+    tail.survived=true;
+    tail.projection=work.TraceProject(initial);
+    return tail.projection;
+  }
+};
+
 Number ComputeTrace(const function2D<NState>& state_evolution_left,
 		    const function2D<NState>& state_evolution_right,
 		    int op_i, int op_f,
-		    const NOperators& Operators, const function1D<NState>& praStates,
+		    NOperators& Operators, const function1D<NState>& praStates,
 		    const ClusterData& cluster,
-		    int dsize)
+		    int dsize, const vector<pair<int,int> >* prefix_sectors=nullptr, int prefix_length=0,
+                    QuartetTraceCache* cache=nullptr, int keep_left=0, int keep_right=0,
+                    const QuartetIntervals* pending=nullptr)
 {
   
   static NState nstate(common::max_size,common::max_size), mstate(common::max_size,common::max_size);
   Number ms_new=0;
-  for (int ist=0; ist<praStates.size(); ist++){
+  const int count = prefix_sectors ? static_cast<int>(prefix_sectors->size()) : praStates.size();
+  for (int candidate=0; candidate<count; ++candidate){
+    const int ist = prefix_sectors ? (*prefix_sectors)[candidate].first : candidate;
     if (op_i>0 && (state_evolution_left[ist].size()<op_i || state_evolution_left[ist][op_i-1].empty())) continue;
     int ip = op_i;
-    if (ip==0) nstate = praStates[ist];
-    else nstate = state_evolution_left[ist][ip-1];
-    if (nstate.empty()) continue;
+    const NState& initial = ip==0 ? praStates[ist] : state_evolution_left[ist][ip-1];
+    if (initial.empty()) continue;
       
     int nsize = Operators.size();
 
     // Go through states and check that matrix element is indeed nonzero
     // Do not multiply matrices yet.
     bool alive = true;
-    int instate = nstate.istate;
-    int ip0=ip;
+    // The CIX prefix cache advances the sector lookup independently of
+    // the numerical forward checkpoints used for a surviving root.
+    int instate = prefix_sectors ? (*prefix_sectors)[candidate].second : initial.istate;
+    int ip0 = prefix_sectors ? prefix_length : ip;
     for (; ip0<=op_f; ip0++){
       int iop = Operators.tr_typ(ip0);
       instate = cluster.Fi(iop)[instate];
@@ -653,7 +780,18 @@ Number ComputeTrace(const function2D<NState>& state_evolution_left,
       alive = (praStates[ist].istate == instate);
     }
     if (!alive) continue;
-        
+
+    // This root can contribute. Materialize the trial rows once, before
+    // either numerical path reads them. Rejected CIX paths need no rows.
+    if (pending) {
+      Operators.FillQuartetIntervals(*pending);
+      pending = nullptr;
+    }
+    if (cache) {
+      ms_new += cache->evaluate(ist,keep_left,keep_right,op_f+1,initial,Operators,cluster,nstate,mstate);
+      continue;
+    }
+    nstate = initial;
     Number mm_new=0;
     bool empty=false;
     

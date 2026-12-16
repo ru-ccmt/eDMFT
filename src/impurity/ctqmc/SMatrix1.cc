@@ -1,6 +1,7 @@
 // @Copyright 2007 Kristjan Haule
 // 
 #include "sfunction.h"
+#include <type_traits>
 
 void Multiply(function2D<double>& C, const function2D<double>& A, const function2D<double>& B)
 {
@@ -11,6 +12,36 @@ void Multiply(function2D<double>& C, const function2D<double>& A, const function
   if (K==1 && N==1 && M==1){
       C(0,0) = A(0,0)*B(0,0);
       return;
+  }
+  // For small blocks the compiler can keep an entire output row in
+  // registers. Specialize only its width and keep the original k order.
+  if (M>=1 && M<=10 && N<=10 && K<=10) {
+    const double* __restrict__ a=A.MemPt();
+    const double* __restrict__ b=B.MemPt();
+    double* __restrict__ c=C.MemPt();
+    const int lda=A.lda(), ldb=B.lda(), ldc=C.lda();
+    auto product=[&](auto width) {
+      constexpr int columns=decltype(width)::value;
+      for (int i=0; i<N; ++i) {
+        double acc[columns]={};
+        for (int k=0; k<K; ++k)
+          for (int j=0; j<columns; ++j) acc[j]+=a[i*lda+k]*b[k*ldb+j];
+        for (int j=0; j<columns; ++j) c[i*ldc+j]=acc[j];
+      }
+    };
+    switch(M) {
+      case 1: product(std::integral_constant<int,1>{}); break;
+      case 2: product(std::integral_constant<int,2>{}); break;
+      case 3: product(std::integral_constant<int,3>{}); break;
+      case 4: product(std::integral_constant<int,4>{}); break;
+      case 5: product(std::integral_constant<int,5>{}); break;
+      case 6: product(std::integral_constant<int,6>{}); break;
+      case 7: product(std::integral_constant<int,7>{}); break;
+      case 8: product(std::integral_constant<int,8>{}); break;
+      case 9: product(std::integral_constant<int,9>{}); break;
+      case 10: product(std::integral_constant<int,10>{}); break;
+    }
+    return;
   }
   if ( (N+M+K)/3. < 12){
     const double* __restrict__ a = A.MemPt();

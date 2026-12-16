@@ -17,10 +17,12 @@ typedef void (*compfunc)(int* b, dcomplex* w, int* N);
 typedef void (*compfund)(int* b, double* wr, double* wi, int* N);
 
 extern "C" {
+  double FNAME(dasum)(const int* n, const double* x, const int* incx);
   void FNAME(dptsv)(const int* N, const int* NRHS, double* D, double* E, double* B, const int* LDB, int* INFO);
   void FNAME(zptsv)(const int* N, const int* NRHS, double* D, dcomplex* E, dcomplex* B, const int* LDB, int* INFO);
   void FNAME(dgetrf)(int* n1, int* n2, double* a, int* lda, int* ipiv,int* info);
   void FNAME(zgetrf)(int* n1, int* n2, dcomplex* a, int* lda, int* ipiv,int* info);
+  void FNAME(dgetri)(const int* n, double* a, const int* lda, const int* ipiv, double* work, const int* lwork, int* info);
   void FNAME(dgetrs)(const char* trans, int* n, int* nrhs, double* a, int* lda, int* ipiv, double* b, int* ldb, int* info);
   void FNAME(zgetrs)(const char* trans, int* n, int* nrhs, dcomplex* a, int* lda, int* ipiv, dcomplex* b, int* ldb, int* info);
   void FNAME(zgemm)(const char* transa, const char* transb, const int* m, const int* n, const int* k, const dcomplex* alpha, const dcomplex* A, const int* lda, const dcomplex* B, const int* ldb, const dcomplex* beta, dcomplex* C, const int* ldc);
